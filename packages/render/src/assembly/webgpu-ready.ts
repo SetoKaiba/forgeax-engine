@@ -695,6 +695,7 @@ export async function buildReadyWebGPU(
       bloomVertical: await compileFullscreen(entries.bloomVertical, 'bloom-vertical'),
       bloomComposite: await compileFullscreen(entries.bloomComposite, 'bloom-composite'),
       ssao: await compileFullscreen(entries.ssao, 'hdrp-ssao'),
+      ...(entries.ssao === undefined ? {} : { ssaoSource: entries.ssao.wgsl }),
       gpuDrivenPbrPrograms: standard.gpuDrivenPbrPrograms,
       ...(canCreateSceneModulesOnDemand
         ? {

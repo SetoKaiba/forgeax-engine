@@ -94,12 +94,19 @@ fn aoViewPosition(uv: vec2<f32>, depth: f32) -> vec3<f32> {
   return p.xyz / p.w;
 }
 
+const GTAO_MAGIC_SQUARE = array<u32, 25>(
+  9u, 3u, 22u, 16u, 15u,
+  2u, 21u, 20u, 14u, 8u,
+  25u, 19u, 13u, 7u, 1u,
+  18u, 12u, 6u, 5u, 24u,
+  11u, 10u, 4u, 23u, 17u,
+);
+
 // Three r184's default 5x5 magic-square rotation, including RGBA8 quantization.
 // Derive it without a second texture/upload owner; SSAO keeps its hemisphere noise.
 fn gtaoRotation(pixel: vec2<i32>, height: i32) -> f32 {
-  let square = array<u32, 25>(9u, 3u, 22u, 16u, 15u, 2u, 21u, 20u, 14u, 8u, 25u, 19u, 13u, 7u, 1u, 18u, 12u, 6u, 5u, 24u, 11u, 10u, 4u, 23u, 17u);
   let index = u32((height - 1 - pixel.y) % 5) * 5u + u32(pixel.x % 5);
-  let angle = 6.28318530718 * f32(square[index]) / 25.0;
+  let angle = 6.28318530718 * f32(GTAO_MAGIC_SQUARE[index]) / 25.0;
   let encoded = floor((vec2<f32>(cos(angle), sin(angle)) * 0.5 + 0.5) * 255.0);
   let tangent = encoded * (2.0 / 255.0) - 1.0;
   return atan2(tangent.y, tangent.x);
@@ -561,25 +568,79 @@ fn fs_ssao_setup_coarse(in: SsaoVsOut) -> @location(0) vec4f {
   ));
 }
 
-fn screenSsaoPattern(position: vec2f) -> vec2f {
-  // The 64x64 source RG8 texture repeats this 4x4 point-sampled pattern.
-  let pattern = array<u32, 16>(
-    0x80f0u, 0xdb43u, 0xe093u, 0xc1e1u,
-    0xdd59u, 0xc5c5u, 0x9803u, 0xd926u,
-    0xf0aeu, 0xf280u, 0x93e1u, 0xa81eu,
-    0xba29u, 0xaff2u, 0xfa67u, 0xe3c2u,
+// The 64x64 source RG8 texture repeats this 4x4 point-sampled pattern.
+const SCREEN_SSAO_PATTERN = array<u32, 16>(
+  0x80f0u, 0xdb43u, 0xe093u, 0xc1e1u,
+  0xdd59u, 0xc5c5u, 0x9803u, 0xd926u,
+  0xf0aeu, 0xf280u, 0x93e1u, 0xa81eu,
+  0xba29u, 0xaff2u, 0xfa67u, 0xe3c2u,
+);
+
+const SCREEN_SSAO_SMALL_DISK = array<vec2f, 3>(
+  vec2f(0.0, -0.43),
+  vec2f(0.406, 0.5698),
+  vec2f(-0.58, 0.814),
+);
+
+const SCREEN_SSAO_LARGE_DISK = array<vec2f, 6>(
+  vec2f(0.0, 0.2),
+  vec2f(0.325, 0.101),
+  vec2f(0.272, -0.396),
+  vec2f(-0.385, -0.488),
+  vec2f(-0.711, 0.274),
+  vec2f(0.06, 0.9),
+);
+
+const SCREEN_SSAO_UPSAMPLE_OFFSETS = array<vec2i, 4>(
+  vec2i(0, 0),
+  vec2i(1, 0),
+  vec2i(0, 1),
+  vec2i(1, 1),
+);
+
+struct ScreenSsaoTapContext {
+  viewportCells: vec2f,
+  maxCell: vec2u,
+  invProjXY: vec2f,
+  proj2XY: vec2f,
+  proj3XY: vec2f,
+  proj2W: f32,
+  proj3W: f32,
+};
+
+fn screenSsaoTapContext() -> ScreenSsaoTapContext {
+  let levelSize = max(textureDimensions(ssaoFurthestDepth, 0), vec2u(1u));
+  let sourceSize = vec2u(screenSsao.sourceExtent.xy);
+  let padded = any(levelSize > max(sourceSize / 2u, vec2u(1u)));
+  let viewportCells = select(vec2f(levelSize), vec2f(sourceSize) * 0.5, padded);
+  let projection = screenSsao.projection;
+  return ScreenSsaoTapContext(
+    viewportCells,
+    levelSize - vec2u(1u),
+    vec2f(1.0 / projection[0].x, 1.0 / projection[1].y),
+    projection[2].xy,
+    projection[3].xy,
+    projection[2].w,
+    projection[3].w,
   );
+}
+
+fn screenSsaoPattern(position: vec2f) -> vec2f {
   let texel = vec2u(position + screenSsao.phase.xy) & vec2u(3u);
-  let rg = pattern[texel.x + texel.y * 4u];
+  let rg = SCREEN_SSAO_PATTERN[texel.x + texel.y * 4u];
   return vec2f(f32(rg & 255u), f32(rg >> 8u)) * (2.0 / 255.0) - 1.0;
 }
 
-fn screenSsaoWedge(uv: vec2f, center: vec3f, weightedNormal: vec3f) -> f32 {
-  let pixel = vec2i(depthPyramidViewportCell(uv, ssaoFurthestDepth, 0u, vec2u(screenSsao.sourceExtent.xy)));
+fn screenSsaoWedge(uv: vec2f, center: vec3f, weightedNormal: vec3f, ctx: ScreenSsaoTapContext) -> f32 {
+  let pixel = vec2i(min(vec2u(max(uv * ctx.viewportCells, vec2f(0.0))), ctx.maxCell));
   // The stock mip factor of 0.5 always selects the first reduced level.
   let distance = textureLoad(ssaoFurthestDepth, pixel, 0).r;
   if (distance <= 0.0) { return 0.0; }
-  let delta = screenSsaoPositionAtDistance(uv, distance) - center;
+  let z = -distance;
+  let clipW = ctx.proj2W * z + ctx.proj3W;
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let pos = vec3f((ndc * clipW - ctx.proj2XY * z - ctx.proj3XY) * ctx.invProjXY, z);
+  let delta = pos - center;
   return clamp(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12), 0.0, 1.0);
 }
 
@@ -599,24 +660,22 @@ fn screenSsaoVisibility(in: SsaoVsOut, surface: vec4f, coarse: bool) -> f32 {
   let screenRadius = projectionScale * radius * (0.5 / centerClip.w);
   let noise = screenSsaoPattern(in.position.xy);
   let weightedNormal = normal * (0.08 * select(depth, 10.0, worldSpace));
-  let smallDisk = array<vec2f, 3>(vec2f(0.0, -0.43), vec2f(0.406, 0.5698), vec2f(-0.58, 0.814));
-  let largeDisk = array<vec2f, 6>(
-    vec2f(0.0, 0.2), vec2f(0.325, 0.101), vec2f(0.272, -0.396),
-    vec2f(-0.385, -0.488), vec2f(-0.711, 0.274), vec2f(0.06, 0.9));
+  let tapCtx = screenSsaoTapContext();
   let quality = u32(screenSsao.kernel.w);
   let large = coarse || quality == 4u;
   let steps = max(1u, min(quality, 3u));
+  let invSteps = 1.0 / f32(steps);
   let directions = select(3u, 6u, large);
   var visibility = 0.0001;
   for (var axis = 0u; axis < directions; axis++) {
-    var disk = largeDisk[axis];
-    if (!large) { disk = smallDisk[axis]; }
+    var disk = SCREEN_SSAO_LARGE_DISK[axis];
+    if (!large) { disk = SCREEN_SSAO_SMALL_DISK[axis]; }
     let direction = (disk.x * noise + disk.y * vec2f(-noise.y, noise.x)) * screenRadius;
     var peak = vec2f(0.0);
     for (var step = 1u; step <= steps; step++) {
-      let offset = direction * (f32(step) / f32(steps));
-      peak = max(peak, vec2f(screenSsaoWedge(centerUv + offset, center, weightedNormal),
-                            screenSsaoWedge(centerUv - offset, center, weightedNormal)));
+      let offset = direction * (f32(step) * invSteps);
+      peak = max(peak, vec2f(screenSsaoWedge(centerUv + offset, center, weightedNormal, tapCtx),
+                            screenSsaoWedge(centerUv - offset, center, weightedNormal, tapCtx)));
     }
     let open = 1.0 - peak;
     visibility += dot(open, open);
@@ -657,10 +716,14 @@ fn screenSsaoQuad(in: SsaoVsOut, normal: vec3f, visibility: f32) -> f32 {
   return select(visibility, filtered, quality == 1u || quality == 2u);
 }
 
+fn screenSsaoFinishWeight(visibility: f32, fade: f32, power: f32, intensity: f32) -> f32 {
+  let faded = mix(visibility, 1.0, fade);
+  return 1.0 - (1.0 - pow(abs(faded), power)) * intensity;
+}
+
 fn screenSsaoFinish(in: SsaoVsOut, surface: vec4f, visibility: f32, valid: bool) -> f32 {
   let fade = clamp(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w, 0.0, 1.0);
-  let faded = mix(visibility, 1.0, fade);
-  let shaped = 1.0 - (1.0 - pow(abs(faded), screenSsao.shape.y)) * screenSsao.shape.x;
+  let shaped = screenSsaoFinishWeight(visibility, fade, screenSsao.shape.y, screenSsao.shape.x);
   let normal = select(vec3f(0.0), screenSsaoSafeNormal(surface.xyz), valid);
   let filtered = screenSsaoQuad(in, normal, select(1.0, shaped, valid));
   return select(1.0, filtered, valid && surface.w < screenSsao.shape.z);
@@ -670,28 +733,143 @@ fn screenSsaoFinish(in: SsaoVsOut, surface: vec4f, visibility: f32, valid: bool)
 fn fs_ssao_full_depth(in: SsaoVsOut) -> @location(0) f32 {
   let pixel = vec2i(in.position.xy);
   let depth = textureLoad(hdr_depth, pixel, 0);
-  let surface = screenSsaoDepthData(pixel, depth);
-  return screenSsaoResolvedDepth(in, surface, depth > 0.0);
+  let valid = depth > 0.0;
+  var surface = vec4f(0.0);
+  if (valid) {
+    surface = screenSsaoDepthData(pixel, depth);
+  }
+  return screenSsaoResolvedDepth(in, surface, valid);
 }
 
 fn screenSsaoResolvedDepth(in: SsaoVsOut, surface: vec4f, valid: bool) -> f32 {
-  return screenSsaoFinish(in, surface, screenSsaoVisibility(in, surface, false), valid);
+  var visibility = 1.0;
+  if (valid) {
+    visibility = screenSsaoVisibility(in, surface, false);
+  }
+  return screenSsaoFinish(in, surface, visibility, valid);
 }
 
 @fragment
 fn fs_ssao_full_normal(in: SsaoVsOut) -> @location(0) f32 {
   let pixel = vec2i(in.position.xy);
-  let surface = screenSsaoNormalData(pixel);
-  let visibility = screenSsaoVisibility(in, surface, false);
-  return screenSsaoFinish(in, surface, visibility, loadStandardSceneSurfaceValid(gbuffer_normal, pixel));
+  let valid = loadStandardSceneSurfaceValid(gbuffer_normal, pixel);
+  var surface = vec4f(0.0);
+  var visibility = 1.0;
+  if (valid) {
+    surface = screenSsaoNormalData(pixel);
+    visibility = screenSsaoVisibility(in, surface, false);
+  }
+  return screenSsaoFinish(in, surface, visibility, valid);
 }
 
 @fragment
 fn fs_ssao_full_normal_upsample(in: SsaoVsOut) -> @location(0) f32 {
   let pixel = vec2i(in.position.xy);
-  let surface = screenSsaoNormalData(pixel);
-  let visibility = screenSsaoCombine(in, surface, screenSsaoVisibility(in, surface, false), false);
-  return screenSsaoFinish(in, surface, visibility, loadStandardSceneSurfaceValid(gbuffer_normal, pixel));
+  let valid = loadStandardSceneSurfaceValid(gbuffer_normal, pixel);
+  var surface = vec4f(0.0);
+  var visibility = 1.0;
+  if (valid) {
+    surface = screenSsaoNormalData(pixel);
+    visibility = screenSsaoCombine(in, surface, screenSsaoVisibility(in, surface, false), false);
+  }
+  return screenSsaoFinish(in, surface, visibility, valid);
+}
+
+fn screenSsaoBilateralWeight(
+  centerNormal: vec3f,
+  tapNormal: vec3f,
+  centerDepth: f32,
+  tapDepth: f32,
+) -> f32 {
+  let relDepth = abs(tapDepth - centerDepth) / max(centerDepth, 0.1);
+  let depthWeight = exp(-relDepth * 16.0);
+  let align = clamp(dot(centerNormal, tapNormal), 0.0, 1.0);
+  let align2 = align * align;
+  return depthWeight * align2 * align2;
+}
+
+fn screenSsaoBilateralUpsample(pixel: vec2i, surface: vec4f) -> f32 {
+  if (surface.w <= 0.0 || surface.w >= screenSsao.shape.z) { return 1.0; }
+  let halfSize = vec2i(textureDimensions(ssaoSetup));
+  let coord = vec2f(pixel) * 0.5;
+  let base = vec2i(floor(coord));
+  let f = fract(coord);
+  let centerNormal = screenSsaoSafeNormal(surface.xyz);
+  let spatial = vec4f(
+    (1.0 - f.x) * (1.0 - f.y),
+    f.x * (1.0 - f.y),
+    (1.0 - f.x) * f.y,
+    f.x * f.y,
+  );
+  var sum = 0.0;
+  var weightSum = 0.0;
+  var fallbackSum = 0.0;
+  var fallbackWeight = 0.0;
+  for (var i = 0u; i < 4u; i++) {
+    let hp = clamp(base + SCREEN_SSAO_UPSAMPLE_OFFSETS[i], vec2i(0), halfSize - 1);
+    let tap = textureLoad(ssaoSetup, hp, 0);
+    if (tap.w <= 0.0) { continue; }
+    let bilateral = screenSsaoBilateralWeight(centerNormal, decodeSsaoNormal(tap.yz), surface.w, tap.w);
+    let w = spatial[i] * bilateral;
+    sum += tap.x * w;
+    weightSum += w;
+    fallbackSum += tap.x * bilateral;
+    fallbackWeight += bilateral;
+  }
+  if (weightSum > 1e-5) { return sum / weightSum; }
+  if (fallbackWeight > 1e-5) { return fallbackSum / fallbackWeight; }
+  return 1.0;
+}
+
+@fragment
+fn fs_ssao_half_depth(in: SsaoVsOut) -> @location(0) vec4f {
+  let fullSize = vec2i(textureDimensions(hdr_depth));
+  let pixel = min(vec2i(in.position.xy) * 2, fullSize - 1);
+  let depth = textureLoad(hdr_depth, pixel, 0);
+  let valid = depth > 0.0;
+  var surface = vec4f(0.0);
+  if (valid) {
+    surface = screenSsaoDepthData(pixel, depth);
+  }
+  let sampleUv = (vec2f(pixel) + 0.5) / vec2f(fullSize);
+  let visibility = screenSsaoResolvedDepth(SsaoVsOut(in.position, sampleUv), surface, valid);
+  let encNormal = select(vec2f(0.5), encodeSsaoNormal(screenSsaoSafeNormal(surface.xyz)), valid);
+  let dist = select(0.0, clamp(surface.w, 0.0, 65504.0), valid);
+  return vec4f(visibility, encNormal, dist);
+}
+
+@fragment
+fn fs_ssao_upsample_depth(in: SsaoVsOut) -> @location(0) f32 {
+  let pixel = vec2i(in.position.xy);
+  let depth = textureLoad(hdr_depth, pixel, 0);
+  if (depth <= 0.0) { return 1.0; }
+  return screenSsaoBilateralUpsample(pixel, screenSsaoDepthData(pixel, depth));
+}
+
+@fragment
+fn fs_ssao_half_normal(in: SsaoVsOut) -> @location(0) vec4f {
+  let fullSize = vec2i(textureDimensions(hdr_depth));
+  let pixel = min(vec2i(in.position.xy) * 2, fullSize - 1);
+  let valid = loadStandardSceneSurfaceValid(gbuffer_normal, pixel);
+  var surface = vec4f(0.0);
+  var visibility = 1.0;
+  let sampleUv = (vec2f(pixel) + 0.5) / vec2f(fullSize);
+  let sampleIn = SsaoVsOut(in.position, sampleUv);
+  if (valid) {
+    surface = screenSsaoNormalData(pixel);
+    visibility = screenSsaoVisibility(sampleIn, surface, false);
+  }
+  let resolved = screenSsaoFinish(sampleIn, surface, visibility, valid);
+  let encNormal = select(vec2f(0.5), encodeSsaoNormal(screenSsaoSafeNormal(surface.xyz)), valid);
+  let dist = select(0.0, clamp(surface.w, 0.0, 65504.0), valid);
+  return vec4f(resolved, encNormal, dist);
+}
+
+@fragment
+fn fs_ssao_upsample_normal(in: SsaoVsOut) -> @location(0) f32 {
+  let pixel = vec2i(in.position.xy);
+  if (!loadStandardSceneSurfaceValid(gbuffer_normal, pixel)) { return 1.0; }
+  return screenSsaoBilateralUpsample(pixel, screenSsaoNormalData(pixel));
 }
 
 @fragment

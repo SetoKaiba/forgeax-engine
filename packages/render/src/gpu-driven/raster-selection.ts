@@ -6,7 +6,7 @@ import type { StockTemporalRaster } from './prepared-draw';
 export function gpuTemporalEligible(
   material: string | undefined,
   deformation: 'rigid' | 'skin' | undefined,
-  lodLevels: number,
+  _lodLevels: number,
   filter?: RenderPipelineGpuDrivenFilter,
   /** The program's own proof of the stock temporal rasters. */
   stock?: StockTemporalRaster,
@@ -18,9 +18,10 @@ export function gpuTemporalEligible(
       material === 'forgeax::default-unlit' ||
       stock?.depthVelocity === true
     );
-  // Scene data follows the GPU lane only where a CPU draw could not match the
-  // colour pass's per-instance LOD selection.
-  return (isStandardPbrMaterialShader(material) || stock?.sceneData === true) && lodLevels > 1;
+  // Rigid Standard PBR and certified stock scene-data programs run on the
+  // GPU-driven lane for both single-LOD and multi-LOD batches, avoiding CPU
+  // direct-draw fallback and per-draw temporal snapshot misses.
+  return isStandardPbrMaterialShader(material) || stock?.sceneData === true;
 }
 
 export function gpuRasterFilterMatches(

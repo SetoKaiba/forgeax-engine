@@ -11,6 +11,7 @@ import {
   createCloudFeatureFrameContext,
   createCloudFeatureView,
 } from '../cloud/reconstruction/frame-context';
+import { materialUsesDirectDfgLut } from '../device/direct-dfg-lut';
 import {
   RenderFeatureInputUnavailableError,
   type RenderFeatureInputUnavailableReason,
@@ -24,15 +25,26 @@ import { featureUsesSurfaceData } from '../features/surface-data-usage';
 import { withStandardPresentationTarget } from '../features/targets';
 import { renderFeatureViewIdentity } from '../features/view';
 import type { SkylightBindGroupResources } from '../ibl/skylight-bind-group';
+import {
+  type MaterialResource,
+  ownedMaterialPassDeclaration,
+  ownedMaterialRasterFlags,
+} from '../material-resource';
 import type { StandardProfile } from '../pipeline/standard-profile';
 import { type RenderResourceScope, renderTime } from '../publication/resource-scope';
 import { leanLightingFrame } from '../record/directional-shadow-simple';
 import { resolveFrameMaterials } from '../record/frame-admission';
 import { resolveMaterialSkylight } from '../record/main-pass-material';
+import { matchesRecordMode } from '../record/material-pass-selection';
 import type { PipelineState } from '../record/render-context';
 import { cloudShadowProjectionFor } from '../record/view-topology';
 import type { CameraSnapshot } from '../render-contract';
-import type { DispatchEntry, ExtractedFrame, RenderableSnapshot } from '../render-system-extract';
+import type {
+  DispatchEntry,
+  ExtractedFrame,
+  MaterialSnapshot,
+  RenderableSnapshot,
+} from '../render-system-extract';
 import { featureCameraSelection } from '../render-system-projections';
 import {
   resolveFeatureTargets,
@@ -47,6 +59,8 @@ import {
   visitCulledPassRanks,
 } from '../scene/material-dispatch';
 import { sceneSurfaceRowsOf } from '../scene/render-scene-view';
+import type { SceneSlotFrame } from '../scene/scene-slots';
+import { SelectedSceneDrawRows } from '../scene/selected-draw-rows';
 import {
   RenderFeatureViewsOrder,
   RenderMotionBlurPlanOrder,
@@ -182,6 +196,164 @@ function deriveViewFeatureInput(
 type SceneDataHeader = Omit<StandardSceneDataAdmissionInput, 'contributors'>;
 type SceneDataRows = NonNullable<ReturnType<typeof sceneSurfaceRowsOf>>;
 
+/**
+ * Inputs observed during one complete contributor walk. Subsequent frames whose
+ * topology, dispatch, row content epoch, and material surface structure remain
+ * identical (including pure scalar UBO uniform updates) reuse the admission.
+ */
+interface SceneDataWalk {
+  readonly header: SceneDataHeader;
+  readonly lane: 'forward' | 'deferred';
+  readonly dispatch: DispatchList;
+  readonly rows: SceneDataRows;
+  readonly selected: boolean;
+  readonly dispatchDomain: symbol | undefined;
+  readonly contentEpoch: object | undefined;
+  readonly identities: SceneSlotFrame['identities'];
+  readonly slotLength: number;
+  readonly fixedMaterialReads: boolean;
+  readonly permitsFullSlotCull: boolean;
+  readonly topologyRevision: number | undefined;
+  readonly materials: readonly MaterialResource[];
+  readonly snapshots: readonly MaterialSnapshot[];
+}
+
+const sceneDataWalks = new WeakMap<StandardSceneSurfaceAdmission, SceneDataWalk>();
+
+function sameSceneDataHeader(a: SceneDataHeader, b: SceneDataHeader): boolean {
+  return (
+    a.viewIdentity === b.viewIdentity &&
+    a.generation === b.generation &&
+    a.deviceGeneration === b.deviceGeneration &&
+    a.standardPipeline === b.standardPipeline &&
+    a.cameraAvailable === b.cameraAvailable &&
+    a.lane === b.lane &&
+    a.renderPath === b.renderPath
+  );
+}
+
+function sameStaticSwitches(
+  a: MaterialSnapshot['staticSwitches'],
+  b: MaterialSnapshot['staticSwitches'],
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  const left = a as Readonly<Record<string, unknown>>;
+  const right = b as Readonly<Record<string, unknown>>;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i] as string;
+    if (!Object.hasOwn(right, key) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function fitsCompactSpecular(snapshot: MaterialSnapshot): boolean {
+  const ior = snapshot.paramSnapshot?.ior ?? 1.5;
+  const specular = snapshot.paramSnapshot?.specular ?? 1;
+  return (
+    typeof ior === 'number' &&
+    Number.isFinite(ior) &&
+    typeof specular === 'number' &&
+    Number.isFinite(specular) &&
+    ((Math.max(ior, 1) - 1) / (Math.max(ior, 1) + 1)) ** 2 * Math.min(1, Math.max(0, specular)) <=
+      0.08 &&
+    (snapshot.specularColor?.every((channel) => channel === 1) ?? true) &&
+    snapshot.authoredTextureFields?.has('specularTexture') !== true &&
+    snapshot.authoredTextureFields?.has('specularColorTexture') !== true &&
+    !materialUsesDirectDfgLut(snapshot.materialParamSchema)
+  );
+}
+
+function sameMaterialProgramIdentity(prev: MaterialSnapshot, next: MaterialSnapshot): boolean {
+  return (
+    prev.materialHandle === next.materialHandle &&
+    prev.passes === next.passes &&
+    prev.materialProgramKeys === next.materialProgramKeys &&
+    prev.materialProgramInputs === next.materialProgramInputs &&
+    prev.materialPublication === next.materialPublication &&
+    prev.materialContext === next.materialContext &&
+    prev.materialShaderId === next.materialShaderId
+  );
+}
+
+function sameSurfaceAdmissionMaterial(
+  material: MaterialResource,
+  prev: MaterialSnapshot,
+  lane: 'forward' | 'deferred',
+): boolean {
+  const next = material.snapshot;
+  if (!material.ownsValues(next) || ownedMaterialPassDeclaration(next) === undefined) return false;
+  if (next === prev) return true;
+  if (
+    !sameMaterialProgramIdentity(prev, next) ||
+    prev.surfaceModel !== next.surfaceModel ||
+    prev.transparent !== next.transparent ||
+    prev.deferredPass !== next.deferredPass ||
+    ownedMaterialRasterFlags(prev) !== ownedMaterialRasterFlags(next) ||
+    matchesRecordMode(prev, 'opaque') !== matchesRecordMode(next, 'opaque') ||
+    !sameStaticSwitches(prev.staticSwitches, next.staticSwitches)
+  )
+    return false;
+  return lane !== 'deferred' || fitsCompactSpecular(prev) === fitsCompactSpecular(next);
+}
+
+function sameSceneDataRows(
+  walk: SceneDataWalk,
+  rows: SceneDataRows,
+  topologyRevision: number | undefined,
+): boolean {
+  if (walk.topologyRevision !== topologyRevision) return false;
+  if (walk.rows === rows) return true;
+  const isSelected = rows instanceof SelectedSceneDrawRows;
+  if (walk.selected !== isSelected) return false;
+  if (
+    walk.contentEpoch === undefined ||
+    rows.source.contentEpoch !== walk.contentEpoch ||
+    rows.source.identities !== walk.identities ||
+    rows.source.length !== walk.slotLength ||
+    !walk.fixedMaterialReads ||
+    !rows.fixedMaterialReads
+  )
+    return false;
+  if (isSelected) return walk.dispatchDomain === rows.dispatchDomain;
+  return (
+    topologyRevision !== undefined || (walk.permitsFullSlotCull && rows.permitsSlotCull(undefined))
+  );
+}
+
+function repeatsSceneDataWalk(
+  previous: StandardSceneSurfaceAdmission,
+  header: SceneDataHeader,
+  lane: 'forward' | 'deferred',
+  dispatch: DispatchList,
+  rows: SceneDataRows,
+  topologyRevision: number | undefined,
+): boolean {
+  const walk = sceneDataWalks.get(previous);
+  if (
+    walk === undefined ||
+    walk.dispatch !== dispatch ||
+    walk.lane !== lane ||
+    !sameSceneDataHeader(walk.header, header) ||
+    !sameSceneDataRows(walk, rows, topologyRevision)
+  )
+    return false;
+  const { materials, snapshots } = walk;
+  for (let i = 0; i < materials.length; i++) {
+    if (
+      !sameSurfaceAdmissionMaterial(
+        materials[i] as MaterialResource,
+        snapshots[i] as MaterialSnapshot,
+        lane,
+      )
+    )
+      return false;
+  }
+  return true;
+}
+
 /** Whether the stock view or any feature may consume Standard surface schemas. */
 export function needsSceneSurfaceAdmission(
   renderPath: StandardProfile['renderPath'] | undefined,
@@ -250,6 +422,7 @@ function prepareFeatureFrameInput(
       frame.dispatch,
       rows,
       frameState.standardSceneSurfaceAdmission,
+      owner.scene.topologyRevision(),
     );
   } else {
     // Never expose a proof from a prior consuming frame after demand disappears.
@@ -312,6 +485,35 @@ function prepareFeatureFrameInput(
   };
 }
 
+function recordSceneDataWalk(
+  admitted: StandardSceneSurfaceAdmission,
+  header: SceneDataHeader,
+  lane: 'forward' | 'deferred',
+  dispatch: DispatchList,
+  rows: SceneDataRows,
+  topologyRevision: number | undefined,
+  materials: readonly MaterialResource[],
+  snapshots: readonly MaterialSnapshot[],
+): void {
+  const selected = rows instanceof SelectedSceneDrawRows;
+  sceneDataWalks.set(admitted, {
+    header,
+    lane,
+    dispatch,
+    rows,
+    selected,
+    dispatchDomain: selected ? rows.dispatchDomain : undefined,
+    contentEpoch: rows.source.contentEpoch,
+    identities: rows.source.identities,
+    slotLength: rows.source.length,
+    fixedMaterialReads: rows.fixedMaterialReads,
+    permitsFullSlotCull: selected ? false : rows.permitsSlotCull(undefined),
+    topologyRevision,
+    materials,
+    snapshots,
+  });
+}
+
 /** Evaluate surface coverage in current dispatch order, sharing material facts across pass members. */
 export function walkSceneDataContributors(
   header: SceneDataHeader,
@@ -320,9 +522,16 @@ export function walkSceneDataContributors(
   dispatch: DispatchList,
   rows: SceneDataRows | undefined,
   previous: StandardSceneSurfaceAdmission | undefined,
+  topologyRevision?: number,
 ): StandardSceneSurfaceAdmission {
   if (standardSurfaceProducerPath(header) === undefined)
     return missingStandardSurfaceProducer(header);
+  if (
+    previous !== undefined &&
+    rows !== undefined &&
+    repeatsSceneDataWalk(previous, header, lane, dispatch, rows, topologyRevision)
+  )
+    return previous;
   const admission = new CurrentSceneSurfaceInput(header, previous);
   if (rows === undefined) {
     // This view has already resolved its address domain. Accessors on projected lists
@@ -339,6 +548,20 @@ export function walkSceneDataContributors(
     });
     return createStandardSceneSurfaceAdmission(admission, previous);
   }
+  const materials: MaterialResource[] = [];
+  const snapshots: MaterialSnapshot[] = [];
+  const seen = new Set<unknown>();
+  let allOwned = true;
+  const observe = (material: MaterialResource): void => {
+    if (seen.has(material)) return;
+    seen.add(material);
+    const snapshot = material.snapshot;
+    if (!material.ownsValues(snapshot) || ownedMaterialPassDeclaration(snapshot) === undefined) {
+      allOwned = false;
+    }
+    materials.push(material);
+    snapshots.push(snapshot);
+  };
   let group: ReturnType<typeof selectSceneDataDispatchPass> | undefined;
   let entry: Parameters<typeof standardSceneDataContributorFromColumns>[3] | undefined;
   const judge = (
@@ -346,6 +569,11 @@ export function walkSceneDataContributors(
     content: Parameters<typeof standardSceneDataContributorFromColumns>[0],
     carried: Parameters<typeof standardSceneDataContributorFromColumns>[1],
   ): void => {
+    if (carried !== undefined && !seen.has(carried)) {
+      seen.add(carried);
+      for (const material of carried.materials) observe(material);
+      observe(carried.material);
+    }
     const contributor = standardSceneDataContributorFromColumns(
       content,
       carried,
@@ -371,6 +599,7 @@ export function walkSceneDataContributors(
     pass: NonNullable<typeof entry>,
     resource: Parameters<typeof selectSceneDataDispatchPass>[0],
   ) => {
+    observe(resource);
     if (
       !matchPass(pass.tags, FORWARD_PASS_SELECTOR) &&
       !(lane === 'deferred' && matchPass(pass.tags, DEFERRED_PASS_SELECTOR))
@@ -380,8 +609,10 @@ export function walkSceneDataContributors(
     entry = pass;
     return true;
   };
+  let usedCulledPassRanks = false;
   if (shared === undefined) {
-    if (!visitCulledPassRanks(dispatch, selectPass, walk.readRank)) dispatch.forEach(consume);
+    usedCulledPassRanks = visitCulledPassRanks(dispatch, selectPass, walk.readRank);
+    if (!usedCulledPassRanks) dispatch.forEach(consume);
   } else {
     for (const work of shared.work) {
       if (!selectPass(work.pass, work.resource)) continue;
@@ -389,7 +620,19 @@ export function walkSceneDataContributors(
       else for (const value of work.entries()) consume(value);
     }
   }
-  return createStandardSceneSurfaceAdmission(admission, previous);
+  const admitted = createStandardSceneSurfaceAdmission(admission, previous);
+  if (allOwned && (shared !== undefined || usedCulledPassRanks))
+    recordSceneDataWalk(
+      admitted,
+      header,
+      lane,
+      dispatch,
+      rows,
+      topologyRevision,
+      materials,
+      snapshots,
+    );
+  return admitted;
 }
 
 /** Read the selected Scene row for the same contributor judgement used by Feature preparation. */

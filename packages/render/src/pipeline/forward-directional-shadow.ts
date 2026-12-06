@@ -7,11 +7,13 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
+  BindGroupEntry,
   BindGroupLayoutEntry,
   PipelineLayout,
   RenderPipeline,
   RhiDevice,
   RhiRenderPassEncoder,
+  Sampler,
   ShaderModule,
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
@@ -262,6 +264,10 @@ function addShadowProjection(
               entries: [
                 bgBuf(0, viewBuffer, undefined, VIEW_UNIFORM_BYTES),
                 bgSamp(4, current.sampler),
+                ...shadowDepthSamplerBindEntries(
+                  device.caps.storageBuffer,
+                  current.projectionDepthSampler,
+                ),
                 bgView(3, directional),
                 bgBuf(7, casterBuffer, undefined, SHADOW_CASTER_BUFFER_SIZE),
                 bgBuf(14, aoParameters, undefined, SCREEN_AO_UNIFORM_BYTES),
@@ -322,7 +328,15 @@ function addShadowProjection(
   return added.ok ? ok(output) : added;
 }
 
-const viewEntries = (input: ForwardShadowProjectionInput): BindGroupLayoutEntry[] => [
+const shadowDepthSamplerBindEntries = (
+  storageBuffer: boolean,
+  sampler: Sampler,
+): BindGroupEntry[] => (storageBuffer ? [bgSamp(26, sampler)] : []);
+
+const viewEntries = (
+  input: ForwardShadowProjectionInput,
+  storageBuffer: boolean,
+): BindGroupLayoutEntry[] => [
   bglBuf(
     0,
     input.lightData === undefined ? STAGE_F : STAGE_VF,
@@ -331,6 +345,7 @@ const viewEntries = (input: ForwardShadowProjectionInput): BindGroupLayoutEntry[
     VIEW_UNIFORM_BYTES,
   ),
   bglSamp(4, STAGE_F, 'comparison'),
+  ...(storageBuffer ? [bglSamp(26, STAGE_F, 'non-filtering')] : []),
   bglTex(3, STAGE_F, 'depth', '2d-array'),
   bglBuf(7, STAGE_F),
   bglBuf(14, STAGE_F, 'uniform', undefined, SCREEN_AO_UNIFORM_BYTES),
@@ -397,7 +412,9 @@ function prepareForwardShadowProjection(
       shaderSourceDescriptor(source, 'forgeax::engine-forward-directional-shadow'),
     )
     .unwrap();
-  const view = device.createBindGroupLayout({ entries: viewEntries(input) }).unwrap();
+  const view = device
+    .createBindGroupLayout({ entries: viewEntries(input, device.caps.storageBuffer) })
+    .unwrap();
   const projectionDepthSampler = device
     .createSampler({ addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' })
     .unwrap();

@@ -68,6 +68,7 @@ export function runCompileMaterialPipeline(
   ctx: {
     stockStandardVertexProgram?: boolean;
     projectSurfaceResources?: boolean;
+    shaderFloat16?: boolean;
     layoutKind?: 'pbr-skin' | 'gpu-driven-skin' | 'gpu-driven-cluster-skin';
     vertexBuffers: readonly GPUVertexBufferLayout[];
     waterGroup2Layout?: BindGroupLayout;

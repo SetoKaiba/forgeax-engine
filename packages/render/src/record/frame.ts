@@ -54,6 +54,7 @@ import { type GpuDrivenLodSubmitIdentity, selectGpuLodLane } from '../gpu-driven
 import { GPU_TEXTURE_USAGE_COPY_SRC } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
 import type { TransparencyInspection } from '../oit/view';
+import { pbrShaderFloat16Active } from '../pbr-shader-f16';
 import { captureStandardLighting } from '../pipeline/standard-lighting/inspection';
 import {
   matchesStandardLightingDeclaration,
@@ -61,7 +62,7 @@ import {
 } from '../pipeline/standard-lighting/topology';
 import { standardPipeline } from '../pipeline/standard-pipeline';
 import { inspectPointShadow } from '../point-shadow-inspection';
-import type { RenderResourceScope } from '../publication/resource-scope';
+import { type RenderResourceScope, renderTime } from '../publication/resource-scope';
 import type { CameraSnapshot, VolumetricFogFrameContext } from '../render-contract';
 import type {
   DispatchList,
@@ -111,7 +112,11 @@ import {
   shadowMeshInputCurrent,
   shadowMeshReadsForQuery,
 } from './directional-shadow-cache';
-import { directionalShadowSimple, leanLightingFrame } from './directional-shadow-simple';
+import {
+  directionalShadowSimple,
+  latchForwardLightingSpecialization,
+  leanLightingFrame,
+} from './directional-shadow-simple';
 import { drawSourceAt } from './draw-row-pages';
 import {
   buildDispatchPlan,
@@ -2378,6 +2383,22 @@ function resolveDirectOutputFrame(
   return { control, clear: encodeDirectOutputColor(camera.clearColor, control) };
 }
 
+function surfaceFrameTimeSeconds(
+  internals: RenderSystemInternals,
+  sourceScope: RenderResourceScope,
+  sampleElapsedSeconds: number | undefined,
+): number | undefined {
+  if (internals.standardProfile?.surfaceFrameTimeClock !== 'world-elapsed') {
+    return sampleElapsedSeconds;
+  }
+  try {
+    const elapsed = renderTime(sourceScope).elapsed;
+    return Number.isFinite(elapsed) ? elapsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function prepareViewCommands(
   prepared: PreparedFrameGraph,
   display: InstalledFrameGraph | undefined,
@@ -2593,7 +2614,7 @@ function prepareViewCommands(
           ? frameState.environmentFrame.source.atmosphere
           : undefined,
         recordContext(internals).captureView !== undefined,
-        clock.elapsedSeconds,
+        surfaceFrameTimeSeconds(internals, sourceScope, clock.elapsedSeconds),
         {
           width: captureOnly ? targetW : (prepared.renderExtent?.internalWidth ?? targetW),
           height: captureOnly ? targetH : (prepared.renderExtent?.internalHeight ?? targetH),
@@ -2782,6 +2803,19 @@ function prepareViewCommands(
       lights,
       frameState.environmentFrame?.source.kind,
       prepared.cloudShadowProjection,
+    ),
+    standardLightingSpecialization: latchForwardLightingSpecialization(
+      frameState,
+      lights,
+      leanLightingFrame(
+        lights,
+        frameState.environmentFrame?.source.kind,
+        prepared.cloudShadowProjection,
+      ),
+      pbrShaderFloat16Active(
+        frameState.cameraStandardProfile ?? internals.standardProfile,
+        internals.device,
+      ),
     ),
     reflectionFallbackDemand: prepared.ssr.reflectionFallbackDemand,
     foldDispatchPlan: dispatchPlan.foldDispatchPlan,
@@ -3080,7 +3114,7 @@ export function encodePreparedFrameCaptures(
     light,
     projectorSpotIndex: volume.spotLightProjector?.spotIndex,
     cloudShadowProjection,
-    elapsedSeconds: clock.elapsedSeconds,
+    elapsedSeconds: surfaceFrameTimeSeconds(internals, prepared.sourceScope, clock.elapsedSeconds),
     hasValidated: meshRows,
     bindGroupCounts,
     lightTextureResamples: attempt.lightTextureResamples,

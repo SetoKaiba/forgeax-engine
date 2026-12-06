@@ -77,3 +77,23 @@ fn packStandardTemporalCoverage(
     motionValid,
   );
 }
+
+// Non-masked temporal packing avoids alpha-test / alpha-hash branches so opaque
+// depth+velocity pipelines keep early-Z / hidden-surface removal intact.
+fn packStandardOpaqueTemporalCoverage(
+  coverage : f32,
+  currentClip : vec4<f32>,
+  previousClip : vec4<f32>,
+  temporalProjection : vec4<f32>,
+  reactive : f32,
+  motionValid : bool,
+) -> vec4<f32> {
+  let reactiveCoverage = resolvePbrTemporalReactive(reactive, coverage, 1.0);
+  return packSceneTemporalV1WithValidity(
+    currentClip,
+    previousClip,
+    temporalProjection,
+    reactiveCoverage,
+    motionValid,
+  );
+}

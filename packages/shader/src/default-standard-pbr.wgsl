@@ -56,7 +56,7 @@ enable primitive_index;
 #endif
 #pragma material_slot deformation
 #ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
-#import forgeax_view::common::{sceneIndexCurrentWorld, sceneIndexDraw, sceneIndexMorphPosition, sceneIndexMorphNormal, sceneIndexMorphTangent, SCENE_INDEX_LOCAL_IDENTITY}
+#import forgeax_view::common::{sceneIndexCurrentWorld, sceneIndexDraw, sceneIndexMorphPosition, sceneIndexMorphNormal, sceneIndexMorphTangent}
 #else
 #import forgeax_view::common::{meshes, instances, meshReceivesShadows}
 #endif
@@ -82,7 +82,7 @@ enable primitive_index;
 #import forgeax_view::common::{projectorTexture, projectorSampler}
 #endif
 #endif
-#import forgeax_pbr::temporal::{applyPbrTemporalCoverage, packStandardTemporalCoverage}
+#import forgeax_pbr::temporal::{applyPbrTemporalCoverage, packStandardTemporalCoverage, packStandardOpaqueTemporalCoverage}
 #import forgeax_pbr::brdf::{setSubsurfaceMaterial, standardOpaqueF0FromDielectric, standardDielectricF0, v_smith, d_ggx}
 #import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
 #import forgeax_pbr::specular_aa::{geometricNormalSpread, shadingNormalSpread, specularAntiAliasedRoughness}
@@ -255,7 +255,7 @@ fn materialTextureFilteringWitness() {
 #endif
 
 #ifdef SKINNING_ENABLED
-#import forgeax_skin::task::{skinTaskDescriptor, skinTaskBlend, skinTaskPosition, skinTaskDirectCandidate, skinTaskPreviousTranslation, skinTaskHistoryValid}
+#import forgeax_skin::task::{skinTaskDescriptor, skinTaskJoint, skinTaskBlendPosition, skinTaskDirectCandidate, skinTaskPreviousTranslation, skinTaskHistoryValid}
 #endif
 
 struct VsIn  {
@@ -585,21 +585,93 @@ fn standardRasterClip(world : vec4<f32>) -> vec4<f32> {
 
 #ifdef SKINNING_ENABLED
 fn vs_main_impl(authored : VsIn, paletteBase : u32, materialAddress : vec3<u32>, temporal : vec2<f32>, translation : vec3<f32>, previousTranslation : vec3<f32>) -> VsOut {
-  let in = standardSurfaceVertex(authored);
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifndef STANDARD_VERTEX_MATERIAL_UNUSED
   material = selectedMaterial(materialAddress.x);
 #endif
 #endif
+  let in = standardSurfaceVertex(authored);
   let localPosition = standardVertexPosition(in);
   let descriptor = skinTaskDescriptor(paletteBase);
-  let skinMatrix = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, false);
-  let skinnedLocal = skinTaskPosition(descriptor, skinMatrix, localPosition, translation);
-  let skinNormal3x3 = mat3x3<f32>(skinMatrix[0].xyz, skinMatrix[1].xyz, skinMatrix[2].xyz);
+  let skinLocal = vec4<f32>(localPosition, 1.0);
+  var blendedPos = vec4<f32>(0.0);
+  var blendedNormal = vec3<f32>(0.0);
+#ifndef STANDARD_TANGENT_INPUT_UNUSED
+  var blendedTangent = vec3<f32>(0.0);
+#endif
+#ifndef STANDARD_OBJECT_BASIS_UNUSED
+  var basis0 = vec3<f32>(0.0);
+  var basis1 = vec3<f32>(0.0);
+  var basis2 = vec3<f32>(0.0);
+#endif
+  if (in.skinWeight.x > 0.0) {
+    let m = skinTaskJoint(descriptor, in.skinIndex.x, false);
+    blendedPos = blendedPos + (m * skinLocal) * in.skinWeight.x;
+    let r = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+    blendedNormal = blendedNormal + (r * in.normal) * in.skinWeight.x;
+#ifndef STANDARD_TANGENT_INPUT_UNUSED
+    blendedTangent = blendedTangent + (r * in.tangent.xyz) * in.skinWeight.x;
+#endif
+#ifndef STANDARD_OBJECT_BASIS_UNUSED
+    basis0 = basis0 + m[0].xyz * in.skinWeight.x;
+    basis1 = basis1 + m[1].xyz * in.skinWeight.x;
+    basis2 = basis2 + m[2].xyz * in.skinWeight.x;
+#endif
+  }
+  if (in.skinWeight.y > 0.0) {
+    let m = skinTaskJoint(descriptor, in.skinIndex.y, false);
+    blendedPos = blendedPos + (m * skinLocal) * in.skinWeight.y;
+    let r = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+    blendedNormal = blendedNormal + (r * in.normal) * in.skinWeight.y;
+#ifndef STANDARD_TANGENT_INPUT_UNUSED
+    blendedTangent = blendedTangent + (r * in.tangent.xyz) * in.skinWeight.y;
+#endif
+#ifndef STANDARD_OBJECT_BASIS_UNUSED
+    basis0 = basis0 + m[0].xyz * in.skinWeight.y;
+    basis1 = basis1 + m[1].xyz * in.skinWeight.y;
+    basis2 = basis2 + m[2].xyz * in.skinWeight.y;
+#endif
+  }
+  if (in.skinWeight.z > 0.0) {
+    let m = skinTaskJoint(descriptor, in.skinIndex.z, false);
+    blendedPos = blendedPos + (m * skinLocal) * in.skinWeight.z;
+    let r = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+    blendedNormal = blendedNormal + (r * in.normal) * in.skinWeight.z;
+#ifndef STANDARD_TANGENT_INPUT_UNUSED
+    blendedTangent = blendedTangent + (r * in.tangent.xyz) * in.skinWeight.z;
+#endif
+#ifndef STANDARD_OBJECT_BASIS_UNUSED
+    basis0 = basis0 + m[0].xyz * in.skinWeight.z;
+    basis1 = basis1 + m[1].xyz * in.skinWeight.z;
+    basis2 = basis2 + m[2].xyz * in.skinWeight.z;
+#endif
+  }
+  if (in.skinWeight.w > 0.0) {
+    let m = skinTaskJoint(descriptor, in.skinIndex.w, false);
+    blendedPos = blendedPos + (m * skinLocal) * in.skinWeight.w;
+    let r = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+    blendedNormal = blendedNormal + (r * in.normal) * in.skinWeight.w;
+#ifndef STANDARD_TANGENT_INPUT_UNUSED
+    blendedTangent = blendedTangent + (r * in.tangent.xyz) * in.skinWeight.w;
+#endif
+#ifndef STANDARD_OBJECT_BASIS_UNUSED
+    basis0 = basis0 + m[0].xyz * in.skinWeight.w;
+    basis1 = basis1 + m[1].xyz * in.skinWeight.w;
+    basis2 = basis2 + m[2].xyz * in.skinWeight.w;
+#endif
+  }
+  var skinnedLocal = blendedPos;
+  if ((descriptor.w & 4u) != 0u) {
+    skinnedLocal = vec4<f32>(blendedPos.xyz + (1.0 - blendedPos.w) * translation, 1.0);
+  }
   var out : VsOut;
-  out.clip = view.worldViewProj * skinnedLocal;
-  let previousSkin = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, true);
-  let previousWorld = skinTaskPosition(descriptor, previousSkin, localPosition,
+  out.clip = standardRasterClip(skinnedLocal);
+#ifdef DIRECTIONAL_SHADOW_SIMPLE
+  _ = temporal;
+  _ = previousTranslation;
+  standardSetLightingChannels(&out, 0xffffffffu);
+#else
+  let previousWorld = skinTaskBlendPosition(descriptor, in.skinIndex, in.skinWeight, true, localPosition,
     select(translation, previousTranslation, skinTaskHistoryValid(descriptor)));
   let currentClip = view.temporalCurrentViewProj * skinnedLocal;
   let previousClip = view.temporalPreviousViewProj * previousWorld;
@@ -608,12 +680,13 @@ fn vs_main_impl(authored : VsIn, paletteBase : u32, materialAddress : vec3<u32>,
     currentClip, previousClip,
     view.temporalProjection, temporal.x, temporal.y >= 0.5 && skinTaskHistoryValid(descriptor)).w;
   out.surfaceData = vec2<u32>(bitcast<u32>(reactiveLane), 0xffffffffu);
+#endif
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
   out.positionOS = localPosition;
 #endif
-  out.worldNormal = vec4<f32>(normalize(skinNormal3x3 * in.normal), vertex_height_fog(view, skinnedLocal.xyz));
+  out.worldNormal = vec4<f32>(normalize(blendedNormal), vertex_height_fog(view, skinnedLocal.xyz));
 #ifndef STANDARD_TANGENT_INPUT_UNUSED
-  let worldTangentXyz = normalize(skinNormal3x3 * in.tangent.xyz);
+  let worldTangentXyz = normalize(blendedTangent);
   out.worldTangent = vec4<f32>(worldTangentXyz, in.tangent.w);
 #endif
 #ifndef STANDARD_UV_INPUT_UNUSED
@@ -630,9 +703,9 @@ fn vs_main_impl(authored : VsIn, paletteBase : u32, materialAddress : vec3<u32>,
   out.color = in.color;
 #endif
 #ifndef STANDARD_OBJECT_BASIS_UNUSED
-  out.objectBasis0 = vec4<f32>(skinMatrix[0].xyz, skinMatrix[1].x);
-  out.objectBasis1 = vec4<f32>(skinMatrix[1].y, skinMatrix[1].z, skinMatrix[2].x, skinMatrix[2].y);
-  out.objectBasis2 = skinMatrix[2].z;
+  out.objectBasis0 = vec4<f32>(basis0, basis1.x);
+  out.objectBasis1 = vec4<f32>(basis1.y, basis1.z, basis2.x, basis2.y);
+  out.objectBasis2 = basis2.z;
 #endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifdef PROBE_BLEND_AVAILABLE
@@ -645,12 +718,12 @@ fn vs_main_impl(authored : VsIn, paletteBase : u32, materialAddress : vec3<u32>,
 }
 #else
 fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorld : mat4x4<f32>, materialAddress : vec4<u32>, temporal : vec3<f32>, meshInstanceIndex : u32) -> VsOut {
-  let in = standardSurfaceVertex(authored);
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifndef STANDARD_VERTEX_MATERIAL_UNUSED
   material = selectedMaterial(materialAddress.x);
 #endif
 #endif
+  let in = standardSurfaceVertex(authored);
   var localPosition = standardVertexPosition(in);
   var waterMeshInstanceIndex = 0u;
 #if WATER_WAVES_AVAILABLE == true
@@ -2259,7 +2332,17 @@ fn fs_depth_masked(in : VsOut, @builtin(front_facing) frontFacing : bool) {
 
 struct TemporalVsOut {
 #ifndef ALPHA_HASH_DISABLED
+#ifdef STANDARD_BINARY_COVERAGE
   @location(10) positionOS : vec3<f32>,
+#else
+#if COVERAGE_ONLY == true
+  @location(10) positionOS : vec3<f32>,
+#else
+#if ALPHA_MASK == true
+  @location(10) positionOS : vec3<f32>,
+#endif
+#endif
+#endif
 #endif
   @location(11) clippingPositionWS : vec3<f32>,
 #ifdef STANDARD_BINARY_COVERAGE
@@ -2333,12 +2416,10 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
 #endif
   let descriptor = skinTaskDescriptor(paletteBase);
-  let currentSkin = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, false);
-  let currentWorld = skinTaskPosition(descriptor, currentSkin, localPosition, translation);
+  let currentWorld = skinTaskBlendPosition(descriptor, in.skinIndex, in.skinWeight, false, localPosition, translation);
   var out : TemporalVsOut;
 #ifndef STANDARD_BINARY_COVERAGE
-  let previousSkin = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, true);
-  let previousWorld = skinTaskPosition(descriptor, previousSkin, localPosition,
+  let previousWorld = skinTaskBlendPosition(descriptor, in.skinIndex, in.skinWeight, true, localPosition,
     select(translation, previousTranslation, skinTaskHistoryValid(descriptor)));
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   out.temporal = vec2<f32>(temporalFlags.x, select(0.0, temporalFlags.y, skinTaskHistoryValid(descriptor)));
@@ -2368,15 +2449,14 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifdef STANDARD_BINARY_COVERAGE
-  let temporalLocalToWorld = sceneIndexCurrentWorld(visible.x) * SCENE_INDEX_LOCAL_IDENTITY;
+  let temporalLocalToWorld = sceneIndexCurrentWorld(visible.x);
 #else
   let draw = sceneIndexDraw(visible.x);
-  let temporalLocalToWorld = draw.world * SCENE_INDEX_LOCAL_IDENTITY;
+  let temporalLocalToWorld = draw.world;
 #endif
-  var currentWorld = temporalLocalToWorld * vec4<f32>(localPosition, 1.0);
+  var currentWorld = standardWorldPosition(temporalLocalToWorld, localPosition);
 #ifndef STANDARD_BINARY_COVERAGE
-  var previousWorld =
-    draw.previousWorld * SCENE_INDEX_LOCAL_IDENTITY * vec4<f32>(localPosition, 1.0);
+  var previousWorld = draw.previousWorld * vec4<f32>(localPosition, 1.0);
 #endif
   var out : TemporalVsOut;
 #ifdef STANDARD_BINARY_COVERAGE
@@ -2387,12 +2467,12 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
   out.temporal = vec3<f32>(draw.temporal, bitcast<f32>(visible.w));
 #endif
 #else
-  var temporalTransformIndex = idx;
+  var temporalTransformIndex = standardLocalInstanceIndex(idx);
 #if WATER_WAVES_AVAILABLE == true
-  temporalTransformIndex = waterMeshInstanceTransformIndex(idx);
+  temporalTransformIndex = waterMeshInstanceTransformIndex(temporalTransformIndex);
 #endif
   let temporalLocalToWorld = meshes[0u].worldFromLocal * instances[temporalTransformIndex].localFromInstance;
-  var currentWorld = temporalLocalToWorld * vec4<f32>(localPosition, 1.0);
+  var currentWorld = standardWorldPosition(temporalLocalToWorld, localPosition);
 #ifndef STANDARD_BINARY_COVERAGE
   var previousWorld = currentWorld;
 #if STORAGE_BUFFER_AVAILABLE == true
@@ -2425,15 +2505,14 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #ifdef STANDARD_BINARY_COVERAGE
   // Authored Water deformation may derive coverage from its previous pose.
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
-  let previousWorld = sceneIndexDraw(visible.x).previousWorld *
-    SCENE_INDEX_LOCAL_IDENTITY * vec4<f32>(localPosition, 1.0);
+  let previousWorld = sceneIndexDraw(visible.x).previousWorld * vec4<f32>(localPosition, 1.0);
 #else
   let previousWorld = meshes[0u].previousWorldFromLocal *
     instances[temporalTransformIndex].previousLocalFromInstance * vec4<f32>(localPosition, 1.0);
 #endif
 #endif
   let deformationInput = waterDeformationInput(waterMeshVertex.bodyIndex, temporalWaterWaveBodyIndex, currentWorld.xyz, previousWorld.xyz,
-    vec3<f32>(0.0, 1.0, 0.0), view.cameraPos, temporalWaterWaveRelativeXZ, select(0u, 1u, temporalWaterFar), waterVertexFlow);
+    normalize(transformNormal(temporalLocalToWorld, in.normal)), view.cameraPos, temporalWaterWaveRelativeXZ, select(0u, 1u, temporalWaterFar), waterVertexFlow);
   let deformation = waterMeshFarContinuity(deformationInput, deform_water_vertex(deformationInput), temporalWaterMeshInstanceIndex);
   currentWorld = vec4<f32>(deformation.currentPositionM, 1.0);
 #ifndef STANDARD_BINARY_COVERAGE
@@ -2451,7 +2530,17 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
   out.waterMeshInstanceIndex = temporalWaterMeshInstanceIndex;
 #endif
 #ifndef ALPHA_HASH_DISABLED
+#ifdef STANDARD_BINARY_COVERAGE
   out.positionOS = localPosition;
+#else
+#if COVERAGE_ONLY == true
+  out.positionOS = localPosition;
+#else
+#if ALPHA_MASK == true
+  out.positionOS = localPosition;
+#endif
+#endif
+#endif
 #endif
   out.clippingPositionWS = currentWorld.xyz;
   out.clip = view.worldViewProj * currentWorld;
@@ -2566,8 +2655,6 @@ fn materialTemporal(in : TemporalVsOut) -> vec4<f32> {
 #endif
 #endif
 
-  // Hashed coverage of this display View follows its temporal sample.
-  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
   var coverageInput = SurfaceInput();
   coverageInput.vertexColor.a = temporalVertexAlpha(in);
   // Scrolling coverage moves with the Surface evaluation of the same View.
@@ -2592,8 +2679,12 @@ fn materialTemporal(in : TemporalVsOut) -> vec4<f32> {
   coverageInput.uv7 = in.uv7;
 #endif
 #endif
-  let coverage = applyPbrTemporalCoverage(
-    evaluateStandardTemporalAlpha(coverageInput, material, material.baseColor.a),
+  let sampledAlpha = evaluateStandardTemporalAlpha(coverageInput, material, material.baseColor.a);
+#ifdef STANDARD_BINARY_COVERAGE
+  // Hashed coverage of this display View follows its temporal sample.
+  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
+  _ = applyPbrTemporalCoverage(
+    sampledAlpha,
 #ifdef ALPHA_CLIPPING_AVAILABLE
     material.alphaCutoff,
 #else
@@ -2615,10 +2706,59 @@ fn materialTemporal(in : TemporalVsOut) -> vec4<f32> {
     vec3<f32>(0.0),
 #endif
   );
-#ifndef STANDARD_BINARY_COVERAGE
-#ifdef COVERAGE_ONLY
+#else
+#if COVERAGE_ONLY == true
+  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
+  _ = applyPbrTemporalCoverage(
+    sampledAlpha,
+#ifdef ALPHA_CLIPPING_AVAILABLE
+    material.alphaCutoff,
+#else
+    0.0,
+#endif
+#ifdef ALPHA_TO_COVERAGE_AVAILABLE
+    material.alphaToCoverage,
+#else
+    0.0,
+#endif
+#ifdef ALPHA_HASH_AVAILABLE
+    material.alphaHash,
+#else
+    0.0,
+#endif
+#ifndef ALPHA_HASH_DISABLED
+    in.positionOS,
+#else
+    vec3<f32>(0.0),
+#endif
+  );
   return vec4<f32>(1.0);
 #else
+#if ALPHA_MASK == true
+  alphaHashTemporalSample = viewAlphaHashSample(in.clip);
+  let coverage = applyPbrTemporalCoverage(
+    sampledAlpha,
+#ifdef ALPHA_CLIPPING_AVAILABLE
+    material.alphaCutoff,
+#else
+    0.0,
+#endif
+#ifdef ALPHA_TO_COVERAGE_AVAILABLE
+    material.alphaToCoverage,
+#else
+    0.0,
+#endif
+#ifdef ALPHA_HASH_AVAILABLE
+    material.alphaHash,
+#else
+    0.0,
+#endif
+#ifndef ALPHA_HASH_DISABLED
+    in.positionOS,
+#else
+    vec3<f32>(0.0),
+#endif
+  );
   return packStandardTemporalCoverage(
     coverage,
 #ifdef ALPHA_HASH_AVAILABLE
@@ -2632,6 +2772,16 @@ fn materialTemporal(in : TemporalVsOut) -> vec4<f32> {
     reactive,
     motionValid,
   );
+#else
+  return packStandardOpaqueTemporalCoverage(
+    sampledAlpha,
+    in.currentClip,
+    in.previousClip,
+    view.temporalProjection,
+    reactive,
+    motionValid,
+  );
+#endif
 #endif
 #endif
 }

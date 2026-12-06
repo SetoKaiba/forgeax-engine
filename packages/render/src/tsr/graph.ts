@@ -9,7 +9,6 @@ import type { BindGroup, BindGroupLayout, Sampler, TextureFormat } from '@forgea
 import { ok, type Result } from '@forgeax/engine-types';
 import { cameraLensProjection } from '../camera-projection';
 import {
-  GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_STORAGE_BINDING,
@@ -119,24 +118,20 @@ function resurrectionSource(frame: RenderPipelineFrame): 0 | 1 | undefined {
 }
 
 /**
- * A persistent snapshot slot: the one the next store overwrites (an empty one, otherwise the
- * oldest), or the one this frame resurrects from. Without a source the store slot stands in; the
- * resurrection passes do not run then.
+ * A persistent snapshot slot that this frame resurrects from. Without a source the oldest/empty slot
+ * stands in as a valid binding; the resurrection passes do not run then.
  */
-function resurrectionTarget(
+function resurrectionSourceTarget(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   kind: ResurrectionKind,
-  role: 'source' | 'store',
   format: RenderPipelineTarget['format'],
   size: 'surface' | { readonly width: number; readonly height: number },
 ): Result<RenderPipelineTarget, RenderGraphError> {
-  const label = `tsr-resurrection-${role}-${kind}`;
+  const label = `tsr-resurrection-source-${kind}`;
   const surface = (frame: RenderPipelineFrame) => {
     const tsr = stateOf(frame).tsr;
     if (tsr === undefined) throw new Error('TSR resurrection is not admitted');
-    const slot =
-      (role === 'source' ? resurrectionSource(frame) : undefined) ??
-      resurrectionStoreSlot(tsr.resurrection);
+    const slot = resurrectionSource(frame) ?? resurrectionStoreSlot(tsr.resurrection);
     return tsr.resurrection.slots[slot][kind];
   };
   return importHistorySurface(
@@ -145,10 +140,7 @@ function resurrectionTarget(
     {
       format,
       size,
-      usage:
-        role === 'store'
-          ? GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING
-          : GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+      usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING,
     },
     surface,
   );
@@ -165,80 +157,22 @@ function resurrectionStore(frame: RenderPipelineFrame) {
   return { tsr, viewProjection, reset, view };
 }
 
-/**
- * Publish this frame's guide, color and stability into the oldest snapshot slot every
- * TSR_RESURRECTION_INTERVAL frames (UE PersistentFrameInterval, TemporalSuperResolution.cpp:1908-1914).
- */
-function addResurrectionStore(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  targets: TypedTemporalResolveTargets,
-  guideWrite: RenderPipelineTarget,
-  capacity: { readonly width: number; readonly height: number },
-  paramsGraphBuffer?: GraphBuffer,
-): Result<void, RenderGraphError> {
-  const guide = resurrectionTarget(graph, 'guide', 'store', TSR_ANALYSIS_FORMATS.guide, capacity);
-  if (!guide.ok) return guide;
-  const color = resurrectionTarget(graph, 'color', 'store', targets.writeColor.format, 'surface');
-  if (!color.ok) return color;
-  const stability = resurrectionTarget(
-    graph,
-    'stability',
-    'store',
-    targets.writeStability.format,
-    'surface',
-  );
-  if (!stability.ok) return stability;
-  // The guide lives on the input lattice; color and stability on the output surface.
-  const pairs = [
-    [guideWrite, guide.value, 'input'],
-    [targets.writeColor, color.value, 'output'],
-    [targets.writeStability, stability.value, 'output'],
-  ] as const;
-  const added = graph.addCopyPass('tsr-resurrection-store', {
-    accesses: [
-      ...pairs.flatMap(([source, destination]) => [
-        { resource: source.view, usage: 'copy-src' as const },
-        { resource: destination.view, usage: 'copy-dst' as const },
-      ]),
-      ...(paramsGraphBuffer === undefined
-        ? []
-        : [{ resource: paramsGraphBuffer, usage: 'copy-src' as const }]),
-    ],
-    executeIf: (frame) => resurrectionStore(frame) !== undefined,
-    encodeDirect(encoder, frame, resources) {
-      const store = resurrectionStore(frame);
-      if (store === undefined) return;
-      const width = store.view?.input.internalWidth ?? frame.targetW;
-      const height = store.view?.input.internalHeight ?? frame.targetH;
-      const slot = resurrectionStoreSlot(store.tsr.resurrection);
-      for (const [source, destination, lattice] of pairs)
-        encoder.copyTextureToTexture(
-          { texture: resources.texture(source.texture).unwrap() },
-          { texture: resources.texture(destination.texture).unwrap() },
-          lattice === 'input'
-            ? { width, height, depthOrArrayLayers: 1 }
-            : { width: frame.targetW, height: frame.targetH, depthOrArrayLayers: 1 },
-        );
-      if (paramsGraphBuffer !== undefined) {
-        encoder.copyBufferToBuffer(
-          resources.buffer(paramsGraphBuffer).unwrap(),
-          22 * 4,
-          store.tsr.exposureHistory,
-          (2 + slot) * 4,
-          4,
-        );
-      }
-      store.tsr.resurrection.pending = {
-        slot,
-        viewProjection: Float32Array.from(store.viewProjection),
-        inputWidth: width,
-        inputHeight: height,
-        exposure: frame.camera.exposure,
-        reset: store.reset,
-      };
-    },
-  });
-  return added.ok ? ok(undefined) : added;
+/** Stage a zero-copy ring-buffer snapshot swap to commit once this frame's submit is accepted. */
+function stageResurrectionSnapshot(
+  frame: RenderPipelineFrame,
+  width: number,
+  height: number,
+): void {
+  const store = resurrectionStore(frame);
+  if (store === undefined) return;
+  store.tsr.resurrection.pending = {
+    slot: resurrectionStoreSlot(store.tsr.resurrection),
+    viewProjection: Float32Array.from(store.viewProjection),
+    inputWidth: width,
+    inputHeight: height,
+    exposure: frame.camera.exposure,
+    reset: store.reset,
+  };
 }
 
 /** The map from the clip of one view-projection to the clip of another, identity when either is unknown. */
@@ -380,6 +314,7 @@ function parameters(
   hasSecondary: boolean,
   hasCoverage: boolean,
   dilatedTemporal = false,
+  enableResurrection = true,
 ) {
   const buffer = getTemporalParamsBuffer(state);
   const scratch = state.tsr?.paramsScratch;
@@ -415,7 +350,9 @@ function parameters(
   writeDepthModel(floats, frame, projection, width);
   writeFlickerTerms(floats, frame, state, previous?.sampleTimeSeconds, width);
   writeClipTerms(floats, active, view, projection);
-  writeResurrectionTerms(floats, words, active, view, state, { width, height });
+  if (enableResurrection) {
+    writeResurrectionTerms(floats, words, active, view, state, { width, height });
+  }
   words[78] = Number(dilatedTemporal);
   const written = frame.runtime.device.queue.writeBuffer(buffer, 0, u8);
   if (!written.ok) throw written.error;
@@ -441,10 +378,19 @@ const CORE_TRANSIENTS = {
   resurrected: { label: 'tsr-resurrected', format: 'rgba16float' },
   spatial: { label: 'tsr-spatial', format: TSR_ANALYSIS_FORMATS.spatial },
   reprojectedMoire: { label: 'tsr-reprojected-moire', format: TSR_ANALYSIS_FORMATS.moire },
-  moireError: { label: 'tsr-flicker-error', format: 'rgba16float' },
 } as const satisfies Record<string, TransientSpec>;
 
-const SHADING_TRANSIENTS = {
+const FUSED_SHADING_TRANSIENTS = {
+  moireRaw: { label: 'tsr-flicker-raw', format: 'rgba16float' },
+  moireError: { label: 'tsr-flicker-error', format: 'r32float' },
+  clampEnergy: { label: 'tsr-clamp-energy', format: 'rgba16float' },
+  clampDelta: { label: 'tsr-clamp-delta', format: 'rgba16float' },
+  resurrectedEnergy: { label: 'tsr-resurrected-clamp-energy', format: 'rgba16float' },
+  resurrectedDelta: { label: 'tsr-resurrected-clamp-delta', format: 'rgba16float' },
+} as const satisfies Record<string, TransientSpec>;
+
+const SPLIT_SHADING_TRANSIENTS = {
+  moireError: { label: 'tsr-flicker-error', format: 'rgba16float' },
   clampedInput: { label: 'tsr-clamped-input', format: 'rgba16float' },
   clampedHistory: { label: 'tsr-clamped-history', format: 'rgba16float' },
   clampEnergy: { label: 'tsr-clamp-energy', format: 'rgba16float' },
@@ -459,7 +405,8 @@ const SHADING_TRANSIENTS = {
 } as const satisfies Record<string, TransientSpec>;
 
 type CoreTransients = Record<keyof typeof CORE_TRANSIENTS, RenderPipelineTarget>;
-type ShadingTransients = Record<keyof typeof SHADING_TRANSIENTS, RenderPipelineTarget>;
+type FusedShadingTransients = Record<keyof typeof FUSED_SHADING_TRANSIENTS, RenderPipelineTarget>;
+type SplitShadingTransients = Record<keyof typeof SPLIT_SHADING_TRANSIENTS, RenderPipelineTarget>;
 
 function createTransientGroup<T extends Record<string, TransientSpec>>(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -486,6 +433,11 @@ interface TsrStageDeclaration {
   readonly executeIf?: (frame: RenderPipelineFrame) => boolean;
 }
 
+interface TsrStageExecutionOptions {
+  readonly enableResurrection: boolean;
+  readonly shaderFloat16: boolean;
+}
+
 /** One staged TSR pass: bind group preparation plus the compute or raster encoder. */
 function addTsrStage(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -493,7 +445,8 @@ function addTsrStage(
   targets: TypedTemporalResolveTargets,
   sceneVelocity: TypedTemporalResolveTargets['sceneVelocity'],
   compute: boolean,
-  paramsGraphBuffer?: GraphBuffer,
+  paramsGraphBuffer: GraphBuffer | undefined,
+  execOptions: TsrStageExecutionOptions,
 ): Result<void, RenderGraphError> {
   const inputDomain = tsrStageIsInputDomain(stage.stage);
   const wgSize = tsrStageWorkgroupSize(stage.stage);
@@ -515,6 +468,7 @@ function addTsrStage(
       targets.secondaryReactivity !== undefined,
       targets.coverage !== undefined,
       leanTemporal,
+      execOptions.enableResurrection,
     );
     const views = [...stage.reads, ...(compute ? stage.writes.map((t) => t.view) : [])].map(
       (view) => resources.textureView(view).unwrap(),
@@ -562,7 +516,7 @@ function addTsrStage(
           ],
         })
         .unwrap();
-      if (cached.length === 2) cached.shift();
+      if (cached.length === 4) cached.shift();
       cached.push({ keys, value: group });
     }
     return { state, params, group };
@@ -572,11 +526,15 @@ function addTsrStage(
     if (ready.state.tsr !== undefined) {
       ready.state.tsr.pendingInput = [ready.params.width, ready.params.height];
       ready.state.tsr.pendingExposure = frame.camera.exposure;
+      if (execOptions.enableResurrection) {
+        stageResurrectionSnapshot(frame, ready.params.width, ready.params.height);
+      }
     }
     stageTemporalGpuWrite((frame as _InternalRenderPipelineContext).frameState, ready.state);
   };
+  const uniqueReads = [...new Set(stage.reads)];
   const accesses = [
-    ...stage.reads.map((resource) => ({ resource, usage: 'sampled-read' as const })),
+    ...uniqueReads.map((resource) => ({ resource, usage: 'sampled-read' as const })),
     ...(paramsGraphBuffer === undefined
       ? []
       : [{ resource: paramsGraphBuffer, usage: 'uniform-read' as const }]),
@@ -603,6 +561,7 @@ function addTsrStage(
             sceneVelocity !== undefined,
             stage.stage === 'reconstruct' && stage.writes.length > (leanReconstruct ? 2 : 3),
             leanReconstruct,
+            execOptions.shaderFloat16,
           );
           const ready = prepare(frame, resources, native);
           pass.setPipeline(native.pipeline);
@@ -645,9 +604,70 @@ function addTsrStage(
   return added;
 }
 
-function buildShadingStages(
+function buildFusedShadingStages(
   core: CoreTransients,
-  shading: ShadingTransients,
+  shading: FusedShadingTransients,
+  opaqueGuide: RenderPipelineTarget,
+  scene: RenderPipelineTarget,
+  moireWrite: RenderPipelineTarget,
+  guideWrite: RenderPipelineTarget,
+  decision: RenderPipelineTarget,
+  resurrects: (frame: RenderPipelineFrame) => boolean,
+): TsrStageDeclaration[] {
+  return [
+    {
+      name: 'tsr-moire-clamp-measure',
+      stage: 'moireClampMeasure',
+      reads: [opaqueGuide.view, core.reprojectedMoire.view, scene.view],
+      writes: [shading.moireRaw],
+    },
+    {
+      name: 'tsr-moire-update-history',
+      stage: 'moireUpdateHistory',
+      reads: [
+        shading.moireRaw.view,
+        opaqueGuide.view,
+        scene.view,
+        core.reprojectedMoire.view,
+        core.historyGcs.view,
+        core.dilateEdge.view,
+      ],
+      writes: [moireWrite, shading.moireError],
+    },
+    {
+      name: 'tsr-clamp-measure',
+      stage: 'clampMeasure',
+      reads: [core.inputGcs.view, core.historyGcs.view, shading.moireError.view],
+      writes: [shading.clampEnergy, shading.clampDelta],
+    },
+    {
+      name: 'tsr-resurrect-clamp-measure',
+      stage: 'resurrectClampMeasure',
+      reads: [core.inputGcs.view, core.resurrected.view, shading.clampDelta.view],
+      writes: [shading.resurrectedEnergy, shading.resurrectedDelta],
+      executeIf: resurrects,
+    },
+    {
+      name: 'tsr-reject',
+      stage: 'reject',
+      reads: [
+        core.inputGcs.view,
+        core.historyGcs.view,
+        shading.clampEnergy.view,
+        shading.clampDelta.view,
+        core.decimate.view,
+        core.resurrected.view,
+        shading.resurrectedEnergy.view,
+        shading.resurrectedDelta.view,
+      ],
+      writes: [guideWrite, decision],
+    },
+  ];
+}
+
+function buildSplitShadingStages(
+  core: CoreTransients,
+  shading: SplitShadingTransients,
   opaqueGuide: RenderPipelineTarget,
   scene: RenderPipelineTarget,
   moireWrite: RenderPipelineTarget,
@@ -684,7 +704,7 @@ function buildShadingStages(
         core.historyGcs.view,
         core.dilateEdge.view,
       ],
-      writes: [moireWrite, core.moireError],
+      writes: [moireWrite, shading.moireError],
     },
     {
       name: 'tsr-clamp',
@@ -699,7 +719,7 @@ function buildShadingStages(
         core.inputGcs.view,
         shading.clampedInput.view,
         shading.clampedHistory.view,
-        core.moireError.view,
+        shading.moireError.view,
       ],
       writes: [shading.clampEnergy, shading.clampDelta],
     },
@@ -767,26 +787,23 @@ function declareAnalysisAndResurrection(
     size: capacity,
   });
   if (!decision.ok) return decision;
-  const resurrectionGuide = resurrectionTarget(
+  const resurrectionGuide = resurrectionSourceTarget(
     graph,
     'guide',
-    'source',
     TSR_ANALYSIS_FORMATS.guide,
     capacity,
   );
   if (!resurrectionGuide.ok) return resurrectionGuide;
-  const resurrectedColor = resurrectionTarget(
+  const resurrectedColor = resurrectionSourceTarget(
     graph,
     'color',
-    'source',
     targets.writeColor.format,
     'surface',
   );
   if (!resurrectedColor.ok) return resurrectedColor;
-  const resurrectedStability = resurrectionTarget(
+  const resurrectedStability = resurrectionSourceTarget(
     graph,
     'stability',
-    'source',
     targets.writeStability.format,
     'surface',
   );
@@ -819,16 +836,253 @@ function resolveTemporalHistoryTargets(
   };
 }
 
+function addExposureSyncPass(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  targets: TypedTemporalResolveTargets,
+  leanTemporal: boolean,
+  enableResurrection: boolean,
+  autoExposureState?: GraphBuffer,
+): Result<GraphBuffer | undefined, RenderGraphError> {
+  if (autoExposureState === undefined) return ok(undefined);
+  const imported = graph.importBuffer(
+    'tsr-params',
+    {
+      size: TSR_PARAMS_BYTES,
+      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
+    },
+    (frame) => getTemporalParamsBuffer(stateOf(frame)),
+  );
+  if (!imported.ok) return imported;
+  const paramsGraphBuffer = imported.value;
+  const synced = graph.addCopyPass('tsr-exposure-sync', {
+    accesses: [
+      { resource: autoExposureState, usage: 'copy-src' },
+      { resource: paramsGraphBuffer, usage: 'copy-dst' },
+    ],
+    encodeDirect(encoder, frame, resources) {
+      const state = stateOf(frame);
+      const tsr = state.tsr;
+      const params = parameters(
+        frame,
+        state,
+        targets.secondaryReactivity !== undefined,
+        targets.coverage !== undefined,
+        leanTemporal,
+        enableResurrection,
+      );
+      const frameState = (frame as _InternalRenderPipelineContext).frameState;
+      const auto =
+        frameState.pendingAutoExposureGpuResources ?? frameState.autoExposureGpuResources;
+      const hasGpuExposure = hasValidAutoExposureState(auto);
+      const autoBuf = resources.buffer(autoExposureState).unwrap();
+      if (hasGpuExposure) {
+        encoder.copyBufferToBuffer(autoBuf, 0, params.buffer, 22 * 4, 4);
+      }
+      if (tsr === undefined) return;
+      const readIdx = temporalReadIndex(state);
+      const writeIdx = temporalWriteIndex(state);
+      encoder.copyBufferToBuffer(tsr.exposureHistory, readIdx * 4, params.buffer, 23 * 4, 4);
+      const srcBuf = hasGpuExposure ? autoBuf : params.buffer;
+      const srcOff = hasGpuExposure ? 0 : 22 * 4;
+      encoder.copyBufferToBuffer(srcBuf, srcOff, tsr.exposureHistory, writeIdx * 4, 4);
+      if (!enableResurrection) return;
+      const source = resurrectionSource(frame);
+      if (source !== undefined) {
+        encoder.copyBufferToBuffer(tsr.exposureHistory, (2 + source) * 4, params.buffer, 77 * 4, 4);
+      }
+      const store = resurrectionStore(frame);
+      if (store !== undefined) {
+        const storeSlot = resurrectionStoreSlot(store.tsr.resurrection);
+        encoder.copyBufferToBuffer(srcBuf, srcOff, tsr.exposureHistory, (2 + storeSlot) * 4, 4);
+      }
+    },
+  });
+  return synced.ok ? ok(paramsGraphBuffer) : synced;
+}
+
+interface FastTsrTargets {
+  readonly guideRead: RenderPipelineTarget;
+  readonly guideWrite: RenderPipelineTarget;
+  readonly dilatedCurrent: RenderPipelineTarget;
+  readonly previousTemporal: RenderPipelineTarget;
+  readonly decision: RenderPipelineTarget;
+  readonly dilateEdge: RenderPipelineTarget;
+}
+
+function declareFastTsrTargets(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  targets: TypedTemporalResolveTargets,
+  capacity: { readonly width: number; readonly height: number },
+  compute: boolean,
+  leanTemporal: boolean,
+): Result<FastTsrTargets, RenderGraphError> {
+  const guideRead = analysisTarget(graph, 'guide', 'read', capacity, compute);
+  if (!guideRead.ok) return guideRead;
+  const guideWrite = analysisTarget(graph, 'guide', 'write', capacity, compute);
+  if (!guideWrite.ok) return guideWrite;
+  const dilatedRead = compute
+    ? analysisTarget(graph, 'dilated', 'read', capacity, compute)
+    : ok(undefined);
+  if (!dilatedRead.ok) return dilatedRead;
+  const dilatedWrite = compute
+    ? analysisTarget(graph, 'dilated', 'write', capacity, compute)
+    : ok(undefined);
+  if (!dilatedWrite.ok) return dilatedWrite;
+  const decision = createRenderPipelineTarget(graph, 'tsr-rejection', {
+    format: TSR_ANALYSIS_FORMATS.decision,
+    size: capacity,
+  });
+  if (!decision.ok) return decision;
+  const dilateEdge = createRenderPipelineTarget(graph, 'tsr-dilate-edge', {
+    format: TSR_ANALYSIS_FORMATS.dilateEdge,
+    size: capacity,
+  });
+  if (!dilateEdge.ok) return dilateEdge;
+  const usePersistentDilated =
+    leanTemporal && dilatedWrite.value !== undefined && dilatedRead.value !== undefined;
+  const fallbackDilated = usePersistentDilated
+    ? ok(dilatedWrite.value)
+    : createRenderPipelineTarget(graph, 'tsr-dilated', {
+        format: TSR_ANALYSIS_FORMATS.dilated,
+        size: capacity,
+      });
+  if (!fallbackDilated.ok) return fallbackDilated;
+  const { dilatedCurrent, previousTemporal } = resolveTemporalHistoryTargets(
+    leanTemporal,
+    dilatedWrite.value,
+    dilatedRead.value,
+    fallbackDilated.value,
+    targets.historyTemporal,
+  );
+  return ok({
+    guideRead: guideRead.value,
+    guideWrite: guideWrite.value,
+    dilatedCurrent,
+    previousTemporal,
+    decision: decision.value,
+    dilateEdge: dilateEdge.value,
+  });
+}
+
+function buildFastTsrStages(
+  targets: TypedTemporalResolveTargets,
+  fast: FastTsrTargets,
+  leanTemporal: boolean,
+  compute: boolean,
+  writeHalf: RenderPipelineTarget | undefined,
+): TsrStageDeclaration[] {
+  const temporalPlaceholder =
+    targets.sceneVelocity === undefined ? targets.currentTemporal : fast.previousTemporal;
+  const coverageView = (targets.coverage ?? temporalPlaceholder).view;
+  const reactivityView = (targets.secondaryReactivity ?? temporalPlaceholder).view;
+  return [
+    {
+      name: 'tsr-dilate',
+      stage: 'dilate',
+      reads: [targets.currentTemporal.view],
+      writes: [fast.dilatedCurrent, fast.dilateEdge],
+    },
+    {
+      name: 'tsr-fast-reject',
+      stage: 'fastReject',
+      reads: [
+        targets.scene.view,
+        fast.dilatedCurrent.view,
+        fast.guideRead.view,
+        fast.previousTemporal.view,
+        coverageView,
+        fast.dilateEdge.view,
+      ],
+      writes: [fast.guideWrite, fast.decision],
+    },
+    {
+      name: 'tsr-reconstruct',
+      stage: 'reconstruct',
+      reads: [
+        targets.scene.view,
+        fast.dilatedCurrent.view,
+        targets.historyColor.view,
+        fast.previousTemporal.view,
+        targets.historyStability.view,
+        fast.decision.view,
+        reactivityView,
+        coverageView,
+        fast.decision.view,
+        targets.historyColor.view,
+        targets.historyStability.view,
+        fast.dilateEdge.view,
+      ],
+      writes: [
+        targets.writeColor,
+        ...(leanTemporal ? [] : [targets.writeTemporal]),
+        targets.writeStability,
+        ...(compute && writeHalf !== undefined ? [writeHalf] : []),
+      ],
+    },
+  ];
+}
+
+function addFastTsrPasses(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  targets: TypedTemporalResolveTargets,
+  capacity: { readonly width: number; readonly height: number },
+  compute: boolean,
+  writeHalf: RenderPipelineTarget | undefined,
+  autoExposureState: GraphBuffer | undefined,
+  shaderFloat16: boolean,
+): Result<void, RenderGraphError> {
+  const leanTemporal =
+    compute && targets.coverage === undefined && targets.secondaryReactivity === undefined;
+  const fast = declareFastTsrTargets(graph, targets, capacity, compute, leanTemporal);
+  if (!fast.ok) return fast;
+  const exposureSync = addExposureSyncPass(graph, targets, leanTemporal, false, autoExposureState);
+  if (!exposureSync.ok) return exposureSync;
+  const stages = buildFastTsrStages(targets, fast.value, leanTemporal, compute, writeHalf);
+  const execOptions: TsrStageExecutionOptions = { enableResurrection: false, shaderFloat16 };
+  for (const stage of stages) {
+    const added = addTsrStage(
+      graph,
+      stage,
+      targets,
+      targets.sceneVelocity,
+      compute,
+      exposureSync.value,
+      execOptions,
+    );
+    if (!added.ok) return added;
+  }
+  return ok(undefined);
+}
+
+export interface TsrPassOptions {
+  readonly quality?: 'standard' | 'fast' | undefined;
+  readonly shaderFloat16?: boolean | undefined;
+}
+
 /** Declare independent input-domain analysis and output-domain reconstruction in one graph. */
 export function addTsrPasses(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   targets: TypedTemporalResolveTargets,
-  opaqueGuide: RenderPipelineTarget,
+  opaqueGuide: RenderPipelineTarget | undefined,
   capacity: { readonly width: number; readonly height: number },
   compute = true,
   writeHalf?: RenderPipelineTarget,
   autoExposureState?: GraphBuffer,
+  options?: TsrPassOptions,
 ): Result<void, RenderGraphError> {
+  const shaderFloat16 = options?.shaderFloat16 === true;
+  if (options?.quality === 'fast') {
+    return addFastTsrPasses(
+      graph,
+      targets,
+      capacity,
+      compute,
+      writeHalf,
+      autoExposureState,
+      shaderFloat16,
+    );
+  }
+  if (opaqueGuide === undefined) throw new Error('TSR standard quality requires opaqueGuide');
   const persistent = declareAnalysisAndResurrection(graph, targets, capacity, compute);
   if (!persistent.ok) return persistent;
   const {
@@ -845,83 +1099,41 @@ export function addTsrPasses(
   } = persistent.value;
   const leanTemporal =
     compute && targets.coverage === undefined && targets.secondaryReactivity === undefined;
-  let paramsGraphBuffer: GraphBuffer | undefined;
-  if (autoExposureState !== undefined) {
-    const imported = graph.importBuffer(
-      'tsr-params',
-      {
-        size: TSR_PARAMS_BYTES,
-        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      },
-      (frame) => getTemporalParamsBuffer(stateOf(frame)),
-    );
-    if (!imported.ok) return imported;
-    paramsGraphBuffer = imported.value;
-    const synced = graph.addCopyPass('tsr-exposure-sync', {
-      accesses: [
-        { resource: autoExposureState, usage: 'copy-src' },
-        { resource: paramsGraphBuffer, usage: 'copy-dst' },
-      ],
-      encodeDirect(encoder, frame, resources) {
-        const state = stateOf(frame);
-        const tsr = state.tsr;
-        const params = parameters(
-          frame,
-          state,
-          targets.secondaryReactivity !== undefined,
-          targets.coverage !== undefined,
-          leanTemporal,
-        );
-        const frameState = (frame as _InternalRenderPipelineContext).frameState;
-        const auto =
-          frameState.pendingAutoExposureGpuResources ?? frameState.autoExposureGpuResources;
-        const hasGpuExposure = hasValidAutoExposureState(auto);
-        const autoBuf = resources.buffer(autoExposureState).unwrap();
-        if (hasGpuExposure) {
-          encoder.copyBufferToBuffer(autoBuf, 0, params.buffer, 22 * 4, 4);
-        }
-        if (tsr !== undefined) {
-          const readIdx = temporalReadIndex(state);
-          const writeIdx = temporalWriteIndex(state);
-          encoder.copyBufferToBuffer(tsr.exposureHistory, readIdx * 4, params.buffer, 23 * 4, 4);
-          const source = resurrectionSource(frame);
-          if (source !== undefined) {
-            encoder.copyBufferToBuffer(
-              tsr.exposureHistory,
-              (2 + source) * 4,
-              params.buffer,
-              77 * 4,
-              4,
-            );
-          }
-          encoder.copyBufferToBuffer(
-            hasGpuExposure ? autoBuf : params.buffer,
-            hasGpuExposure ? 0 : 22 * 4,
-            tsr.exposureHistory,
-            writeIdx * 4,
-            4,
-          );
-        }
-      },
-    });
-    if (!synced.ok) return synced;
-  }
+  const exposureSync = addExposureSyncPass(graph, targets, leanTemporal, true, autoExposureState);
+  if (!exposureSync.ok) return exposureSync;
+  const paramsGraphBuffer = exposureSync.value;
   const coreResult = createTransientGroup(graph, CORE_TRANSIENTS, capacity);
   if (!coreResult.ok) return coreResult;
   const core = coreResult.value;
-  const shadingResult = createTransientGroup(graph, SHADING_TRANSIENTS, capacity);
-  if (!shadingResult.ok) return shadingResult;
   const resurrects = (frame: RenderPipelineFrame) => resurrectionSource(frame) !== undefined;
-  const shadingStages = buildShadingStages(
-    core,
-    shadingResult.value,
-    opaqueGuide,
-    targets.scene,
-    moireWrite,
-    guideWrite,
-    decision,
-    resurrects,
-  );
+  let shadingStages: TsrStageDeclaration[];
+  if (compute) {
+    const shadingResult = createTransientGroup(graph, FUSED_SHADING_TRANSIENTS, capacity);
+    if (!shadingResult.ok) return shadingResult;
+    shadingStages = buildFusedShadingStages(
+      core,
+      shadingResult.value,
+      opaqueGuide,
+      targets.scene,
+      moireWrite,
+      guideWrite,
+      decision,
+      resurrects,
+    );
+  } else {
+    const shadingResult = createTransientGroup(graph, SPLIT_SHADING_TRANSIENTS, capacity);
+    if (!shadingResult.ok) return shadingResult;
+    shadingStages = buildSplitShadingStages(
+      core,
+      shadingResult.value,
+      opaqueGuide,
+      targets.scene,
+      moireWrite,
+      guideWrite,
+      decision,
+      resurrects,
+    );
+  }
   const { dilatedCurrent, previousTemporal } = resolveTemporalHistoryTargets(
     leanTemporal,
     dilatedWrite,
@@ -992,9 +1204,18 @@ export function addTsrPasses(
       ],
     },
   ];
+  const execOptions: TsrStageExecutionOptions = { enableResurrection: true, shaderFloat16 };
   for (const stage of stages) {
-    const added = addTsrStage(graph, stage, targets, sceneVelocity, compute, paramsGraphBuffer);
+    const added = addTsrStage(
+      graph,
+      stage,
+      targets,
+      sceneVelocity,
+      compute,
+      paramsGraphBuffer,
+      execOptions,
+    );
     if (!added.ok) return added;
   }
-  return addResurrectionStore(graph, targets, guideWrite, capacity, paramsGraphBuffer);
+  return ok(undefined);
 }

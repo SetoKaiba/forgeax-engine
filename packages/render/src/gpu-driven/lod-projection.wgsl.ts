@@ -80,6 +80,25 @@ struct LodCrossfade {
   paired: bool,
 };
 
+// Compact register-resident view of up to 8 LOD levels (40 bytes vs 256 bytes
+// for array<GpuSceneLod, 8>), avoiding stack-frame spills in cull kernels.
+struct LodChainView {
+  screenSizesLo: vec4<f32>,
+  screenSizesHi: vec4<f32>,
+  hysteresis: f32,
+  readyMask: u32,
+};
+
+fn lodScreenSize(rows: LodChainView, level: u32) -> f32 {
+  let half = select(rows.screenSizesLo, rows.screenSizesHi, level >= 4u);
+  let pair = select(half.xy, half.zw, (level & 2u) != 0u);
+  return select(pair.x, pair.y, (level & 1u) != 0u);
+}
+
+fn lodIsReady(rows: LodChainView, level: u32) -> bool {
+  return (rows.readyMask & (1u << level)) != 0u;
+}
+
 fn lodFinite(value: f32) -> bool {
   return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
@@ -109,14 +128,14 @@ fn selectLodLevel(
   height: f32,
   previousLevel: u32,
   historyValid: bool,
-  rows: array<GpuSceneLod, ${LOD_PROJECTION_ROW_CAPACITY}>,
+  rows: LodChainView,
   levelCount: u32,
 ) -> u32 {
   if (levelCount <= 1u || !lodFinite(height) || height <= 0.0) { return 0u; }
   let lowest = min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u) - 1u;
   var selected = lowest;
   for (var level = 0u; level < lowest; level += 1u) {
-    if (height >= rows[level + 1u].screenSize) {
+    if (height >= lodScreenSize(rows, level + 1u)) {
       selected = level;
       break;
     }
@@ -125,39 +144,40 @@ fn selectLodLevel(
     // A downgrade crosses the threshold below the previous level; an upgrade
     // the one that introduced it. Both stay adjacent to the previous level
     // even when the raw choice jumps several levels.
-    let hysteresis = clamp(rows[0].hysteresis, 0.0, 0.99);
+    let hysteresis = clamp(rows.hysteresis, 0.0, 0.99);
     if (selected > previousLevel) {
-      if (height >= rows[previousLevel + 1u].screenSize * (1.0 - hysteresis)) {
+      if (height >= lodScreenSize(rows, previousLevel + 1u) * (1.0 - hysteresis)) {
         selected = previousLevel;
       }
-    } else if (height < rows[previousLevel].screenSize * (1.0 + hysteresis)) {
+    } else if (height < lodScreenSize(rows, previousLevel) * (1.0 + hysteresis)) {
       selected = previousLevel;
     }
   }
   for (var level = selected; level > 0u; level -= 1u) {
-    if (rows[level].ready != 0u) { return level; }
+    if (lodIsReady(rows, level)) { return level; }
   }
   return 0u;
 }
 
 fn lodCrossfade(
   height: f32,
-  rows: array<GpuSceneLod, ${LOD_PROJECTION_ROW_CAPACITY}>,
+  rows: LodChainView,
   levelCount: u32,
 ) -> LodCrossfade {
-  let hysteresis = rows[0].hysteresis;
+  if (levelCount <= 1u) { return LodCrossfade(0u, 0.0, false); }
+  let hysteresis = rows.hysteresis;
   if (lodFinite(height) && height > 0.0 && hysteresis > 0.0) {
     let lowest = min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u) - 1u;
     for (var level = 0u; level < lowest; level += 1u) {
-      let threshold = rows[level + 1u].screenSize;
+      let threshold = lodScreenSize(rows, level + 1u);
       // Midpoints to both neighbouring thresholds bound the band, so even
       // dense authoring never admits three levels at once.
       var halfWidth = threshold * min(hysteresis, 0.99);
       if (level > 0u) {
-        halfWidth = min(halfWidth, (rows[level].screenSize - threshold) * 0.5);
+        halfWidth = min(halfWidth, (lodScreenSize(rows, level) - threshold) * 0.5);
       }
       var next = 0.0;
-      if (level + 1u < lowest) { next = rows[level + 2u].screenSize; }
+      if (level + 1u < lowest) { next = lodScreenSize(rows, level + 2u); }
       halfWidth = min(halfWidth, (threshold - next) * 0.5);
       if (
         halfWidth <= 0.0 ||
@@ -166,7 +186,7 @@ fn lodCrossfade(
       ) {
         continue;
       }
-      if (rows[level].ready == 0u || rows[level + 1u].ready == 0u) { break; }
+      if (!lodIsReady(rows, level) || !lodIsReady(rows, level + 1u)) { break; }
       let fade = 0.5 + (threshold - height) / (2.0 * halfWidth);
       return LodCrossfade(level, fade, true);
     }
@@ -179,11 +199,11 @@ fn lodCrossfade(
 // neither selection nor cross-fade reaches that level.
 fn lodCoarsestHeight(
   coarsest: u32,
-  rows: array<GpuSceneLod, ${LOD_PROJECTION_ROW_CAPACITY}>,
+  rows: LodChainView,
   levelCount: u32,
 ) -> f32 {
   let level = coarsest + 1u;
   if (level >= min(levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u)) { return 0.0; }
-  return rows[level].screenSize * (1.0 + rows[0].hysteresis);
+  return lodScreenSize(rows, level) * (1.0 + rows.hysteresis);
 }
 `;

@@ -224,9 +224,9 @@ function createState(
     ];
     const colorSize =
       algorithm === 'scene-color' ? ssrColorExtent({ width, height }) : { width, height };
-    // Persistent snapshots only receive copies and are sampled; they never need storage usage.
+    // Persistent snapshot slots participate in zero-copy ring-buffer swaps with the active history pair.
     const resurrectionSlot = (slot: string): TsrResurrectionSlot => {
-      const copy = (label: string, w: number, h: number, format: TextureFormat) =>
+      const alloc = (label: string, w: number, h: number, format: TextureFormat) =>
         createSurface(
           device,
           childScope,
@@ -234,14 +234,14 @@ function createState(
           w,
           h,
           format,
-          false,
+          storage,
           1,
-          true,
+          false,
         );
       return {
-        guide: copy('guide', guideWidth, guideHeight, TSR_ANALYSIS_FORMATS.guide),
-        color: copy('color', width, height, TEMPORAL_HISTORY_FORMATS.color),
-        stability: copy('stability', width, height, 'rgba8unorm'),
+        guide: alloc('guide', guideWidth, guideHeight, TSR_ANALYSIS_FORMATS.guide),
+        color: alloc('color', width, height, TEMPORAL_HISTORY_FORMATS.color),
+        stability: alloc('stability', width, height, 'rgba8unorm'),
         viewProjection: new Float32Array(16),
         storedAt: undefined,
         inputWidth: 0,
@@ -568,7 +568,19 @@ export function commitTemporalGpuSubmit(state: TemporalGpuState): boolean {
     state.tsr.guideExposure[state.pendingIndex] = state.tsr.pendingExposure;
     state.tsr.pendingExposure = undefined;
   }
-  if (state.tsr !== undefined) commitResurrection(state.tsr.resurrection);
+  if (state.tsr !== undefined) {
+    commitResurrection(
+      state.tsr.resurrection,
+      state.mode === 'tsr'
+        ? {
+            guide: state.tsr.guide,
+            color: state.color,
+            stability: state.stability,
+            writeIndex: state.pendingIndex,
+          }
+        : undefined,
+    );
+  }
   state.readIndex = state.pendingIndex;
   state.pendingIndex = undefined;
   state.valid = true;

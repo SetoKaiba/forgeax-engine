@@ -4,6 +4,8 @@
 #import forgeax_view::output_encoding::{clampToOutputGamut}
 
 const TONEMAP_LUMINANCE_EPSILON : f32 = 1e-5;
+// Pipeline override: 255u selects the uniform mode; 0u..8u specializes one curve at PSO creation.
+@id(64010) override TONEMAP_MODE : u32 = 255u;
 
 fn tonemapReinhardExtended(color : vec3<f32>, whitePoint : f32) -> vec3<f32> {
   let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -257,24 +259,28 @@ fn ueFilmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
   let shoulderScale = 1.0 + UE_FILM_WHITE_CLIP - UE_FILM_SHOULDER;
   let inMatch = 0.18;
   let outMatch = 0.18;
-  var toeMatch : f32;
-  if (UE_FILM_TOE > 0.8) {
-    toeMatch = (1.0 - UE_FILM_TOE - outMatch) / UE_FILM_SLOPE + log2(inMatch) * 0.30102999566;
-  } else {
-    let bt = (outMatch + UE_FILM_BLACK_CLIP) / toeScale - 1.0;
-    toeMatch = log2(inMatch) * 0.30102999566 - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / UE_FILM_SLOPE);
-  }
+  // Derived from fixed default filmic constants (slope 0.88, toe 0.55, shoulder 0.26).
+  let bt = (outMatch + UE_FILM_BLACK_CLIP) / toeScale - 1.0;
+  let toeMatch = log2(inMatch) * 0.30102999566 - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / UE_FILM_SLOPE);
   let straightMatch = (1.0 - UE_FILM_TOE) / UE_FILM_SLOPE - toeMatch;
   let shoulderMatch = UE_FILM_SHOULDER / UE_FILM_SLOPE - straightMatch;
 
   let logColor = log10v(max(working, vec3<f32>(1e-10)));
   let straightColor = UE_FILM_SLOPE * (logColor + vec3<f32>(straightMatch));
-  var toeColor = vec3<f32>(-UE_FILM_BLACK_CLIP)
-    + (2.0 * toeScale) / (vec3<f32>(1.0) + exp((-2.0 * UE_FILM_SLOPE / toeScale) * (logColor - vec3<f32>(toeMatch))));
-  var shoulderColor = vec3<f32>(1.0 + UE_FILM_WHITE_CLIP)
-    - (2.0 * shoulderScale) / (vec3<f32>(1.0) + exp((2.0 * UE_FILM_SLOPE / shoulderScale) * (logColor - vec3<f32>(shoulderMatch))));
-  toeColor = select(straightColor, toeColor, logColor < vec3<f32>(toeMatch));
-  shoulderColor = select(straightColor, shoulderColor, logColor > vec3<f32>(shoulderMatch));
+  var toeColor = straightColor;
+  let inToe = logColor < vec3<f32>(toeMatch);
+  if (any(inToe)) {
+    let toeCurve = vec3<f32>(-UE_FILM_BLACK_CLIP)
+      + (2.0 * toeScale) / (vec3<f32>(1.0) + exp((-2.0 * UE_FILM_SLOPE / toeScale) * (logColor - vec3<f32>(toeMatch))));
+    toeColor = select(straightColor, toeCurve, inToe);
+  }
+  var shoulderColor = straightColor;
+  let inShoulder = logColor > vec3<f32>(shoulderMatch);
+  if (any(inShoulder)) {
+    let shoulderCurve = vec3<f32>(1.0 + UE_FILM_WHITE_CLIP)
+      - (2.0 * shoulderScale) / (vec3<f32>(1.0) + exp((2.0 * UE_FILM_SLOPE / shoulderScale) * (logColor - vec3<f32>(shoulderMatch))));
+    shoulderColor = select(straightColor, shoulderCurve, inShoulder);
+  }
 
   var t = clamp((logColor - vec3<f32>(toeMatch)) / (shoulderMatch - toeMatch), vec3<f32>(0.0), vec3<f32>(1.0));
   if (shoulderMatch < toeMatch) {
@@ -306,8 +312,9 @@ fn tonemapUeFilmic(color : vec3<f32>) -> vec3<f32> {
   return clamp(srgbFromAp1(ap1), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn mapTone(sample : vec3<f32>, exposure : f32, whitePoint : f32, mode : u32, outputGamut : u32) -> vec3<f32> {
+fn mapTone(sample : vec3<f32>, exposure : f32, whitePoint : f32, dynamicMode : u32, outputGamut : u32) -> vec3<f32> {
   let exposed : vec3<f32> = sample * exposure;
+  let mode = select(TONEMAP_MODE, dynamicMode, TONEMAP_MODE == 255u);
   var mapped : vec3<f32>;
   switch (mode) {
     case 1u: { mapped = tonemapReinhardExtended(exposed, whitePoint); }

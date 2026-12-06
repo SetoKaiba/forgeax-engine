@@ -649,7 +649,26 @@ export async function verifyManagedShadowRecording(): Promise<void> {
     temporalScene.rebuild(temporalSources);
     const temporalTopology = new BatchTopology();
     temporalTopology.rebuild(temporalScene.slotsSnapshot());
-    for (const levels of [1, 2]) {
+    for (const entry of [
+      {
+        label: 'ineligible custom material',
+        material: 'game::custom',
+        screenSizes: [1, 0.5],
+        expected: [0.25, 0.75],
+      },
+      {
+        label: 'accepted GPU LOD levels=1',
+        material: 'forgeax::default-standard-pbr',
+        screenSizes: [1],
+        expected: [0, 0],
+      },
+      {
+        label: 'accepted GPU LOD levels=2',
+        material: 'forgeax::default-standard-pbr',
+        screenSizes: [1, 0.5],
+        expected: [0, 0],
+      },
+    ]) {
       const temporalSelection = new GpuDrawSelection(
         temporalTopology
           .query(temporalTopology.sourcePlan(), undefined)
@@ -657,12 +676,12 @@ export async function verifyManagedShadowRecording(): Promise<void> {
             ...batch,
             prepared: {
               identity: {
-                material: 'forgeax::default-standard-pbr',
+                material: entry.material,
                 deformation: 'rigid',
                 geometry: 'triangle',
               },
             } as PreparedGpuDrivenDraw,
-            lod: { screenSizes: levels === 1 ? [1] : [1, 0.5], ranges: [] },
+            lod: { screenSizes: entry.screenSizes, ranges: [] },
           })),
       );
       const temporalContext = {
@@ -675,8 +694,8 @@ export async function verifyManagedShadowRecording(): Promise<void> {
       };
       expect(
         sample(await depth(f, temporalContext, 0, undefined, false, undefined, true, 'temporal')),
-        `accepted GPU LOD levels=${levels}`,
-      ).toEqual(levels === 1 ? [0.25, 0.75] : [0, 0]);
+        entry.label,
+      ).toEqual(entry.expected);
     }
 
     // One entity, mixed primitive types, reordered sparse source draw IDs and

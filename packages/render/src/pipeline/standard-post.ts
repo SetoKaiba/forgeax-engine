@@ -80,6 +80,7 @@ import {
   type TypedTemporalResolveTargets,
 } from '../typed-render-graph-primitives';
 import { addWaterFluidGraph } from '../water/fluid-graph';
+import { addBloomFilterComputePass, BLOOM_COMPUTE_FILTER_PASS } from './bloom-compute';
 import { addPostSceneColorHalf, declarePostSceneColorHalf } from './post-scene-color';
 import {
   renderExtentSize,
@@ -87,6 +88,7 @@ import {
   renderInternalSize,
   temporalAnalysisCapacity,
 } from './render-extent';
+import { deviceSupportsShaderFloat16 } from './shader-f16';
 import { addSingleLayerMediumRawDepthProducer } from './single-layer-medium-passes';
 import type { WaterInfoGraphTargets } from './standard-build-context';
 import {
@@ -381,6 +383,53 @@ function inspectBloomGraphOutput(
   return { extent, bloomScene: bloomScene ?? scene };
 }
 
+function matchesBloomReducer(
+  pass: BloomPass | undefined,
+  firstSource: string,
+  levelCount: number,
+): boolean {
+  return (
+    pass?.kind === 'compute' &&
+    pass.accesses.length === levelCount &&
+    matchesAccess(pass.accesses[0], firstSource, 'sampled-read') &&
+    pass.accesses.every(
+      (access, index) =>
+        index === 0 || matchesAccess(access, `bloom-downsample-${index}`, 'storage-write'),
+    )
+  );
+}
+
+function matchesBloomComputeFilter(
+  pass: BloomPass | undefined,
+  firstSource: string,
+  levelCount: number,
+): boolean {
+  if (pass?.kind !== 'compute' || pass.accesses.length !== 3 * levelCount) return false;
+  for (let level = 0; level < levelCount; level++) {
+    const source = level === 0 ? firstSource : `bloom-downsample-${level}`;
+    if (!matchesAccess(pass.accesses[level], source, 'sampled-read')) return false;
+    if (
+      !matchesAccess(
+        pass.accesses[levelCount + level],
+        `bloom-horizontal-${level}`,
+        'sampled-storage-write',
+      )
+    )
+      return false;
+  }
+  for (let level = 1; level < levelCount; level++) {
+    if (
+      !matchesAccess(
+        pass.accesses[2 * levelCount + level - 1],
+        `bloom-vertical-${level}`,
+        'sampled-storage-write',
+      )
+    )
+      return false;
+  }
+  return matchesAccess(pass.accesses[3 * levelCount - 1], 'bloom-vertical-0', 'storage-write');
+}
+
 /** Derive Bloom target/pass facts solely from the compiled Standard graph. */
 export function inspectStandardBloomGraph(
   graph: CompiledRenderGraphInfo | undefined,
@@ -408,7 +457,8 @@ export function inspectStandardBloomGraph(
 
   const levelDimensions = deriveStandardBloomLevels(extent.width, extent.height, levelCount);
   const prefilter = find('bloom-prefilter');
-  const firstSource = find('bloom-horizontal-0')?.accesses[0]?.resource;
+  const filterPass = find(BLOOM_COMPUTE_FILTER_PASS);
+  const firstSource = (filterPass ?? find('bloom-horizontal-0'))?.accesses[0]?.resource;
   const sharedSeed = prefilter === undefined ? firstSource : prefilter.accesses[0]?.resource;
   const matchesSize = (
     name: string,
@@ -469,31 +519,29 @@ export function inspectStandardBloomGraph(
 
   const reducer = find('bloom-downsample');
   const levelsMatch = (firstSource: string) => {
-    if (
-      reducer !== undefined &&
-      (reducer.kind !== 'compute' ||
-        reducer.accesses.length !== levelCount ||
-        !matchesAccess(reducer.accesses[0], firstSource, 'sampled-read') ||
-        !reducer.accesses.every(
-          (access, index) =>
-            index === 0 || matchesAccess(access, `bloom-downsample-${index}`, 'storage-write'),
-        ))
-    )
+    if (reducer !== undefined && !matchesBloomReducer(reducer, firstSource, levelCount))
       return false;
+    if (filterPass !== undefined && !matchesBloomComputeFilter(filterPass, firstSource, levelCount))
+      return false;
+    const expectedFormat: BloomFilterFormat =
+      filterPass !== undefined ? 'rgba16float' : filterFormat;
     for (const [level, size] of levelDimensions.entries()) {
       const source = level === 0 ? firstSource : `bloom-downsample-${level}`;
       const horizontal = `bloom-horizontal-${level}`;
       const vertical = `bloom-vertical-${level}`;
       const coarser = level + 1 < levelCount ? `bloom-vertical-${level + 1}` : undefined;
       const prior = level === 1 ? firstSource : `bloom-downsample-${level - 1}`;
+      const rasterDownsampleValid =
+        reducer !== undefined || matchesBloomFilter(find(source), prior, source);
+      const rasterFilterValid =
+        filterPass !== undefined ||
+        (matchesBloomFilter(find(horizontal), source, horizontal) &&
+          matchesBloomFilter(find(vertical), horizontal, vertical, coarser));
       if (
-        !matchesSize(horizontal, size, filterFormat) ||
-        !matchesSize(vertical, size, filterFormat) ||
-        (level > 0 &&
-          (!matchesSize(source, size) ||
-            (reducer === undefined && !matchesBloomFilter(find(source), prior, source)))) ||
-        !matchesBloomFilter(find(horizontal), source, horizontal) ||
-        !matchesBloomFilter(find(vertical), horizontal, vertical, coarser)
+        !matchesSize(horizontal, size, expectedFormat) ||
+        !matchesSize(vertical, size, expectedFormat) ||
+        (level > 0 && (!matchesSize(source, size) || !rasterDownsampleValid)) ||
+        !rasterFilterValid
       )
         return false;
     }
@@ -502,10 +550,11 @@ export function inspectStandardBloomGraph(
   if (!levelsMatch(firstSource)) return inactiveBloomGraph('invalid');
   const count =
     3 * levelCount - 1 + Number(prefilter !== undefined) + Number(composited !== undefined);
-  if (
-    passes.length !== count - (reducer === undefined ? 0 : levelCount - 2) ||
-    targets.length !== count
-  )
+  const expectedPassCount =
+    count -
+    (reducer === undefined ? 0 : levelCount - 2) -
+    (filterPass === undefined ? 0 : 2 * levelCount - 1);
+  if (passes.length !== expectedPassCount || targets.length !== count)
     return inactiveBloomGraph('invalid');
   return {
     status: 'valid',
@@ -1044,7 +1093,9 @@ function addStandardTemporalResolve(
     writeTemporal: history.currentTemporal,
     writeStability: history.currentStability,
   };
-  if (topology.camera.antialias === 'tsr' && opaqueGuide === undefined)
+  const profile = topology.standardProfile;
+  const fastTsr = profile?.tsrQuality === 'fast';
+  if (topology.camera.antialias === 'tsr' && !fastTsr && opaqueGuide === undefined)
     return err(missingTemporalContributor(topology, 'forgeax::standard::opaque-guide'));
   const upper = temporalAnalysisCapacity(
     topology.surface.width,
@@ -1053,7 +1104,7 @@ function addStandardTemporalResolve(
   );
   const { previousFlicker, currentFlicker } = history;
   const resolve =
-    topology.camera.antialias === 'tsr' && opaqueGuide !== undefined
+    topology.camera.antialias === 'tsr'
       ? addTsrPasses(
           context.graph,
           resolveTargets,
@@ -1065,6 +1116,7 @@ function addStandardTemporalResolve(
           usesTsrCompute(topology.lane),
           writeHalf,
           context.standardOutput?.autoExposure?.state,
+          { quality: profile?.tsrQuality, shaderFloat16: profile?.shaderFloat16 },
         )
       : previousFlicker !== undefined && currentFlicker !== undefined
         ? addTypedTemporalResolvePass(context.graph, {
@@ -1356,7 +1408,12 @@ function addStandardBloomFilters(
     extent.height,
     topology.camera.bloomQuality ?? BLOOM_QUALITY_HIGH,
   );
-  const format = bloomFilterFormat(context.capabilities);
+  const compute = topology.lane.compute && topology.lane.storageTexture === true;
+  const computeFilter = composited === undefined && compute;
+  const format: BloomFilterFormat = computeFilter
+    ? 'rgba16float'
+    : bloomFilterFormat(context.capabilities);
+  const shaderFloat16 = topology.standardProfile?.shaderFloat16 === true;
   const seed =
     halfScene === undefined
       ? addPostSceneColorHalf(context.graph, extent, scene, 'post-scene-color-half-bloom')
@@ -1377,7 +1434,8 @@ function addStandardBloomFilters(
     context.graph,
     prefiltered.value,
     levels,
-    topology.lane.compute && topology.lane.storageTexture === true,
+    compute,
+    shaderFloat16,
   );
   if (!sources.ok) return sources;
   const horizontal = declareBloomLevels(
@@ -1394,6 +1452,15 @@ function addStandardBloomFilters(
     STANDARD_BLOOM_TARGET_SPEC.verticalPrefix,
   );
   if (!vertical.ok) return vertical;
+  if (computeFilter) {
+    return addBloomFilterComputePass(context.graph, {
+      sources: sources.value,
+      horizontal: horizontal.value,
+      vertical: vertical.value,
+      levels,
+      shaderFloat16,
+    });
+  }
   return addTypedBloomPasses(context.graph, {
     scene,
     sources: sources.value,
@@ -1894,6 +1961,7 @@ function addNativeStandardOutput(
     linearGrade: linearSeam,
   });
   if (!parameters.ok) return parameters;
+  const outputOptions = { shaderFloat16: topology.standardProfile?.shaderFloat16 === true };
   const graded = addNativeOutputPass(
     context.graph,
     'standard-grade',
@@ -1906,6 +1974,7 @@ function addNativeStandardOutput(
       bloom: glare.value,
       lut: route.features.lut ? lut : undefined,
     },
+    outputOptions,
   );
   if (!graded.ok) return graded;
   const encodeLinearSeam = (): Result<void, RenderPipelineBuildError> => {
@@ -1942,6 +2011,7 @@ function addNativeStandardOutput(
       encoded,
       parameters.value,
       { kind: 'encode', smaaWeights },
+      outputOptions,
     );
   };
   const encode = encodeLinearSeam();
@@ -1954,6 +2024,7 @@ function addNativeStandardOutput(
         finalPresent,
         parameters.value,
         { kind: 'final', fxaa: true },
+        outputOptions,
       )
     : ok(undefined);
 }
@@ -2377,12 +2448,17 @@ export function addStandardDebugOutputPost(
 
 const BLOOM_DOWNSAMPLE_TILE_SIZE = 8;
 
-function bloomDownsampleSource(levelCount: number) {
+function bloomDownsampleSource(levelCount: number, f16 = false) {
   const levels = Array.from({ length: levelCount }, (_, i) => i + 1);
-  return /* wgsl */ `
-@group(0) @binding(0) var scene: texture_2d<f32>;
+  const prelude = f16 ? 'enable f16;\n' : '';
+  const tileType = f16 ? 'vec4<f16>' : 'vec4<f32>';
+  const storeTile = f16
+    ? 'vec4<f16>(clamp(bloomMipPrecision(color), vec4<f32>(-65504.0), vec4<f32>(65504.0)))'
+    : 'bloomMipPrecision(color)';
+  const readTile = (expr: string) => (f16 ? `vec4<f32>(${expr})` : expr);
+  return /* wgsl */ `${prelude}@group(0) @binding(0) var scene: texture_2d<f32>;
 ${levels.map((level) => `@group(0) @binding(${level}) var level${level}: texture_storage_2d<rgba16float, write>;`).join('\n')}
-var<workgroup> tile: array<vec4<f32>, 64>;
+var<workgroup> tile: array<${tileType}, 64>;
 
 fn bloomMipPrecision(value: vec4<f32>) -> vec4<f32> {
   const stepsPerUnit = 16777216.0;
@@ -2403,7 +2479,7 @@ fn reduce_bloom(
       textureLoad(scene, min(p + vec2<i32>(1, 0), edge), 0) +
       textureLoad(scene, min(p + vec2<i32>(0, 1), edge), 0) +
       textureLoad(scene, min(p + 1, edge), 0)) * 0.25;
-    tile[lane] = bloomMipPrecision(color);
+    tile[lane] = ${storeTile};
     textureStore(level1, vec2<i32>(id.xy), color);
   }
   ${levels
@@ -2419,8 +2495,8 @@ fn reduce_bloom(
       let prior = textureDimensions(level${level - 1});
       let x = select(0u, ${priorSize}u, pixel.x * 2u + 1u < prior.x);
       let y = select(0u, ${BLOOM_DOWNSAMPLE_TILE_SIZE * priorSize}u, pixel.y * 2u + 1u < prior.y);
-      let color = (tile[lane] + tile[lane + x] + tile[lane + y] + tile[lane + x + y]) * 0.25;
-      ${level === levelCount ? '' : 'tile[lane] = bloomMipPrecision(color);'}
+      let color = (${readTile('tile[lane]')} + ${readTile('tile[lane + x]')} + ${readTile('tile[lane + y]')} + ${readTile('tile[lane + x + y]')}) * 0.25;
+      ${level === levelCount ? '' : `tile[lane] = ${storeTile};`}
       textureStore(level${level}, vec2<i32>(pixel), color);
     }
   }`;
@@ -2435,6 +2511,7 @@ function addBloomDownsampleChain(
   seed: RenderPipelineTarget,
   levels: readonly StandardBloomLevelDimensions[],
   compute: boolean,
+  shaderFloat16 = false,
 ) {
   const sources = [seed];
   for (const [index, extent] of levels.slice(0, -1).entries()) {
@@ -2450,7 +2527,6 @@ function addBloomDownsampleChain(
   if (compute && quarter !== undefined) {
     const name = 'bloom-downsample';
     const outputs = sources.slice(1);
-    const source = bloomDownsampleSource(outputs.length);
     const bindings = new GraphPassBindings([
       { binding: 0, view: seed.view, sampleType: 'unfilterable-float' },
       ...outputs.map((target, slot) => ({
@@ -2465,11 +2541,14 @@ function addBloomDownsampleChain(
       const { runtime } = frame;
       const factory = runtime.immediateShaderModuleFactory ?? runtime.shaderModuleFactory;
       if (factory === undefined) throw computePipelineError(name);
-      const module = factory.createShaderModule({ code: source, label: name }).unwrap();
+      const useF16 = shaderFloat16 && deviceSupportsShaderFloat16(runtime.device);
+      const source = bloomDownsampleSource(outputs.length, useF16);
+      const label = useF16 ? `${name}-f16` : name;
+      const module = factory.createShaderModule({ code: source, label }).unwrap();
       state = createComputeStateForModule(
         runtime.device,
         module,
-        name,
+        label,
         bindings.layout(4),
         'reduce_bloom',
       );

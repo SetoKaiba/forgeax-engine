@@ -74,6 +74,11 @@ export function reducedExtent(size: DepthPyramidExtent, level: number): DepthPyr
   return { width: Math.ceil(size.width / scale), height: Math.ceil(size.height / scale) };
 }
 
+export function ssaoHalfResolutionRequested(topology: RenderPipelineTopology): boolean {
+  const scale = topology.standardProfile?.quality?.ambientOcclusion.resolutionScale;
+  return scale !== undefined && scale <= 0.5;
+}
+
 export function addScreenAoRaster(
   { graph }: StandardPipelineBuildContext,
   name: string,
@@ -84,6 +89,7 @@ export function addScreenAoRaster(
   layout?: DeferredAoNormalLayout,
   target?: RenderPipelineTarget,
   onEncoded?: (frame: _InternalRenderPipelineContext) => void,
+  shaderFloat16?: boolean,
 ): Result<RenderPipelineTarget, RenderGraphError> {
   const spec = SSAO_SCREEN_PROGRAMS[stage];
   const output =
@@ -108,7 +114,11 @@ export function addScreenAoRaster(
     ],
     encodeDirect: (encoder, frame, resources) => {
       const internal = frame as _InternalRenderPipelineContext;
-      const program = internal.pipelineState.perPassResources.ssaoScreenPipeline?.(stage, layout);
+      const program = internal.pipelineState.perPassResources.ssaoScreenPipeline?.(
+        stage,
+        layout,
+        shaderFloat16,
+      );
       if (program === undefined)
         throw new GraphFailure({
           code: 'resource-resolution-failed',
@@ -196,8 +206,10 @@ export function addStandardScreenSsao(
   input: ScreenAoInput,
 ): Result<RenderPipelineTarget, RenderGraphError> {
   const { depth, size, normal, normalLayout } = input;
+  const halfRes = ssaoHalfResolutionRequested(topology);
+  const shaderFloat16 = topology.standardProfile?.shaderFloat16 === true;
   const { levels } = resolveSsaoQuality(topology.config?.ambientOcclusion);
-  const levelCount = normal === undefined ? 1 : Math.max(1, levels);
+  const levelCount = halfRes || normal === undefined ? 1 : Math.max(1, levels);
   const depthInputs = addAoDepthInputs(context, topology, depth, size, input.hzb);
   if (!depthInputs.ok) return depthInputs;
   const { depth: sampledDepth, hierarchy } = depthInputs.value;
@@ -214,16 +226,44 @@ export function addStandardScreenSsao(
     level: number,
     views: ScreenAoViews,
     layout?: DeferredAoNormalLayout,
+    bufferLevel = level,
   ) =>
     addScreenAoRaster(
       context,
       name,
       stage,
       reducedExtent(size, level),
-      parameters[level] as GraphBuffer,
+      parameters[bufferLevel] as GraphBuffer,
       views,
       layout,
+      undefined,
+      undefined,
+      shaderFloat16,
     );
+
+  if (halfRes) {
+    if (normal === undefined) {
+      const half = raster('ssao-half', 'half-depth', 1, { 5: sampledDepth, 16: hzb }, undefined, 0);
+      if (!half.ok) return half;
+      return raster('ssao-calc', 'upsample-depth', 0, { 5: sampledDepth, 15: half.value.view });
+    }
+    const half = raster(
+      'ssao-half',
+      'half-normal',
+      1,
+      { 4: normal.view, 5: sampledDepth, 16: hzb },
+      normalLayout,
+      0,
+    );
+    if (!half.ok) return half;
+    return raster(
+      'ssao-calc',
+      'upsample-normal',
+      0,
+      { 4: normal.view, 5: sampledDepth, 15: half.value.view },
+      normalLayout,
+    );
+  }
 
   if (normal === undefined)
     return raster('ssao-calc', 'full-depth', 0, { 5: sampledDepth, 16: hzb });

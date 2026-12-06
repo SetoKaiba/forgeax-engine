@@ -2279,14 +2279,15 @@ describe('factory contract', () => {
     expect(on.ok).toBe(true);
     const onInspection = renderer.inspect().bloom;
     expect(onInspection.state).toBe('active');
+    expect(renderer.inspect().perFramePassNames).toContain('bloom-filter');
     expect(renderer.inspect().perFramePassNames).toContain('standard-grade');
     expect(renderer.inspect().perFramePassNames).not.toContain('bloom-composite');
     expect(onInspection.graphStatus).toBe('valid');
     expect(onInspection.targetCount).toBe(14);
-    // Both filter chains store 1,364 texels as four-byte RGB11F.
-    expect(onInspection.targetBytes).toBe(13_632);
-    expect(onInspection.passCount).toBe(11);
-    expect(onInspection.uploadCount).toBe(10);
+    // Compute Bloom stores both 1,364-texel filter chains as 8-byte storage-writable RGBA16F.
+    expect(onInspection.targetBytes).toBe(24_544);
+    expect(onInspection.passCount).toBe(2);
+    expect(onInspection.uploadCount).toBe(1);
     expect(onInspection.bindGroupCount).toBe(10);
     expect(onInspection.encodeCount).toBe(10);
     expect(JSON.parse(JSON.stringify(onInspection))).toEqual(onInspection);
@@ -2309,8 +2310,8 @@ describe('factory contract', () => {
     const recoveredInspection = renderer.inspect().bloom;
     expect(recoveredInspection.state).toBe('active');
     expect(recoveredInspection.resourceCount).toBeGreaterThan(0);
-    expect(recoveredInspection.passCount).toBe(11);
-    expect(recoveredInspection.uploadCount).toBe(10);
+    expect(recoveredInspection.passCount).toBe(2);
+    expect(recoveredInspection.uploadCount).toBe(1);
     expect(recoveredInspection.bindGroupCount).toBe(10);
     expect(recoveredInspection.encodeCount).toBe(10);
     expect(recoveredInspection.generation).toBeGreaterThan(firstGeneration);

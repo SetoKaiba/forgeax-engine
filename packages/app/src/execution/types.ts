@@ -172,6 +172,11 @@ export interface ExecutionOptions {
   readonly createHostAudio?: import('../types').AppHostAdapter['createHostAudio'];
   /** Each omitted worker policy defaults to auto, including render plus kernels. */
   readonly workers?: ExecutionWorkersOptions;
+  /**
+   * Opt in to autonomous Worker-side rAF pacing when the Worker supports it.
+   * Defaults to `false` (Host-driven rAF frame scheduling).
+   */
+  readonly autonomousPacing?: boolean;
   /** Absolute or import.meta.url-relative URL of an ExecutionBootstrapEntry module. */
   readonly bootstrap: string | URL;
   /** Host-only entry from the same native module graph; used only when the Engine Worker is disabled. Never transferred. */

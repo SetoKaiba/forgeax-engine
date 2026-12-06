@@ -637,6 +637,9 @@ function createAlphaMaskViews(
   const filteringSampler = device
     .createSampler({ minFilter: 'linear', magFilter: 'linear' })
     .unwrap();
+  const nonFilteringSampler = device
+    .createSampler({ minFilter: 'nearest', magFilter: 'nearest' })
+    .unwrap();
   const viewBindGroup = device
     .createBindGroup({
       layout: viewLayout,
@@ -645,6 +648,7 @@ function createAlphaMaskViews(
         { binding: 0, resource: { kind: 'buffer', value: { buffer: viewUniform, size: 4096 } } },
         { binding: 3, resource: { kind: 'textureView', value: viewDepth } },
         { binding: 4, resource: { kind: 'sampler', value: comparisonSampler } },
+        { binding: 26, resource: { kind: 'sampler', value: nonFilteringSampler } },
         { binding: 17, resource: { kind: 'sampler', value: filteringSampler } },
         { binding: 5, resource: { kind: 'textureView', value: pointShadowDepth } },
         { binding: 6, resource: { kind: 'buffer', value: { buffer: viewUniform, size: 4096 } } },
@@ -665,6 +669,7 @@ function createAlphaMaskViews(
           },
           { binding: 3, resource: { kind: 'textureView', value: viewDepth } },
           { binding: 4, resource: { kind: 'sampler', value: comparisonSampler } },
+          { binding: 26, resource: { kind: 'sampler', value: nonFilteringSampler } },
           { binding: 17, resource: { kind: 'sampler', value: filteringSampler } },
           { binding: 5, resource: { kind: 'textureView', value: pointShadowDepth } },
           {

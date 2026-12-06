@@ -1,6 +1,11 @@
 import {
   findMaterialShaderEntry,
   type MaterialShaderArtifact,
+  STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE,
+  STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE,
+  STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE,
+  STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE,
+  STANDARD_LEAN_LIGHTING_OVERRIDE,
   STANDARD_ORM_REUSE_BIT,
   STANDARD_ORM_REUSE_OVERRIDE,
   STANDARD_SHADOW_RECEPTION_OVERRIDE,
@@ -14,6 +19,7 @@ import {
   standardVertexTextureMask,
   withSupportedLeanInputs,
 } from '@forgeax/engine-shader';
+import { unpackStandardLightingSpecialization } from './record/directional-shadow-simple';
 
 /** Surface discard bits an admitted Standard draw can actually reach. */
 export function standardSurfaceDiscardMask(lodCoverage: boolean, viewClipping: boolean): number {
@@ -175,11 +181,13 @@ export function materialAbiRasterConstants(
   standardTextureMask: number | undefined,
   standardSurfaceDiscards: number | undefined,
   standardShadowReception?: number,
+  standardLightingSpecialization?: number,
 ): Record<string, number> | undefined {
   if (
     standardTextureMask === undefined &&
     standardSurfaceDiscards === undefined &&
-    standardShadowReception === undefined
+    standardShadowReception === undefined &&
+    standardLightingSpecialization === undefined
   )
     return undefined;
   const constants: Record<string, number> = {};
@@ -191,6 +199,14 @@ export function materialAbiRasterConstants(
     constants[STANDARD_SURFACE_DISCARDS_OVERRIDE] = standardSurfaceDiscards;
   if (standardShadowReception !== undefined)
     constants[STANDARD_SHADOW_RECEPTION_OVERRIDE] = standardShadowReception;
+  if (standardLightingSpecialization !== undefined) {
+    const spec = unpackStandardLightingSpecialization(standardLightingSpecialization);
+    if (spec.directionalShadowFilter > 0)
+      constants[STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE] = spec.directionalShadowFilter;
+    constants[STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE] = spec.hasPunctualLights ? 1 : 0;
+    constants[STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE] = spec.hasAdditionalDirectional ? 1 : 0;
+    constants[STANDARD_LEAN_LIGHTING_OVERRIDE] = spec.leanLighting ? 1 : 0;
+  }
   return constants;
 }
 
@@ -203,6 +219,11 @@ export function projectStandardCoverageConstants(
   const {
     [STANDARD_ORM_REUSE_OVERRIDE]: _orm,
     [STANDARD_SHADOW_RECEPTION_OVERRIDE]: _shadow,
+    [STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE]: _filter,
+    [STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE]: _tonemap,
+    [STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE]: _punctual,
+    [STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE]: _addDir,
+    [STANDARD_LEAN_LIGHTING_OVERRIDE]: _lean,
     [STANDARD_TEXTURE_MASK_OVERRIDE]: mask,
     ...remaining
   } = constants;
@@ -217,12 +238,131 @@ export function projectStandardCoverageConstants(
   return Object.keys(remaining).length === 0 ? undefined : remaining;
 }
 
+const LIGHTING_SPECIALIZATION_OVERRIDES = [
+  STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE,
+  STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE,
+  STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE,
+  STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE,
+  STANDARD_LEAN_LIGHTING_OVERRIDE,
+] as const;
+
 const FRAGMENT_ONLY_OVERRIDES = [
   STANDARD_ORM_REUSE_OVERRIDE,
   STANDARD_SURFACE_DISCARDS_OVERRIDE,
   STANDARD_SHADOW_RECEPTION_OVERRIDE,
+  ...LIGHTING_SPECIALIZATION_OVERRIDES,
 ] as const;
 const ENGINE_ABI_OVERRIDES = [STANDARD_TEXTURE_MASK_OVERRIDE, ...FRAGMENT_ONLY_OVERRIDES] as const;
+
+const DIRECT_OUTPUT_TONEMAP_ENTRIES: ReadonlySet<string> = new Set([
+  'fs_main',
+  'fs_opaque',
+  'fs_forward_screen',
+  'fs_forward_sun_shadow',
+  'fs_main_hdr',
+]);
+const LIGHTING_SHADOW_FILTER_ENTRIES: ReadonlySet<string> = new Set([
+  'fs_main',
+  'fs_opaque',
+  'fs_forward_screen',
+  'fs_oit',
+  'fs_oit_premultiplied',
+]);
+const FORWARD_LIGHTING_ENTRIES: ReadonlySet<string> = new Set([
+  'fs_main',
+  'fs_opaque',
+  'fs_forward_screen',
+  'fs_forward_sun_shadow',
+  'fs_oit',
+  'fs_oit_premultiplied',
+  'fs_main_hdr',
+]);
+
+/** Whether a fragment entry observes forward lighting specialization overrides. */
+export function entryUsesForwardLightingSpecialization(
+  fragmentEntry: string | null | undefined,
+): boolean {
+  return (
+    fragmentEntry === undefined ||
+    (fragmentEntry !== null && FORWARD_LIGHTING_ENTRIES.has(fragmentEntry))
+  );
+}
+const HDR_FLOAT_FORMATS: ReadonlySet<string> = new Set([
+  'rgba16float',
+  'rgba32float',
+  'rg11b10ufloat',
+]);
+
+const LIGHTING_SPECIALIZATION_SYMBOLS: Readonly<Record<string, string>> = {
+  [STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE]: 'override standardDirectionalShadowFilter',
+  [STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE]: 'override standardDirectOutputTonemap',
+  [STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE]: 'override standardHasPunctualLights',
+  [STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE]: 'override standardHasAdditionalDirectional',
+  [STANDARD_LEAN_LIGHTING_OVERRIDE]: 'override standardLeanLighting',
+};
+
+function programDeclaresOverride(
+  source: Pick<MaterialShaderArtifact['program'], 'overrideIds'> | string | undefined,
+  overrideId: string,
+  symbol: string,
+): boolean {
+  if (source === undefined) return false;
+  return typeof source === 'string'
+    ? source.includes(symbol)
+    : source.overrideIds.includes(overrideId);
+}
+
+function lightingOverrideAllowedForEntry(
+  source: Pick<MaterialShaderArtifact['program'], 'overrideIds'> | string | undefined,
+  entry: string | null | undefined,
+  effectiveEntry: string,
+  key: string,
+): boolean {
+  if (entry === null) return false;
+  const entryMatches =
+    key === STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE
+      ? LIGHTING_SHADOW_FILTER_ENTRIES.has(effectiveEntry)
+      : key === STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE
+        ? DIRECT_OUTPUT_TONEMAP_ENTRIES.has(effectiveEntry)
+        : FORWARD_LIGHTING_ENTRIES.has(effectiveEntry);
+  if (!entryMatches) return false;
+  if (source === undefined) return true;
+  const symbol = LIGHTING_SPECIALIZATION_SYMBOLS[key];
+  return symbol === undefined || programDeclaresOverride(source, key, symbol);
+}
+
+/**
+ * Normalize forward-lighting and direct-output-tonemap override constants for a
+ * specific fragment entry point and target format so WebGPU / WebKit only ever
+ * receive overrides statically reachable from that entry point.
+ */
+export function projectFragmentEntrySpecializationConstants(
+  source: Pick<MaterialShaderArtifact['program'], 'overrideIds'> | string | undefined,
+  entry: string | null | undefined,
+  format: string | null | undefined,
+  constants: Readonly<Record<string, number>> | undefined,
+): Readonly<Record<string, number>> | undefined {
+  const effectiveEntry = entry ?? 'fs_main';
+  const filtered = omitOverrides(
+    constants,
+    LIGHTING_SPECIALIZATION_OVERRIDES,
+    (key) => !lightingOverrideAllowedForEntry(source, entry, effectiveEntry, key),
+    true,
+  );
+  if (
+    entry === null ||
+    format == null ||
+    !HDR_FLOAT_FORMATS.has(format) ||
+    !DIRECT_OUTPUT_TONEMAP_ENTRIES.has(effectiveEntry) ||
+    !programDeclaresOverride(
+      source,
+      STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE,
+      'override standardDirectOutputTonemap',
+    )
+  )
+    return filtered;
+  return { ...filtered, [STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE]: 0 };
+}
 
 function omitOverrides(
   constants: Readonly<Record<string, number>> | undefined,

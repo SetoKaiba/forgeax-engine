@@ -11,6 +11,9 @@
 #import forgeax_pbr::sheen::{SheenLayer}
 #endif
 #import forgeax_view::common::{DirectLightSlot, lightingChannelsMatch, view}
+#ifndef LEAN_LIGHTING
+#import forgeax_view::common::{standardLeanLightingEnabled}
+#endif
 #ifdef ANISOTROPY_AVAILABLE
 #import forgeax_pbr::anisotropy::{AnisotropicLobe}
 #endif
@@ -39,6 +42,13 @@ const KIND_DIRECTIONAL: u32 = 3u;
 const KIND_MASK: u32 = 0xffu;
 const PROJECTOR_FLAG: i32 = 0x40000000;
 const TILE_MASK: i32 = 0x3fffffff;
+
+// One-way session-latched specialization flags so sun-only scenes compile out
+// empty punctual and additional-directional loops without 0<->1 PSO churn.
+@id(64022) override standardHasPunctualLights : bool = true;
+#ifndef LEAN_LIGHTING
+@id(64023) override standardHasAdditionalDirectional : bool = true;
+#endif
 
 #ifdef STORAGE_BUFFER_AVAILABLE
 #import forgeax_standard::cluster_layout::{light_data}
@@ -171,15 +181,18 @@ fn evaluate_cluster_light(
     // LEAN_LIGHTING frames carry no IES slice: the factor is the identity.
     let radiance = light.colorTimesIntensity.xyz;
 #else
-    let radiance = light.colorTimesIntensity.xyz * iesProfileFactor(
-      light.position.xyz, light.auxiliary.xyz, light.direction.xyz, world_pos, light.metadata.z,
-    );
-    if (flat_2d) {
-      let flat = evalPointFlat(
-        light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w,
-        world_pos, surface.baseColor,
+    var radiance = light.colorTimesIntensity.xyz;
+    if (!standardLeanLightingEnabled()) {
+      radiance = radiance * iesProfileFactor(
+        light.position.xyz, light.auxiliary.xyz, light.direction.xyz, world_pos, light.metadata.z,
       );
-      return DirectLobes(flat, flat, vec3<f32>(0.0));
+      if (flat_2d) {
+        let flat = evalPointFlat(
+          light.position.xyz, radiance, light.position.w, light.colorTimesIntensity.w,
+          world_pos, surface.baseColor,
+        );
+        return DirectLobes(flat, flat, vec3<f32>(0.0));
+      }
     }
 #endif
 #ifndef FORWARD_SCREEN_SHADOW_RECEIVER
@@ -208,7 +221,7 @@ fn evaluate_cluster_light(
   }
   if (kind == KIND_SPOT) {
 #ifndef LEAN_LIGHTING
-    if (flat_2d) {
+    if (!standardLeanLightingEnabled() && flat_2d) {
       let flat = evalSpotFlat(
         light.position.xyz, light.direction.xyz, light.colorTimesIntensity.xyz,
         light.colorTimesIntensity.w, light.direction.w, light.position.w, decodeSpotDecay(light.channels.y),
@@ -254,23 +267,26 @@ fn evaluate_cluster_light(
 #endif
     );
 #else
-    let modifierFactors = spotModifierFactors(
-      light.position.xyz,
-      light.direction.xyz,
-      light.direction.w,
-      world_pos,
-      light.auxiliary.w,
-      light.metadata,
-    );
-    let modifier = vec3<f32>(modifierFactors.x) * modifierFactors.yzw;
+    var modifier = vec3<f32>(1.0);
     let encoded_tile = bitcast<i32>(light.metadata.y);
-    // The optional projector marker shares the non-negative shadow identity
-    // lane. The direct-light packer keeps the lower tile bits intact.
     var projector_selected = false;
     var tile : i32 = encoded_tile;
-    if (encoded_tile >= 0 && (encoded_tile & PROJECTOR_FLAG) != 0) {
-      projector_selected = true;
-      tile = encoded_tile & TILE_MASK;
+    if (!standardLeanLightingEnabled()) {
+      let modifierFactors = spotModifierFactors(
+        light.position.xyz,
+        light.direction.xyz,
+        light.direction.w,
+        world_pos,
+        light.auxiliary.w,
+        light.metadata,
+      );
+      modifier = vec3<f32>(modifierFactors.x) * modifierFactors.yzw;
+      // The optional projector marker shares the non-negative shadow identity
+      // lane. The direct-light packer keeps the lower tile bits intact.
+      if (encoded_tile >= 0 && (encoded_tile & PROJECTOR_FLAG) != 0) {
+        projector_selected = true;
+        tile = encoded_tile & TILE_MASK;
+      }
     }
     var lit : DirectLobes;
     // A non-receiver keeps the projector cookie; only the shadow tile is skipped.
@@ -309,7 +325,7 @@ fn evaluate_cluster_light(
     // Only a marked spot samples the projector (a real branch, not a select
     // that evaluates the projection for every spot). The unshadowed path
     // keeps the same tile bound it always applied.
-    if (projector_selected && tile >= 0 && tile < 4 && any(directLobesRadiance(lit) != vec3<f32>(0.0))) {
+    if (!standardLeanLightingEnabled() && projector_selected && tile >= 0 && tile < 4 && any(directLobesRadiance(lit) != vec3<f32>(0.0))) {
       lit = scaleDirectLobes(lit, sampleStandardSpotProjector(view.spotLightViewProj[tile], world_pos, light.metadata));
     }
 #endif
@@ -319,7 +335,7 @@ fn evaluate_cluster_light(
 #ifndef LEAN_LIGHTING
   // LEAN_LIGHTING frames carry neither rect-area nor additional directional
   // slots; their decode is absent from that variant.
-  if (kind == KIND_RECT_AREA) {
+  if (!standardLeanLightingEnabled() && kind == KIND_RECT_AREA) {
     let radiance = light.colorTimesIntensity.xyz * iesProfileFactor(
       light.position.xyz, light.auxiliary.xyz, light.direction.xyz, world_pos, light.metadata.z,
     );
@@ -342,7 +358,7 @@ fn evaluate_cluster_light(
       light.metadata.w,
     );
   }
-  if (kind == KIND_DIRECTIONAL) {
+  if (!standardLeanLightingEnabled() && standardHasAdditionalDirectional && kind == KIND_DIRECTIONAL) {
     if (flat_2d) {
       let flat = surface.baseColor * light.colorTimesIntensity.xyz;
       return DirectLobes(flat, flat, vec3<f32>(0.0));
@@ -391,51 +407,62 @@ fn evaluateStandardClusterLobes(
 ) -> DirectLobes {
   // Binned point/spot/rect lights occupy slots [0, N); additional
   // DirectionalLights follow in [N, N + D) and are looped outside the grid.
-  let binned_count = cluster_uniform.grid.w;
 #ifdef LEAN_LIGHTING
+  if (!standardHasPunctualLights) {
+    return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+  }
+  let binned_count = cluster_uniform.grid.w;
   let directional_count = 0u;
 #else
-  let directional_count = cluster_uniform.cluster_layout.w;
+  let allow_additional_directional = standardHasAdditionalDirectional && !standardLeanLightingEnabled();
+  if (!standardHasPunctualLights && !allow_additional_directional) {
+    return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+  }
+  let binned_count = select(0u, cluster_uniform.grid.w, standardHasPunctualLights);
+  let directional_count = select(0u, cluster_uniform.cluster_layout.w, allow_additional_directional);
 #endif
   if (binned_count == 0u && directional_count == 0u) {
     return DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
   }
-  let gx = cluster_uniform.grid.x;
-  let gy = cluster_uniform.grid.y;
-  let gz = cluster_uniform.grid.z;
-  let near = cluster_uniform.near_far_log.x;
-  let far = cluster_uniform.near_far_log.y;
-  let log_far = cluster_uniform.near_far_log.z;
   var total_radiance = DirectLobes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-
-  // Look the cell up from the fragment's own screen position. A per-vertex
-  // NDC varying is interpolated perspective-correctly, which is not the
-  // screen-linear NDC of the fragment, so large or near triangles would read a
-  // neighbouring cell; the membership producer culls each cell to its froxel
-  // and that neighbour need not hold the lights reaching this fragment.
-  // `pixel` is @builtin(position).xy in the View's viewport (the View UBO
-  // carries the colour target extent), so its screen-linear NDC equals the
-  // fragment's projected position without a per-pixel worldViewProj product.
-  let fragment_ndc = vec3<f32>(
-    pixel / vec2<f32>(view.viewportWidth, view.viewportHeight) * vec2<f32>(2.0, -2.0)
-      + vec2<f32>(-1.0, 1.0),
-    ndc.z,
-  );
-  let cluster_idx = ndc_position_to_cluster(fragment_ndc, view_z, gx, gy, gz, near, far, log_far);
-  let cluster_linear = cluster_idx.z * gy * gx + cluster_idx.y * gx + cluster_idx.x;
-  let grid_offset = cluster_linear * cluster_uniform.cluster_layout.x;
-#ifdef STORAGE_BUFFER_AVAILABLE
-  let list_offset = cluster_grid[grid_offset];
-  let list_count = select(
-    0u, cluster_grid[grid_offset + cluster_uniform.cluster_layout.y], binned_count != 0u,
-  );
-#else
-  let list_offset = load_cluster_word(cluster_uniform.texture.y + grid_offset);
-  let list_count = select(0u, load_cluster_word(
-    cluster_uniform.texture.y + grid_offset + cluster_uniform.cluster_layout.y,
-  ), binned_count != 0u);
+  var list_offset = 0u;
+  var list_count = 0u;
+#ifndef STORAGE_BUFFER_AVAILABLE
   let list_word_offset = cluster_uniform.texture.z;
 #endif
+  if (standardHasPunctualLights && binned_count != 0u) {
+    let gx = cluster_uniform.grid.x;
+    let gy = cluster_uniform.grid.y;
+    let gz = cluster_uniform.grid.z;
+    let near = cluster_uniform.near_far_log.x;
+    let far = cluster_uniform.near_far_log.y;
+    let log_far = cluster_uniform.near_far_log.z;
+    // Look the cell up from the fragment's own screen position. A per-vertex
+    // NDC varying is interpolated perspective-correctly, which is not the
+    // screen-linear NDC of the fragment, so large or near triangles would read a
+    // neighbouring cell; the membership producer culls each cell to its froxel
+    // and that neighbour need not hold the lights reaching this fragment.
+    // `pixel` is @builtin(position).xy in the View's viewport (the View UBO
+    // carries the colour target extent), so its screen-linear NDC equals the
+    // fragment's projected position without a per-pixel worldViewProj product.
+    let fragment_ndc = vec3<f32>(
+      pixel / vec2<f32>(view.viewportWidth, view.viewportHeight) * vec2<f32>(2.0, -2.0)
+        + vec2<f32>(-1.0, 1.0),
+      ndc.z,
+    );
+    let cluster_idx = ndc_position_to_cluster(fragment_ndc, view_z, gx, gy, gz, near, far, log_far);
+    let cluster_linear = cluster_idx.z * gy * gx + cluster_idx.y * gx + cluster_idx.x;
+    let grid_offset = cluster_linear * cluster_uniform.cluster_layout.x;
+#ifdef STORAGE_BUFFER_AVAILABLE
+    list_offset = cluster_grid[grid_offset];
+    list_count = cluster_grid[grid_offset + cluster_uniform.cluster_layout.y];
+#else
+    list_offset = load_cluster_word(cluster_uniform.texture.y + grid_offset);
+    list_count = load_cluster_word(
+      cluster_uniform.texture.y + grid_offset + cluster_uniform.cluster_layout.y,
+    );
+#endif
+  }
   if (list_count == 0u && directional_count == 0u) {
     return total_radiance;
   }
@@ -456,46 +483,50 @@ fn evaluateStandardClusterLobes(
   let surface = DirectSurface(
     normal, view_dir, base_color, metallic, alpha_sq, f0, transmission, ms, useDirectDfgLut,
   );
-  for (var i = 0u; i < list_count; i = i + 1u) {
+  if (standardHasPunctualLights) {
+    for (var i = 0u; i < list_count; i = i + 1u) {
 #ifdef STORAGE_BUFFER_AVAILABLE
-    let light = light_data[light_index_list[list_offset + i]];
+      let light = light_data[light_index_list[list_offset + i]];
 #else
-    let light = load_cluster_light(load_cluster_word(list_word_offset + list_offset + i));
+      let light = load_cluster_light(load_cluster_word(list_word_offset + list_offset + i));
 #endif
-    if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
-    var contribution = evaluate_cluster_light(
-      light, world_pos, surface, flat_2d, receive_shadows, pixel,
+      if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
+      var contribution = evaluate_cluster_light(
+        light, world_pos, surface, flat_2d, receive_shadows, pixel,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-      directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
-    );
+      );
 #ifdef FORWARD_SCREEN_SHADOW_RECEIVER
-    let channel = light.channels.w;
-    if (!flat_2d && receive_shadows && channel > 0u && channel <= 4u) {
-      contribution = scaleDirectLobes(contribution, vec3<f32>(forwardShadowVisibility[channel - 1u]));
-    }
+      let channel = light.channels.w;
+      if (!flat_2d && receive_shadows && channel > 0u && channel <= 4u) {
+        contribution = scaleDirectLobes(contribution, vec3<f32>(forwardShadowVisibility[channel - 1u]));
+      }
 #endif
-    total_radiance.radiance += contribution.radiance;
-    total_radiance.diffuse += contribution.diffuse;
-    total_radiance.specular += contribution.specular;
+      total_radiance.radiance += contribution.radiance;
+      total_radiance.diffuse += contribution.diffuse;
+      total_radiance.specular += contribution.specular;
+    }
   }
 #ifndef LEAN_LIGHTING
-  for (var d = 0u; d < directional_count; d = d + 1u) {
+  if (allow_additional_directional) {
+    for (var d = 0u; d < directional_count; d = d + 1u) {
 #ifdef STORAGE_BUFFER_AVAILABLE
-    let light = light_data[binned_count + d];
+      let light = light_data[binned_count + d];
 #else
-    let light = load_cluster_light(binned_count + d);
+      let light = load_cluster_light(binned_count + d);
 #endif
-    if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
-    let contribution = evaluate_cluster_light(
-      light, world_pos, surface, flat_2d, receive_shadows, pixel,
+      if (!lightingChannelsMatch(select(light.channels.x, light.channels.z, projected_channels), receiver_channels)) { continue; }
+      let contribution = evaluate_cluster_light(
+        light, world_pos, surface, flat_2d, receive_shadows, pixel,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-      directDfgLut, directDfgSampler,
+        directDfgLut, directDfgSampler,
 #endif
-    );
-    total_radiance.radiance += contribution.radiance;
-    total_radiance.diffuse += contribution.diffuse;
-    total_radiance.specular += contribution.specular;
+      );
+      total_radiance.radiance += contribution.radiance;
+      total_radiance.diffuse += contribution.diffuse;
+      total_radiance.specular += contribution.specular;
+    }
   }
 #endif
   return total_radiance;

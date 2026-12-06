@@ -1,5 +1,8 @@
 #define_import_path forgeax_view::atmosphere
 #import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_light_enabled, view_atmosphere_ue5}
+#ifndef LEAN_LIGHTING
+#import forgeax_view::common::{standardLeanLightingEnabled}
+#endif
 #import forgeax_cloud::layer::{cloud_direct_solar_factor}
 #import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_position, atmosphere_solar_transmittance, atmosphere_sun_luminance, atmosphere_ground_solar_transmittance}
 #import forgeax_cloud::layer::{viewLinearSampler}
@@ -44,12 +47,15 @@ fn view_solar_transmittance(v: View, position: vec3<f32>) -> vec3<f32> {
 }
 
 fn view_apply_direct_solar(v:View, radiance:vec3<f32>, position:vec3<f32>)->vec3<f32>{
-#ifdef LEAN_LIGHTING
-  // The lean route admits CPU ground solar and has no active cloud shadow.
-  return radiance*select(vec3<f32>(1.0),v.groundSolar.rgb,v.groundSolar.w==1.0);
-#else
   var solar=v.groundSolar.rgb;
   if v.groundSolar.w!=1.0 {solar=view_solar_transmittance(v,position);}
+#ifdef LEAN_LIGHTING
+  // The lean route retains per-pixel solar transmittance and omits live cloud shadow.
+  return radiance*solar;
+#else
+  if (standardLeanLightingEnabled()) {
+    return radiance*solar;
+  }
   return radiance*solar*cloud_direct_solar_factor(position,v.cloudShadowOrigin,v.cloudShadowRight.xyz,v.cloudShadowUp.xyz,v.cloudShadowProjection);
 #endif
 }

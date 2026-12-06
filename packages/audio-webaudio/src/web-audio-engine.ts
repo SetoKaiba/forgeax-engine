@@ -212,6 +212,7 @@ export class WebAudioEngine {
   private readonly contextFactory: ContextFactory | undefined;
   private contextFailure: AudioError | undefined;
   private readonly ownsContext: boolean;
+  private gestureArmed: boolean;
   private readonly fetchStream: PcmStreamFetcher | undefined;
   private readonly enumerateOutputs: (() => Promise<readonly AudioOutputDevice[]>) | undefined;
   private switchingOutput = false;
@@ -237,6 +238,12 @@ export class WebAudioEngine {
       readonly context?: BaseAudioContext | ContextFactory;
       /** Transfer responsibility for closing an injected online context. */
       readonly ownsContext?: boolean;
+      /**
+       * Controls when document gesture unlock listeners are registered.
+       * `'eager'` (default) registers in the constructor; `'on-demand'` defers
+       * registration until an actual audio operation arrives.
+       */
+      readonly gestureUnlock?: 'eager' | 'on-demand';
       /** Host package transport for verified PCM ranges. */
       readonly fetchStream?: PcmStreamFetcher;
       readonly enumerateOutputs?: () => Promise<readonly AudioOutputDevice[]>;
@@ -245,6 +252,7 @@ export class WebAudioEngine {
     this.ctx = typeof options.context === 'function' ? undefined : options.context;
     this.contextFactory = typeof options.context === 'function' ? options.context : undefined;
     this.ownsContext = options.ownsContext ?? options.context === undefined;
+    this.gestureArmed = (options.gestureUnlock ?? 'eager') === 'eager';
     this.fetchStream = options.fetchStream;
     this.enumerateOutputs = options.enumerateOutputs;
     // Lazy: AudioContext is NOT created here (D-3 / AC-01).
@@ -253,7 +261,7 @@ export class WebAudioEngine {
     this.gestureResumeHandler = () => {
       void this.tryResume();
     };
-    this.registerGestureListener();
+    if (this.gestureArmed) this.registerGestureListener();
   }
 
   /** The Host lists devices on demand so an unplugged sink can be removed by the caller. */
@@ -327,13 +335,21 @@ export class WebAudioEngine {
     const ctx = 'ok' in opened ? opened.value : opened;
     this.graph.attach(ctx);
     this.ctx = ctx;
+    this.gestureArmed = true;
     this.registerGestureListener(ctx);
     return ctx;
+  }
+
+  private activateGestureUnlock(): void {
+    if (this.gestureArmed || this.closed) return;
+    this.gestureArmed = true;
+    this.registerGestureListener();
   }
 
   private registerGestureListener(ctx = this.ctx): void {
     if (
       !this.ownsContext ||
+      !this.gestureArmed ||
       this.closed ||
       this.gestureListening ||
       typeof document === 'undefined' ||
@@ -644,6 +660,7 @@ export class WebAudioEngine {
 
   setGlobalPlaybackRate(scale: number): void {
     if (!isPos(scale) || this.closed || scale === this.globalPlaybackRate) return;
+    this.activateGestureUnlock();
     // Commit elapsed clip position using the previous multiplier before changing it.
     for (const source of this.sources.values()) this.advance(source);
     this.globalPlaybackRate = scale;
@@ -905,10 +922,13 @@ export class WebAudioEngine {
   }
 
   private runGraph(op: () => Result<void, AudioError>): void {
-    if (!this.retireClosedContext()) this.recordGraphResult(op());
+    if (this.retireClosedContext()) return;
+    this.activateGestureUnlock();
+    this.recordGraphResult(op());
   }
 
   configureBuses(buses: readonly AudioBus[]): Result<void, AudioError> {
+    this.activateGestureUnlock();
     return this.recordGraphResult(
       this.graph.replace(buses, this.retainedBusIds(), this.reconnectBuses),
     );
@@ -919,6 +939,7 @@ export class WebAudioEngine {
     build: (ctx: BaseAudioContext) => readonly AudioNode[],
     wet = 1,
   ): Result<void, AudioError> {
+    this.activateGestureUnlock();
     return this.recordGraphResult(
       this.graph.effects(
         bus,
@@ -943,6 +964,7 @@ export class WebAudioEngine {
       missingBus();
       return;
     }
+    this.activateGestureUnlock();
     this.patchPending(entityId, { bus });
     const source = this.sources.get(entityId);
     if (!source || bus === source.bus) return;
@@ -998,6 +1020,7 @@ export class WebAudioEngine {
   }
   setAcousticRoutes(entityId: number, routes: AcousticRoutes): Result<void, AudioError> {
     if (this.retireClosedContext()) return acousticFailure('audio context is closed');
+    this.activateGestureUnlock();
     const result = this.recordGraphResult(this.checkAcousticRoutes(routes));
     if (!result.ok) return result;
     const source = this.sources.get(entityId);

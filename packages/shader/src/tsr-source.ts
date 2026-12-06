@@ -3,18 +3,22 @@ import { SCENE_VELOCITY_RECONSTRUCTION_WGSL } from './scene-velocity-source';
 import analyze from './tsr-analyze.wgsl?raw';
 import analyzeCommon from './tsr-analyze-common.wgsl?raw';
 import clamp from './tsr-clamp.wgsl?raw';
+import clampMeasure from './tsr-clamp-measure.wgsl?raw';
 import common from './tsr-common.wgsl?raw';
 import dilate from './tsr-dilate.wgsl?raw';
 import dilateCommon from './tsr-dilate-common.wgsl?raw';
+import fastReject from './tsr-fast-reject.wgsl?raw';
 import flickerLuma from './tsr-flicker-luma.wgsl?raw';
 import fullscreen from './tsr-fullscreen.wgsl?raw';
 import measure from './tsr-measure.wgsl?raw';
 import moire from './tsr-moire.wgsl?raw';
 import moireClamp from './tsr-moire-clamp.wgsl?raw';
+import moireClampMeasure from './tsr-moire-clamp-measure.wgsl?raw';
 import moireCommon from './tsr-moire-common.wgsl?raw';
 import moireHistory from './tsr-moire-history.wgsl?raw';
 import moireMeasure from './tsr-moire-measure.wgsl?raw';
 import moireUpdate from './tsr-moire-update.wgsl?raw';
+import moireUpdateHistory from './tsr-moire-update-history.wgsl?raw';
 import opaque from './tsr-opaque.wgsl?raw';
 import reconstruct from './tsr-reconstruct.wgsl?raw';
 import reconstructCommon from './tsr-reconstruct-common.wgsl?raw';
@@ -25,11 +29,64 @@ import rejectFused from './tsr-reject-fused.wgsl?raw';
 import resolve from './tsr-resolve.wgsl?raw';
 import resolveCommon from './tsr-resolve-common.wgsl?raw';
 import resurrectClamp from './tsr-resurrect-clamp.wgsl?raw';
+import resurrectClampMeasure from './tsr-resurrect-clamp-measure.wgsl?raw';
 import resurrectCommon from './tsr-resurrect-common.wgsl?raw';
 import resurrectGuide from './tsr-resurrect-guide.wgsl?raw';
 import resurrectMeasure from './tsr-resurrect-measure.wgsl?raw';
 import spatial from './tsr-spatial.wgsl?raw';
 import spatialCommon from './tsr-spatial-common.wgsl?raw';
+
+const tsrCommonF32Prelude = /* wgsl */ `// TSR_PRECISION_F32
+alias TsrH = f32;
+alias TsrH2 = vec2<f32>;
+alias TsrH3 = vec3<f32>;
+alias TsrH4 = vec4<f32>;
+fn tsrToH(v: f32) -> f32 { return v; }
+fn tsrToH2(v: vec2<f32>) -> vec2<f32> { return v; }
+fn tsrToH3(v: vec3<f32>) -> vec3<f32> { return v; }
+fn tsrToH4(v: vec4<f32>) -> vec4<f32> { return v; }
+fn tsrFastClampH3(x: vec3<f32>, low: vec3<f32>, high: vec3<f32>) -> vec3<f32> { return min(max(x, low), high); }
+fn tsrMedian3H2(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> vec2<f32> { return max(min(a, b), min(max(a, b), c)); }
+fn tsrMedian3H4(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>) -> vec4<f32> { return max(min(a, b), min(max(a, b), c)); }
+`;
+
+const tsrCommonF16Prelude = /* wgsl */ `enable f16;
+// TSR_PRECISION_F16
+alias TsrH = f16;
+alias TsrH2 = vec2<f16>;
+alias TsrH3 = vec3<f16>;
+alias TsrH4 = vec4<f16>;
+fn tsrToH(v: f32) -> f16 { return f16(clamp(v, -65504.0, 65504.0)); }
+fn tsrToH2(v: vec2<f32>) -> vec2<f16> { return vec2<f16>(clamp(v, vec2<f32>(-65504.0), vec2<f32>(65504.0))); }
+fn tsrToH3(v: vec3<f32>) -> vec3<f16> { return vec3<f16>(clamp(v, vec3<f32>(-65504.0), vec3<f32>(65504.0))); }
+fn tsrToH4(v: vec4<f32>) -> vec4<f16> { return vec4<f16>(clamp(v, vec4<f32>(-65504.0), vec4<f32>(65504.0))); }
+fn tsrFastClampH3(x: vec3<f16>, low: vec3<f16>, high: vec3<f16>) -> vec3<f16> { return min(max(x, low), high); }
+fn tsrMedian3H2(a: vec2<f16>, b: vec2<f16>, c: vec2<f16>) -> vec2<f16> { return max(min(a, b), min(max(a, b), c)); }
+fn tsrMedian3H4(a: vec4<f16>, b: vec4<f16>, c: vec4<f16>) -> vec4<f16> { return max(min(a, b), min(max(a, b), c)); }
+`;
+
+const tsrLdsF32Prelude = /* wgsl */ `// TSR_LDS_F32
+fn tsrStoreLds2(v: vec2<f32>) -> u32 { return pack2x16float(v); }
+fn tsrLoadLds2(p: u32) -> vec2<f32> { return unpack2x16float(p); }
+fn tsrStoreLds4(v: vec4<f32>) -> vec2<u32> { return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw)); }
+fn tsrLoadLds4(p: vec2<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y)); }
+`;
+
+const tsrLdsF16Prelude = /* wgsl */ `// TSR_LDS_F16
+fn tsrStoreLds2(v: vec2<f16>) -> u32 { return bitcast<u32>(v); }
+fn tsrLoadLds2(p: u32) -> vec2<f16> { return bitcast<vec2<f16>>(p); }
+fn tsrStoreLds4(v: vec4<f16>) -> vec2<u32> { return vec2<u32>(bitcast<u32>(v.xy), bitcast<u32>(v.zw)); }
+fn tsrLoadLds4(p: vec2<u32>) -> vec4<f16> { return vec4<f16>(bitcast<vec2<f16>>(p.x), bitcast<vec2<f16>>(p.y)); }
+`;
+
+/** Transform a precision-tagged TSR compute WGSL module to native f16 math & zero-cost bitcast LDS. */
+export function tsrFloat16Source(code: string): string {
+  if (!code.startsWith(tsrCommonF32Prelude)) return code;
+  const swapped = tsrCommonF16Prelude + code.slice(tsrCommonF32Prelude.length);
+  return swapped.includes(tsrLdsF32Prelude)
+    ? swapped.replace(tsrLdsF32Prelude, tsrLdsF16Prelude)
+    : swapped;
+}
 
 // Reuse the sole temporal-v1 decoder. The module marker is composition metadata.
 const sceneData = temporal.replace(/^#define_import_path.*$/gm, '');
@@ -235,6 +292,89 @@ const moireHistoryFragment = tsrFragmentStage(
   'TsrMoireHistoryResult',
   '  return tsrMoireHistory(moireUpdateTex, moireFieldTex, moirePreviousTex, moireGuideTex, moireEdgeTex,\n    vec2<i32>(position.xy));',
 );
+const fastRejectFragment = tsrFragmentStage(
+  ['scene', 'dilated', 'previousGuide', 'previousTemporal', 'coverage', 'dilatedEdgeTex'],
+  'tsr_fast_reject_fragment',
+  'TsrFastRejectResult',
+  `  let pixel = vec2<i32>(position.xy);
+  let maxIn = vec2<i32>(params.inputSize) - vec2<i32>(1);
+  let exposure = tsrExposure(params.flicker.z);
+  var boxLo = vec3<f32>(1e30);
+  var boxHi = vec3<f32>(-1e30);
+  var sum1 = vec3<f32>(0.0);
+  var sum2 = vec3<f32>(0.0);
+  var centerGcs = vec3<f32>(0.0);
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let p = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), maxIn);
+      let g = tsrLinearToGcs(textureLoad(scene, p, 0).rgb * exposure);
+      boxLo = min(boxLo, g);
+      boxHi = max(boxHi, g);
+      sum1 += g;
+      sum2 += g * g;
+      if (x == 0 && y == 0) { centerGcs = g; }
+    }
+  }
+  let mean = sum1 * (1.0 / 9.0);
+  let sigma = sqrt(max(sum2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
+  let uv = (vec2<f32>(pixel) + 0.5) / params.inputSize;
+  let currentUv = uv + params.jitter;
+  let dilatedTuple = textureLoad(dilated, pixel, 0);
+  let dilatedEdge = textureLoad(dilatedEdgeTex, pixel, 0);
+  let inputGeometry = TsrGeometry(dilatedTuple, dilatedEdge.b > 0.5);
+  var geometry = inputGeometry;
+  if (params.hasCoverage != 0u) {
+    let ratio = vec2<f32>(textureDimensions(coverage)) / params.inputSize;
+    let scale = max(ratio.x, ratio.y);
+    let radius = min(3, i32(ceil(scale))) + i32(ceil(max(scale - 1.0, 0.0) * 0.5));
+    let full = tsrClosestTemporal(coverage, currentUv, radius);
+    if (full.packed.z >= 0.0) { geometry = full; }
+    if (inputGeometry.packed.z >= 0.0 && inputGeometry.packed.w >= 1.0) { geometry = inputGeometry; }
+  }
+  let temporal = unpackSceneTemporalV1(geometry.packed);
+  let dilatedPrev = params.resurrection.z != 0u;
+  let prevTexSize = vec2<f32>(textureDimensions(previousTemporal));
+  let prevExtentF = select(prevTexSize, max(params.previousInputSize, vec2<f32>(1.0)), dilatedPrev);
+  let velScaleF = select(prevTexSize, params.outputSize, dilatedPrev);
+  let prevJitter = select(vec2<f32>(0.0), params.previousJitter, dilatedPrev);
+  let reprojection = tsrReproject(temporal, previousTemporal, uv, temporal.motionUv,
+    params.depthModel, params.clipToPrevClip, params.rotationalClipToPrevClip, params.projectionZ, geometry.depthEdge,
+    prevJitter, prevExtentF, velScaleF);
+  let previousUv = uv - reprojection.motionUv;
+  let valid = params.historyValid != 0u && params.analysisValid != 0u && reprojection.matches;
+  var reprojectedGuide = vec4<f32>(0.0);
+  if (params.analysisValid != 0u) {
+    let guideSize = vec2<f32>(textureDimensions(previousGuide));
+    let invGuide = 1.0 / guideSize;
+    let prevGuideUv = clamp(previousUv * params.previousInputSize * invGuide, 0.5 * invGuide, (params.previousInputSize - 0.5) * invGuide);
+    reprojectedGuide = textureSampleLevel(previousGuide, linearSampler, prevGuideUv, 0.0);
+  }
+  let oldGuide = tsrCorrectGcsExposure(reprojectedGuide.rgb, tsrExposureRatio(params.flicker.z, params.flicker.w));
+  let pad = max(sigma * 0.25, vec3<f32>(0.008));
+  let clampDist = abs(oldGuide - clamp(oldGuide, boxLo - pad, boxHi + pad));
+  let maxDist = max(clampDist.x, max(clampDist.y, clampDist.z));
+  let boxSpan = boxHi - boxLo;
+  let maxSpan = max(boxSpan.x, max(boxSpan.y, boxSpan.z));
+  let lfr = select(0.0, saturate(1.0 - saturate(maxDist / max(maxSpan * 0.5 + 0.02, 0.03))), valid);
+  let isStatic = 1.0 - dilatedEdge.a;
+  let velocityEdge = select(1.0, dilatedEdge.r, dilatedEdge.g > 0.5);
+  let historyUncertainty = select(0.0, reprojectedGuide.a, valid);
+  let clampBlend = saturate(lfr * 2.0 - 1.0);
+  let disableClamp = select(0.0, clampBlend * min(velocityEdge, historyUncertainty) * isStatic, valid);
+  let increaseValidity = select(0.0, clampBlend, valid);
+  let ratio = params.inputSize.x / params.outputSize.x;
+  let theoric = 1.0 / (1.0 + TSR_HISTORY_SAMPLE_COUNT / (ratio * ratio));
+  let total = select(saturate(1.0 - lfr * 4.0), 1.0, !valid);
+  let blendFinal = max(max(theoric, 1.0 - lfr), total);
+  let exposedInput = tsrAddPerceptionAdd(tsrGcsToLinear(centerGcs));
+  let exposedHistory = tsrAddPerceptionAdd(tsrGcsToLinear(oldGuide));
+  let guide = tsrLinearToGcs(tsrRemovePerceptionAdd(exposedInput * blendFinal - exposedHistory * (blendFinal - 1.0)));
+  return TsrFastRejectResult(vec4<f32>(guide, velocityEdge), vec4<f32>(lfr, disableClamp, 1.0 - increaseValidity, 0.0));`,
+  `struct TsrFastRejectResult {
+  @location(0) guide: vec4<f32>,
+  @location(1) decision: vec4<f32>,
+};`,
+);
 const opaqueFragment = `// UE 5.8.1 TSRMeasureFlickeringLuma: pre-fog/pre-translucency exposed GLuma in rgba8unorm.
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> opaqueParams: vec4<f32>;
@@ -329,8 +469,16 @@ export const TSR_DILATE_VELOCITY_WGSL = tsrSource(dilate, dilateCommon, true);
 export const TSR_DILATE_FRAGMENT_WGSL = tsrSource(dilateFragment, dilateCommon, false);
 export const TSR_DILATE_FRAGMENT_VELOCITY_WGSL = tsrSource(dilateFragment, dilateCommon, true);
 // Reconstruct consumes pre-dilated tuples from tsr-dilate, never raw scene velocity.
-const reconstructSource = (stage: string, caps = fullReconstructCaps) =>
-  [sceneData, common, caps, stage, reconstructCommon].join('\n');
+const reconstructSource = (stage: string, caps = fullReconstructCaps, compute = true) =>
+  [
+    tsrCommonF32Prelude,
+    ...(compute ? [tsrLdsF32Prelude] : []),
+    sceneData,
+    common,
+    caps,
+    stage,
+    reconstructCommon,
+  ].join('\n');
 export const TSR_RECONSTRUCT_WGSL = reconstructSource(noHalfOutput + guardedReconstruct);
 export const TSR_RECONSTRUCT_HALF_WGSL = reconstructSource(halfOutput + reconstruct);
 export const TSR_RECONSTRUCT_LEAN_WGSL = reconstructSource(
@@ -343,21 +491,43 @@ export const TSR_RECONSTRUCT_LEAN_HALF_WGSL = reconstructSource(
 );
 export const TSR_OPAQUE_WGSL = `${sceneData}\n${common}\n${opaque}`;
 export const TSR_ANALYZE_FRAGMENT_WGSL = analysisSource(analyzeFragment);
-export const TSR_RECONSTRUCT_FRAGMENT_WGSL = reconstructSource(reconstructFragment);
+export const TSR_RECONSTRUCT_FRAGMENT_WGSL = reconstructSource(
+  reconstructFragment,
+  fullReconstructCaps,
+  false,
+);
 // Shading rejection stages read only their declared input-resolution textures.
-const rejectionSource = (stage: string) => [sceneData, common, stage, rejectCommon].join('\n');
+const rejectionSource = (stage: string, compute = true) =>
+  [
+    ...(compute ? [tsrCommonF32Prelude, tsrLdsF32Prelude] : []),
+    sceneData,
+    common,
+    stage,
+    rejectCommon,
+  ].join('\n');
 export const TSR_CLAMP_WGSL = rejectionSource(clamp);
+export const TSR_CLAMP_MEASURE_WGSL = rejectionSource(clampMeasure);
 export const TSR_MEASURE_WGSL = rejectionSource(measure);
 export const TSR_REJECT_WGSL = rejectionSource(reject);
 export const TSR_REJECT_FUSED_WGSL = rejectionSource(rejectFused);
-export const TSR_CLAMP_FRAGMENT_WGSL = rejectionSource(clampFragment);
-export const TSR_MEASURE_FRAGMENT_WGSL = rejectionSource(measureFragment);
-export const TSR_REJECT_FRAGMENT_WGSL = rejectionSource(rejectFragment);
+export const TSR_CLAMP_FRAGMENT_WGSL = rejectionSource(clampFragment, false);
+export const TSR_MEASURE_FRAGMENT_WGSL = rejectionSource(measureFragment, false);
+export const TSR_REJECT_FRAGMENT_WGSL = rejectionSource(rejectFragment, false);
+// Fast quality single-pass shading rejection (opt-in tsrQuality: 'fast').
+export const TSR_FAST_REJECT_WGSL = [
+  tsrCommonF32Prelude,
+  tsrLdsF32Prelude,
+  sceneData,
+  common,
+  fastReject,
+].join('\n');
+export const TSR_FAST_REJECT_FRAGMENT_WGSL = [sceneData, common, fastRejectFragment].join('\n');
 // The resurrected guide is clamped with clampEnergy tile-ballot early-out and measured without flicker error.
 export const TSR_RESURRECT_CLAMP_WGSL = rejectionSource(resurrectClamp);
-export const TSR_RESURRECT_CLAMP_FRAGMENT_WGSL = rejectionSource(resurrectClampFragment);
+export const TSR_RESURRECT_CLAMP_MEASURE_WGSL = rejectionSource(resurrectClampMeasure);
+export const TSR_RESURRECT_CLAMP_FRAGMENT_WGSL = rejectionSource(resurrectClampFragment, false);
 export const TSR_RESURRECT_MEASURE_WGSL = rejectionSource(resurrectMeasure);
-export const TSR_RESURRECT_MEASURE_FRAGMENT_WGSL = rejectionSource(resurrectMeasureFragment);
+export const TSR_RESURRECT_MEASURE_FRAGMENT_WGSL = rejectionSource(resurrectMeasureFragment, false);
 // UE DecimateHistory resurrection reprojection of the persistent snapshot guide.
 const resurrectSource = (stage: string) => [sceneData, common, stage, resurrectCommon].join('\n');
 export const TSR_RESURRECT_GUIDE_WGSL = resurrectSource(resurrectGuide);
@@ -374,18 +544,27 @@ export const TSR_RESOLVE_FRAGMENT_WGSL = resolveSource(resolveFragment);
 const flickerLumaSource = (stage: string) => [sceneData, common, stage].join('\n');
 export const TSR_FLICKER_LUMA_WGSL = flickerLumaSource(flickerLuma);
 export const TSR_FLICKER_LUMA_FRAGMENT_WGSL = flickerLumaSource(flickerLumaFragment);
-// UE ComputeMoireError: fused single-pass compute + multi-pass raster fallback.
-const moireSource = (stage: string) =>
-  [sceneData, common, stage, rejectCommon, moireCommon].join('\n');
+// UE ComputeMoireError: fused 2-stage compute + multi-pass raster fallback.
+const moireSource = (stage: string, compute = true) =>
+  [
+    ...(compute ? [tsrCommonF32Prelude, tsrLdsF32Prelude] : []),
+    sceneData,
+    common,
+    stage,
+    rejectCommon,
+    moireCommon,
+  ].join('\n');
 export const TSR_MOIRE_WGSL = moireSource(moire);
 export const TSR_MOIRE_CLAMP_WGSL = moireSource(moireClamp);
+export const TSR_MOIRE_CLAMP_MEASURE_WGSL = moireSource(moireClampMeasure);
 export const TSR_MOIRE_MEASURE_WGSL = moireSource(moireMeasure);
 export const TSR_MOIRE_UPDATE_WGSL = moireSource(moireUpdate);
+export const TSR_MOIRE_UPDATE_HISTORY_WGSL = moireSource(moireUpdateHistory);
 export const TSR_MOIRE_HISTORY_WGSL = moireSource(moireHistory);
-export const TSR_MOIRE_CLAMP_FRAGMENT_WGSL = moireSource(moireClampFragment);
-export const TSR_MOIRE_MEASURE_FRAGMENT_WGSL = moireSource(moireMeasureFragment);
-export const TSR_MOIRE_UPDATE_FRAGMENT_WGSL = moireSource(moireUpdateFragment);
-export const TSR_MOIRE_HISTORY_FRAGMENT_WGSL = moireSource(moireHistoryFragment);
+export const TSR_MOIRE_CLAMP_FRAGMENT_WGSL = moireSource(moireClampFragment, false);
+export const TSR_MOIRE_MEASURE_FRAGMENT_WGSL = moireSource(moireMeasureFragment, false);
+export const TSR_MOIRE_UPDATE_FRAGMENT_WGSL = moireSource(moireUpdateFragment, false);
+export const TSR_MOIRE_HISTORY_FRAGMENT_WGSL = moireSource(moireHistoryFragment, false);
 export const TSR_OPAQUE_FRAGMENT_WGSL = `${sceneData}\n${common}\n${fullscreen}\n${opaqueFragment}`;
 
 export const TSR_RECONSTRUCT_VELOCITY_WGSL = TSR_RECONSTRUCT_WGSL;

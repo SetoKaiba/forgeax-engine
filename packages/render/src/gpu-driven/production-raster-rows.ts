@@ -15,6 +15,7 @@ import type { BatchExecution } from './batch-execution';
 import { capturedGpuDrivenBatchKey } from './batch-key';
 import { MemberCandidates } from './batch-members';
 import {
+  batchKeyText,
   type GpuDrivenBatch,
   type GpuDrivenBatchBinding,
   matchesResidentGroupBatch,
@@ -267,31 +268,43 @@ function materializeBatch(
 }
 
 /** resourceIdentity is already in the captured key; serialize only the live facts. */
-function liveFactSignature({ execution, materialAddress, geometryAddress }: RowExecutionFacts) {
-  return JSON.stringify([
-    execution.route,
-    materialAddress,
-    geometryAddress,
-    execution.pass.renderState,
-    execution.material.materialHandle,
-    execution.material.standardTextureMask,
-  ]);
+function liveFactSignature({
+  execution,
+  materialAddress,
+  geometryAddress,
+  renderState,
+}: RowExecutionFacts): string {
+  const state =
+    renderState ??
+    (execution.pass.renderState === undefined
+      ? 'undefined'
+      : renderStateSignature(execution.pass.renderState));
+  return (
+    `${execution.route}|${materialAddress ?? ''}|${geometryAddress ?? ''}|` +
+    `${state.length}:${state}|${execution.material.materialHandle ?? ''}|` +
+    `${execution.material.standardTextureMask ?? ''}`
+  );
 }
 
 function batchSignature(
-  { execution, materialAddress, geometryAddress }: RowExecutionFacts,
+  { execution, materialAddress, geometryAddress, renderState }: RowExecutionFacts,
   batch: GpuDrivenBatch,
 ): string {
-  const gpu = execution.route === 'gpu';
-  return JSON.stringify([
-    execution.route,
-    materialAddress,
-    geometryAddress,
-    batch.key,
-    gpu ? execution.pass.renderState : null,
-    gpu ? execution.material.materialHandle : null,
-    gpu ? execution.material.standardTextureMask : null,
-  ]);
+  const keyObj = batch.key as GpuDrivenBatch['key'] & { readonly toJSON?: () => unknown };
+  const key =
+    typeof keyObj.toJSON === 'function' ? JSON.stringify(keyObj) : batchKeyText(batch.key);
+  if (execution.route !== 'gpu')
+    return `${execution.route}|${materialAddress ?? ''}|${geometryAddress ?? ''}|${key.length}:${key}`;
+  const state =
+    renderState ??
+    (execution.pass.renderState === undefined
+      ? 'undefined'
+      : renderStateSignature(execution.pass.renderState));
+  return (
+    `${execution.route}|${materialAddress ?? ''}|${geometryAddress ?? ''}|` +
+    `${key.length}:${key}|${state.length}:${state}|` +
+    `${execution.material.materialHandle ?? ''}|${execution.material.standardTextureMask ?? ''}`
+  );
 }
 
 /** Retain the observed fields, not the mutable publication wrapper. */

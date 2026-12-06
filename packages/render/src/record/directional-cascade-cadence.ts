@@ -1,7 +1,11 @@
 import type { ShadowViewInvalidationReason } from '../inspection-types';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import type { DirectionalCsmConfig } from '../render-system-extract';
-import { sameShadowMaterialFrames } from '../scene/material-shadow-content';
+import type { MaterialFrame } from '../scene/material-dispatch';
+import {
+  type ShadowMaterialContent,
+  sameShadowMaterialFrames,
+} from '../scene/material-shadow-content';
 import type {
   PersistentShadowCasterProjection,
   ShadowPublicationSource,
@@ -93,19 +97,59 @@ type DirectionalShadowSource = Pick<
   | 'casterContent'
 >;
 
+/**
+ * Compare directional shadow material state across frames. When per-caster
+ * `ShadowMaterialContent` witnesses exist, compare through those witnesses
+ * (respecting `observed` and captured caster membership so `castShadow: false`
+ * material updates do not invalidate the atlas). Fall back to the whole
+ * material frame only when no `ShadowMaterialContent` witness is available.
+ */
+export function sameDirectionalShadowMaterials(
+  previousMaterials: MaterialFrame | undefined,
+  nextMaterials: MaterialFrame | undefined,
+  previousShadowMaterials: readonly ShadowMaterialContent[] | undefined,
+  nextShadowMaterials: readonly ShadowMaterialContent[] | undefined,
+): boolean {
+  if (nextShadowMaterials === undefined) {
+    return (
+      previousShadowMaterials === undefined &&
+      sameShadowMaterialFrames(previousMaterials, nextMaterials)
+    );
+  }
+  if (
+    previousShadowMaterials === undefined ||
+    nextShadowMaterials.length !== previousShadowMaterials.length
+  ) {
+    return false;
+  }
+  if (nextShadowMaterials.length === 0) {
+    return sameShadowMaterialFrames(previousMaterials, nextMaterials);
+  }
+  for (let index = 0; index < nextShadowMaterials.length; index += 1) {
+    const next = nextShadowMaterials[index];
+    const previous = previousShadowMaterials[index];
+    if (next === undefined || previous === undefined) return false;
+    if (next === previous) {
+      if (!next.sameMaterialFrames(previousMaterials, nextMaterials)) return false;
+      continue;
+    }
+    if (!next.same(previous)) return false;
+  }
+  return true;
+}
+
 /** Source/asset replacement cannot be traded for bounded dynamic-caster lag. */
 export function directionalShadowSourceChanged(
   previous: DirectionalShadowSource,
   next: DirectionalShadowSource,
 ): boolean {
   return (
-    !sameShadowMaterialFrames(previous.casterContent?.materials, next.casterContent?.materials) ||
-    !(next.shadowMaterials === undefined
-      ? previous.shadowMaterials === undefined
-      : next.shadowMaterials.length === previous.shadowMaterials?.length &&
-        next.shadowMaterials.every((content, index) =>
-          content.same(previous.shadowMaterials?.[index]),
-        )) ||
+    !sameDirectionalShadowMaterials(
+      previous.casterContent?.materials,
+      next.casterContent?.materials,
+      previous.shadowMaterials,
+      next.shadowMaterials,
+    ) ||
     previous.meshReads !== next.meshReads ||
     previous.lodSelection !== next.lodSelection ||
     previous.casterContent?.owner !== next.casterContent?.owner ||

@@ -74,6 +74,7 @@ export interface EngineShaderModules {
   bloomVertical: ShaderModule | null;
   bloomComposite: ShaderModule | null;
   ssao: ShaderModule | null;
+  readonly ssaoSource?: string | undefined;
   readonly gpuDrivenPbrPrograms: GpuDrivenPbrPrograms;
   readonly fullscreenOnDemand?: Pick<
     ResolvedEngineManifestEntries,

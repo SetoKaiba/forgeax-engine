@@ -1,6 +1,6 @@
 #define_import_path forgeax_atmosphere::luts
 #import forgeax_view::common::{View, view_atmosphere_fast_ap_samples}
-#import forgeax_atmosphere::table_kernels::{atmosphere_transmittance_texel, atmosphere_multiple_scattering_texel, atmosphere_sky_view_texel, atmosphere_aerial_texel, atmosphere_distant_sky_sample, atmosphere_ue5_aerial_texel, atmosphere_ue5_distant_sky_ray}
+#import forgeax_atmosphere::table_kernels::{atmosphere_transmittance_texel, atmosphere_multiple_scattering_texel, atmosphere_sky_view_texel, atmosphere_sky_view_texel_variable, atmosphere_aerial_texel, atmosphere_distant_sky_sample, atmosphere_ue5_aerial_texel, atmosphere_ue5_distant_sky_ray}
 #import forgeax_atmosphere::sampling::{atmosphere_aerial_integrate}
 #import forgeax_atmosphere::optics::{ATMOSPHERE_PI, atmosphere_medium, atmosphere_interval, atmosphere_sphere, atmosphere_segment, atmosphere_transmittance_ray, atmosphere_solar_transmittance, atmosphere_integrate, atmosphere_integrate_phases}
 #import forgeax_atmosphere::coordinates::{atmosphere_observer, atmosphere_view_ray, atmosphere_sky_direction}
@@ -35,6 +35,14 @@ fn atmosphere_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
   if any(id.xy>=size) { return; }
   let uv=(vec2<f32>(id.xy)+0.5)/vec2<f32>(size);
   textureStore(output2d,vec2<i32>(id.xy),atmosphere_sky_view_texel(parameters, uv, transmittance, multiple, filtering));
+}
+
+@compute @workgroup_size(8,8)
+fn atmosphere_sky_view_variable(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size=textureDimensions(output2d);
+  if any(id.xy>=size) { return; }
+  let uv=(vec2<f32>(id.xy)+0.5)/vec2<f32>(size);
+  textureStore(output2d,vec2<i32>(id.xy),atmosphere_sky_view_texel_variable(parameters, uv, transmittance, multiple, filtering));
 }
 
 @compute @workgroup_size(4,4,4)

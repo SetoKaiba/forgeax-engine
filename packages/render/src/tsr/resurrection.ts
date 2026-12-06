@@ -18,9 +18,9 @@ export const TSR_RESURRECTION_GUIDE_BYTES = 8;
 export const TSR_RESURRECTION_OUTPUT_BYTES = 8 + 4;
 
 export interface TsrResurrectionSlot {
-  readonly guide: TemporalSurface;
-  readonly color: TemporalSurface;
-  readonly stability: TemporalSurface;
+  guide: TemporalSurface;
+  color: TemporalSurface;
+  stability: TemporalSurface;
   /** Unjittered view-projection of the stored frame (UE ClipToResurrectionClip source). */
   readonly viewProjection: Float32Array;
   /** Index of the accepted frame that produced the snapshot; `undefined` while the slot is empty. */
@@ -29,6 +29,19 @@ export interface TsrResurrectionSlot {
   inputHeight: number;
   /** Manual exposure scalar active when this snapshot was stored (auto-exposure lives on GPU). */
   exposure: number;
+}
+
+export interface TsrResurrectionSurfaces {
+  readonly guide: TemporalSurface;
+  readonly color: TemporalSurface;
+  readonly stability: TemporalSurface;
+}
+
+export interface TsrResurrectionActivePairs {
+  readonly guide: [TemporalSurface, TemporalSurface];
+  readonly color: [TemporalSurface, TemporalSurface];
+  readonly stability: [TemporalSurface, TemporalSurface];
+  readonly writeIndex: 0 | 1;
 }
 
 /** A store staged by an encoded frame and applied only when its submit is accepted. */
@@ -47,6 +60,10 @@ export interface TsrResurrection {
   /** Accepted TSR frames so far, which is also the index of the frame being encoded. */
   frame: number;
   pending: TsrResurrectionStore | undefined;
+  /** Evicted snapshot surfaces held for one frame before returning to the active ping-pong pair. */
+  spare?: TsrResurrectionSurfaces | undefined;
+  /** Active pair index currently shared with the most recently published snapshot slot. */
+  pinnedActiveIndex?: 0 | 1 | undefined;
 }
 
 function age(resurrection: TsrResurrection, slot: TsrResurrectionSlot): number {
@@ -99,18 +116,45 @@ export function resurrectionSourceFor(
   return slot.inputWidth === input.width && slot.inputHeight === input.height ? source : undefined;
 }
 
-/** Apply the staged store of an accepted frame and count the frame. */
-export function commitResurrection(resurrection: TsrResurrection): void {
+/** Apply the staged store of an accepted frame, swapping ring-buffer surfaces zero-copy when active pairs are provided. */
+export function commitResurrection(
+  resurrection: TsrResurrection,
+  active?: TsrResurrectionActivePairs,
+): void {
   const store = resurrection.pending;
   resurrection.pending = undefined;
   const frame = resurrection.frame;
   resurrection.frame += 1;
+  if (
+    active !== undefined &&
+    resurrection.spare !== undefined &&
+    resurrection.pinnedActiveIndex !== undefined
+  ) {
+    const detach = resurrection.pinnedActiveIndex;
+    active.guide[detach] = resurrection.spare.guide;
+    active.color[detach] = resurrection.spare.color;
+    active.stability[detach] = resurrection.spare.stability;
+    resurrection.spare = undefined;
+    resurrection.pinnedActiveIndex = undefined;
+  }
   if (store === undefined) return;
   if (store.reset)
     for (const slot of resurrection.slots) {
       slot.storedAt = undefined;
     }
   const slot = resurrection.slots[store.slot];
+  if (active !== undefined) {
+    const written = active.writeIndex;
+    resurrection.spare = {
+      guide: slot.guide,
+      color: slot.color,
+      stability: slot.stability,
+    };
+    slot.guide = active.guide[written];
+    slot.color = active.color[written];
+    slot.stability = active.stability[written];
+    resurrection.pinnedActiveIndex = written;
+  }
   slot.viewProjection.set(store.viewProjection);
   slot.inputWidth = store.inputWidth;
   slot.inputHeight = store.inputHeight;

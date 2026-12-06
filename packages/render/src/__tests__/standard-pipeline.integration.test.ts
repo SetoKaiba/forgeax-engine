@@ -1957,6 +1957,36 @@ describe('forgeax::standard graph', () => {
         { resource: 'scene-color', usage: 'color-attachment' },
       ]),
     );
+    const fastPasses = (
+      await build(
+        {
+          ...DEFAULT_STANDARD_PROFILE,
+          renderPath: 'forward',
+          atmosphere: { aerialPerspectiveQuality: 'fast' },
+        },
+        { atmosphere: true, analyticFog: true },
+        undefined,
+        false,
+        cloudShadowResolution,
+      )
+    )
+      .unwrap()
+      .inspect().passes;
+    const fastComposition = fastPasses.find(
+      (pass) => pass.name === 'atmosphere-opaque-composition',
+    );
+    expect(fastComposition?.accesses).toEqual(
+      expect.arrayContaining([
+        { resource: 'atmosphere-aerial-perspective', usage: 'sampled-read' },
+        { resource: 'atmosphere-distantSkyLight', usage: 'sampled-read' },
+        { resource: 'scene-depth', usage: 'sampled-read' },
+        { resource: 'scene-color', usage: 'color-attachment' },
+      ]),
+    );
+    expect(fastComposition?.accesses).not.toContainEqual({
+      resource: 'atmosphere-aerial-transmittance',
+      usage: 'sampled-read',
+    });
     expect(names).not.toContain('analytic-fog');
     const composition = names.indexOf('atmosphere-opaque-composition');
     expect(composition).toBeGreaterThan(names.indexOf('main'));
@@ -2079,7 +2109,52 @@ describe('forgeax::standard graph', () => {
       });
       expect(receiver, name).toBeGreaterThan(producer);
     }
-    expect(names.indexOf('atmosphere-background')).toBeLessThan(names.indexOf('main'));
+    const fastGraph = (
+      await build(
+        {
+          ...DEFAULT_STANDARD_PROFILE,
+          renderPath: 'forward',
+          atmosphere: { aerialPerspectiveQuality: 'fast' },
+        },
+        { atmosphere: true },
+        undefined,
+        false,
+        16,
+      )
+    )
+      .unwrap()
+      .inspect();
+    const fastNames = fastGraph.passes.map((pass) => pass.name);
+    const fastProducer = fastNames.indexOf('test-cloud-layer-shadow');
+    for (const name of [
+      'atmosphere-sky-view',
+      'atmosphere-aerial-perspective',
+      'atmosphere-background',
+    ]) {
+      const receiver = fastNames.indexOf(name);
+      expect(fastGraph.passes[receiver]?.accesses, name).toContainEqual({
+        resource: 'cloud-layer-shadow',
+        usage: 'sampled-read',
+      });
+      expect(receiver, name).toBeGreaterThan(fastProducer);
+    }
+    const fastComposition = fastNames.indexOf('atmosphere-opaque-composition');
+    expect(fastGraph.passes[fastComposition]?.accesses).not.toContainEqual({
+      resource: 'cloud-layer-shadow',
+      usage: 'sampled-read',
+    });
+    expect(names.indexOf('atmosphere-background')).toBeGreaterThan(names.indexOf('main'));
+    expect(names.indexOf('atmosphere-background')).toBeLessThan(
+      names.indexOf('atmosphere-opaque-composition'),
+    );
+    expect(passes[names.indexOf('atmosphere-background')]?.accesses).toContainEqual({
+      resource: 'scene-depth',
+      usage: 'depth-stencil-read',
+    });
+    expect(passes[names.indexOf('atmosphere-opaque-composition')]?.accesses).toContainEqual({
+      resource: 'scene-depth',
+      usage: 'depth-stencil-read',
+    });
   });
 
   it.each([
@@ -2103,7 +2178,11 @@ describe('forgeax::standard graph', () => {
     const names = passes.map((pass) => pass.name);
     const background = names.indexOf('atmosphere-background');
     expect(background).toBeGreaterThanOrEqual(0);
-    expect(background).toBeLessThan(names.indexOf('main'));
+    expect(background).toBeGreaterThan(names.indexOf('main'));
+    expect(passes[background]?.accesses).toContainEqual({
+      resource: 'scene-depth',
+      usage: 'depth-stencil-read',
+    });
     expect(names.includes('test-cloud-layer-shadow')).toBe(backgroundOnly);
     expect(names.includes('atmosphere-aerial-perspective')).toBe(!backgroundOnly);
     for (const pass of passes.filter((entry) => entry.name.startsWith('atmosphere-'))) {

@@ -73,6 +73,9 @@ export function projectEngineStartup(
       : {
           execution: {
             ...options.execution,
+            ...(settings.execution?.autonomousPacing === undefined
+              ? {}
+              : { autonomousPacing: settings.execution.autonomousPacing }),
             ...(settings.execution?.renderPipelineCapacity === undefined
               ? {}
               : {

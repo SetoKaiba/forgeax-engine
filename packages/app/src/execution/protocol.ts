@@ -260,6 +260,26 @@ export class FrameCreditLedger {
     return 'accepted';
   }
 
+  /** Accepts a completion driven autonomously by the Engine Worker without Host credit issuance. */
+  completeAutonomous(
+    message: ExecutionFrameCompletion | ExecutionSimulationCompletion,
+  ): FrameCompletionDisposition {
+    if (message.worldIdentity !== this.worldIdentity) return 'stale-world';
+    if (message.frameId <= this.completed) return 'duplicate';
+    if (message.frameId <= this.submitted) return 'late';
+    this.submitted = message.frameId;
+    this.completed = message.frameId;
+    this.highWater = Math.max(this.highWater, 1);
+    return 'accepted';
+  }
+
+  /** Advances the monotonic frame floor when a post-autonomous manual step was renumbered. */
+  advanceFloor(frameId: number): void {
+    const idle = !this.hasCreditInFlight;
+    if (frameId > this.submitted) this.submitted = frameId;
+    if (idle && frameId > this.completed) this.completed = frameId;
+  }
+
   inspect(): ExecutionFrameInspection {
     return {
       submitted: this.submitted,
@@ -359,6 +379,8 @@ export interface ExecutionReadyMessage {
   readonly worldIdentity: string;
   readonly realm: 'worker';
   readonly workerWebGpu: boolean;
+  /** True when the Engine Worker can pace split-render frames on its own native rAF loop. */
+  readonly autonomousPacing?: boolean;
 }
 
 export interface ExecutionFaultMessage extends ExecutionFault {
@@ -436,6 +458,42 @@ export interface ExecutionProfileFinishMessage {
 export interface ExecutionSimulationCompletion extends Omit<ExecutionFrameCompletion, 'kind'> {
   readonly kind: 'simulation-complete';
   readonly renderRejection?: Pick<ExecutionFaultMessage, 'code' | 'expected' | 'hint' | 'detail'>;
+  /** True when paced autonomously by the Engine Worker's own native rAF loop. */
+  readonly autonomous?: true;
+  /** True when an autonomous simulation frame also published a render picture. */
+  readonly rendered?: boolean;
+  /** Measured Worker rAF interval in milliseconds for autonomous frames. */
+  readonly frameIntervalMs?: number;
+  /** Effective monotonic Render frame ID when a manual step followed an in-flight autonomous frame. */
+  readonly resolvedFrameId?: number;
+}
+
+/** Enables, updates or disables autonomous Engine Worker frame pacing. */
+export interface ExecutionAutonomousPacingMessage {
+  readonly kind: 'autonomous-pacing';
+  readonly active: boolean;
+  readonly worldIdentity: string;
+  readonly stopId?: number;
+  readonly startFrameId?: number;
+  readonly temporalReset?: boolean;
+  readonly frameRateLimit?: number | null;
+  readonly canvasWidth?: number;
+  readonly canvasHeight?: number;
+  readonly inputSample?: InputBackendSample;
+  readonly audioState?: import('./types').ExecutionAudioReport;
+  readonly rejectedAudioPublications?: readonly import('@forgeax/engine-audio').AudioClipIdentity[];
+}
+
+/** Asynchronous Host input, canvas and audio snapshot pushed during autonomous Worker pacing. */
+export interface ExecutionHostStateMessage {
+  readonly kind: 'host-state';
+  readonly worldIdentity: string;
+  readonly inputSample?: InputBackendSample;
+  readonly canvasWidth?: number;
+  readonly canvasHeight?: number;
+  readonly audioState?: import('./types').ExecutionAudioReport;
+  readonly rejectedAudioPublications?: readonly import('@forgeax/engine-audio').AudioClipIdentity[];
+  readonly frameRateLimit?: number | null;
 }
 
 /** Host-owned surface transfer; both identities fence delayed recovery replies. */
@@ -457,6 +515,8 @@ export type HostToEngineMessage =
   | ExecutionRenderReplaceMessage
   | ExecutionInitMessage
   | ExecutionFrameMessage
+  | ExecutionAutonomousPacingMessage
+  | ExecutionHostStateMessage
   | ExecutionRebuildMessage
   | ExecutionInspectMessage
   | ExecutionInspectCancelMessage
@@ -548,6 +608,11 @@ export type EngineToHostMessage =
   | ExecutionInspectStartedMessage
   | ExecutionInspectCanceledMessage
   | ExecutionInspectResultMessage
+  | {
+      readonly kind: 'autonomous-pacing-stopped';
+      readonly worldIdentity: string;
+      readonly stopId: number;
+    }
   | ExecutionHostControlMessage;
 
 export interface TaskWorkerConnectMessage {

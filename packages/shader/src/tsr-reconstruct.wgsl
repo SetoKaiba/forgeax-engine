@@ -27,10 +27,10 @@ var<workgroup> reconstructCoverageY: array<i32, 8>;
 var<workgroup> coverageNeedsRows: atomic<u32>;
 
 fn tsrPackRgba16(v: vec4<f32>) -> vec2<u32> {
-  return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+  return tsrStoreLds4(tsrToH4(v));
 }
 fn tsrUnpackRgba16(p: vec2<u32>) -> vec4<f32> {
-  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+  return vec4<f32>(tsrLoadLds4(p));
 }
 
 fn tsrCoverageGeometry(center: vec2<i32>, radius: i32, origin: vec2<i32>, column: u32) -> TsrGeometry {

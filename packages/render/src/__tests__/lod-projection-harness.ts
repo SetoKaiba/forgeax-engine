@@ -54,19 +54,37 @@ fn project(@builtin(global_invocation_id) id: vec3<u32>) {
   projectionOut[id.x] = projectedHeight(item.boundsMin.xyz, item.boundsMax.xyz, item.world, item.view);
 }
 
+fn packHarnessLodChain(chainIndex: u32) -> LodChainView {
+  let count = min(chains[chainIndex].levelCount, ${LOD_PROJECTION_ROW_CAPACITY}u);
+  var lo = vec4<f32>(0.0);
+  var hi = vec4<f32>(0.0);
+  let hysteresis = chains[chainIndex].rows[0].hysteresis;
+  var readyMask = 0u;
+  if (count > 0u) { lo.x = chains[chainIndex].rows[0].screenSize; readyMask |= select(0u, 1u, chains[chainIndex].rows[0].ready != 0u); }
+  if (count > 1u) { lo.y = chains[chainIndex].rows[1].screenSize; readyMask |= select(0u, 2u, chains[chainIndex].rows[1].ready != 0u); }
+  if (count > 2u) { lo.z = chains[chainIndex].rows[2].screenSize; readyMask |= select(0u, 4u, chains[chainIndex].rows[2].ready != 0u); }
+  if (count > 3u) { lo.w = chains[chainIndex].rows[3].screenSize; readyMask |= select(0u, 8u, chains[chainIndex].rows[3].ready != 0u); }
+  if (count > 4u) { hi.x = chains[chainIndex].rows[4].screenSize; readyMask |= select(0u, 16u, chains[chainIndex].rows[4].ready != 0u); }
+  if (count > 5u) { hi.y = chains[chainIndex].rows[5].screenSize; readyMask |= select(0u, 32u, chains[chainIndex].rows[5].ready != 0u); }
+  if (count > 6u) { hi.z = chains[chainIndex].rows[6].screenSize; readyMask |= select(0u, 64u, chains[chainIndex].rows[6].ready != 0u); }
+  if (count > 7u) { hi.w = chains[chainIndex].rows[7].screenSize; readyMask |= select(0u, 128u, chains[chainIndex].rows[7].ready != 0u); }
+  return LodChainView(lo, hi, hysteresis, readyMask);
+}
+
 @compute @workgroup_size(64)
 fn select_lod(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= arrayLength(&selectionCases)) { return; }
   let item = selectionCases[id.x];
-  let chain = chains[item.chain];
+  let levelCount = chains[item.chain].levelCount;
+  let rows = packHarnessLodChain(item.chain);
   let level = selectLodLevel(
     item.height,
     item.previousLevel,
     item.historyValid != 0u,
-    chain.rows,
-    chain.levelCount,
+    rows,
+    levelCount,
   );
-  let crossfade = lodCrossfade(item.height, chain.rows, chain.levelCount);
+  let crossfade = lodCrossfade(item.height, rows, levelCount);
   selectionOut[id.x * 2u] = vec4<u32>(
     level,
     crossfade.level,
@@ -77,20 +95,21 @@ fn select_lod(@builtin(global_invocation_id) id: vec3<u32>) {
   // rises to the floor that keeps a shadow view at or finer than LOD1.
   var shadowHeight = item.height;
   if (item.height >= 0.0) {
-    shadowHeight = max(item.height, lodCoarsestHeight(1u, chain.rows, chain.levelCount));
+    shadowHeight = max(item.height, lodCoarsestHeight(1u, rows, levelCount));
   }
   selectionOut[id.x * 2u + 1u] = vec4<u32>(
-    selectLodLevel(item.height, 0u, false, chain.rows, chain.levelCount),
-    selectLodLevel(shadowHeight, 0u, false, chain.rows, chain.levelCount),
-    bitcast<u32>(lodCoarsestHeight(1u, chain.rows, chain.levelCount)),
-    lodCrossfade(shadowHeight, chain.rows, chain.levelCount).level,
+    selectLodLevel(item.height, 0u, false, rows, levelCount),
+    selectLodLevel(shadowHeight, 0u, false, rows, levelCount),
+    bitcast<u32>(lodCoarsestHeight(1u, rows, levelCount)),
+    lodCrossfade(shadowHeight, rows, levelCount).level,
   );
 }
 
 @compute @workgroup_size(1)
 fn round_trip(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= arrayLength(&chains)) { return; }
-  let chain = chains[id.x];
+  let levelCount = chains[id.x].levelCount;
+  let rows = packHarnessLodChain(id.x);
   let steps = arrayLength(&ramp);
   var previous = 0xffffffffu;
   for (var step = 0u; step < steps; step += 1u) {
@@ -98,8 +117,8 @@ fn round_trip(@builtin(global_invocation_id) id: vec3<u32>) {
       ramp[step],
       previous,
       previous != 0xffffffffu,
-      chain.rows,
-      chain.levelCount,
+      rows,
+      levelCount,
     );
     rampOut[id.x * steps + step] = level;
     previous = level;

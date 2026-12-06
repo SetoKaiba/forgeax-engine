@@ -1,4 +1,5 @@
 import type { MeshLodLevel, PrimitiveTopology } from '@forgeax/engine-types';
+import { compareAscii } from '../ascii-sort';
 import { gpuDrivenSourceDrawItemIndex } from '../extract/gpu-driven';
 import type { BatchTopologyInspection } from '../inspection-types';
 import { isReflectedTransform } from '../material-render-state';
@@ -232,7 +233,7 @@ export function inspectResourceClassSplits(
     groups.set(resourceIdentity, group);
   }
   const resourceClassSplits = [...groups.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
+    .sort(([left], [right]) => compareAscii(left, right))
     .map(([resourceIdentity, group]) =>
       Object.freeze({
         resourceIdentity,
@@ -532,21 +533,7 @@ function eligibleDrawsUncached(
           ? {}
           : { residencyGroup: snapshot.residencyGroup.id }),
         ...(rowClass === undefined ? {} : { rowMaterial: true as const }),
-        materialResourceClass:
-          rowClass ??
-          JSON.stringify([
-            // Hand-authored recorder sources may omit the authored table.
-            ...(snapshot.materialOverrides === undefined
-              ? [
-                  getOpaqueResourceIdentity(source.material),
-                  snapshot.materials.map(getOpaqueResourceIdentity),
-                  snapshot.materialBindingSources,
-                ]
-              : []),
-            (source.materialOverrides ?? []).map((resource) =>
-              resource === undefined ? 0 : getOpaqueResourceIdentity(resource),
-            ),
-          ]),
+        materialResourceClass: rowClass ?? encodeMaterialResourceClass(snapshot, source),
       },
     },
   ];
@@ -672,8 +659,72 @@ function drawLod(
   };
 }
 
-function keyText(key: GpuDrivenBatchKey): string {
-  return JSON.stringify(key);
+function encodeMaterialResourceClass(
+  snapshot: Pick<RowContent, 'materials' | 'materialOverrides' | 'materialBindingSources'>,
+  source: Pick<MeshBatchSource, 'material' | 'materialOverrides'>,
+): string {
+  let out = '';
+  if (snapshot.materialOverrides === undefined) {
+    out += `${getOpaqueResourceIdentity(source.material)}|`;
+    for (let i = 0; i < snapshot.materials.length; i++) {
+      if (i > 0) out += ',';
+      out += getOpaqueResourceIdentity(snapshot.materials[i] as MaterialResource);
+    }
+    out += '|';
+    const sources = snapshot.materialBindingSources;
+    if (sources !== undefined) {
+      for (let i = 0; i < sources.length; i++) {
+        if (i > 0) out += ',';
+        out += sources[i];
+      }
+    }
+    out += ';';
+  } else {
+    out += 'o;';
+  }
+  const overrides = source.materialOverrides;
+  if (overrides !== undefined) {
+    for (let i = 0; i < overrides.length; i++) {
+      if (i > 0) out += ',';
+      const resource = overrides[i];
+      out += resource === undefined ? 0 : getOpaqueResourceIdentity(resource);
+    }
+  }
+  return out;
+}
+
+function encodeOptionalString(value: string | undefined): string {
+  return value === undefined ? '-' : `${value.length}:${value}`;
+}
+
+/** Deterministic string key for a GPU-driven batch without JSON.stringify overhead. */
+export function batchKeyText(key: GpuDrivenBatchKey): string {
+  return (
+    `{"drawItemIndex":${key.drawItemIndex ?? ''}|${key.assetHandle}|${key.residencyGroup ?? ''}|${key.drawKind}|` +
+    `${key.first}|${key.count}|${key.baseVertex}|${key.materialSlot}|${key.topology}|` +
+    `${key.reflected === true ? 1 : key.reflected === false ? 0 : ''}|${key.morph === true ? 1 : ''}|` +
+    `${key.pipelineClass.length}:${key.pipelineClass}|` +
+    `${key.materialResourceClass.length}:${key.materialResourceClass}|` +
+    `${encodeOptionalString(key.preparedIdentity)}|` +
+    `${encodeOptionalString(key.resourceIdentity)}|` +
+    `${key.admission ?? ''}|${key.materialPass ?? ''}|${key.rowMaterial === true ? 1 : ''}`
+  );
+}
+
+function batchLodText(lod: GpuDrivenBatchLod): string {
+  let ranges = '-';
+  if (lod.ranges !== undefined) {
+    ranges = '';
+    for (let i = 0; i < lod.ranges.length; i++) {
+      if (i > 0) ranges += ',';
+      const range = lod.ranges[i];
+      ranges += range === undefined ? 'u' : `${range.first}:${range.count}:${range.baseVertex}`;
+    }
+  }
+  return (
+    `${lod.screenSizes.join(',')}|${lod.hysteresis ?? ''}|` +
+    `${lod.crossfade === true ? 1 : lod.crossfade === false ? 0 : ''}|${ranges}`
+  );
 }
 
 /**
@@ -682,7 +733,7 @@ function keyText(key: GpuDrivenBatchKey): string {
  * for the members the GPU cull selected into it.
  */
 function batchText(key: GpuDrivenBatchKey, lod: GpuDrivenBatchLod | undefined): string {
-  return lod === undefined ? keyText(key) : `${keyText(key)}|lod:${JSON.stringify(lod)}`;
+  return lod === undefined ? batchKeyText(key) : `${batchKeyText(key)}|lod:${batchLodText(lod)}`;
 }
 
 function membershipProjection(
@@ -715,13 +766,9 @@ function membershipProjectionUncached(
       batchText:
         draw.binding.source?.materialOverrides === undefined
           ? batchText(draw.key, draw.lod)
-          : JSON.stringify([
-              draw.binding.assetHandle,
-              draw.binding.geometry.deformation,
-              draw.key.materialResourceClass,
-              draw.key.morph === true,
-              draw.key.residencyGroup,
-            ]),
+          : `m|${draw.binding.assetHandle}|${draw.binding.geometry.deformation}|` +
+            `${draw.key.materialResourceClass.length}:${draw.key.materialResourceClass}|` +
+            `${draw.key.morph === true ? 1 : 0}|${draw.key.residencyGroup ?? ''}`,
     })),
   };
 }

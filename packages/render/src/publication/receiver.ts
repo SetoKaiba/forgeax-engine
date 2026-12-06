@@ -35,7 +35,11 @@ import {
 } from '../features/prepared-gpu-work';
 import { isRenderFeatureSourceFailure } from '../features/source';
 import type { RenderFeatureSubmission } from '../features/types';
-import { MaterialResource } from '../material-resource';
+import {
+  captureMaterialSnapshot,
+  MaterialResource,
+  prepareMaterialProgramSnapshot,
+} from '../material-resource';
 import { isMaterialSourceSnapshot } from '../material-source';
 import type { DispatchEntry, ExtractedFrame, RenderableSnapshot } from '../render-system-extract';
 import { sameValue } from '../same-value';
@@ -75,6 +79,12 @@ import {
   publicationFrameDependencies,
 } from './dependencies';
 import { stageDrawParameters } from './draw-parameters';
+import {
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformReceiverStore,
+  type StagedInstanceTransforms,
+  stagePublishedInstanceTransforms,
+} from './instance-transforms';
 import {
   canOwnReceivedPublishedMesh,
   copyPublishedMesh,
@@ -1458,6 +1468,7 @@ export class RenderPublicationReceiver {
   private readonly resources: RenderResourceScope;
   private drawParameters: Map<number, readonly number[]> | undefined;
   private readonly readDrawParameters = (entity: number) => this.drawParameters?.get(entity);
+  private readonly instanceTransforms = new InstanceTransformReceiverStore();
   private guidHandles = new Map<string, number>();
 
   constructor(
@@ -1788,6 +1799,9 @@ export class RenderPublicationReceiver {
       return rejectPublication('shape', 'duplicate transform identity');
     const retiredMaterials: ReadonlySet<number> =
       packet.retiredMaterials.length === 0 ? NO_MATERIALS : new Set(packet.retiredMaterials);
+    const stagedTransformsResult = this.stagePacketInstanceTransforms(packet);
+    if (!stagedTransformsResult.ok) return stagedTransformsResult;
+    const stagedInstanceTransforms = stagedTransformsResult.value;
     const stagedMaterialRows = stageSharedMaterials(packet.materials, retiredMaterials);
     if (!stagedMaterialRows.ok) return stagedMaterialRows;
     const stagedMaterials = stagedMaterialRows.value;
@@ -1832,6 +1846,7 @@ export class RenderPublicationReceiver {
     const renderables: RenderableSnapshot[] = [];
     const dispatch = new PublicationDispatch();
     const updated = new Set<number>();
+    const updatedInstanced = new Set<number>();
     const removed = new Set<number>();
     // Dependencies read proposed values. Draw rows bind to stable receiver identities
     // before fan-out; those identities adopt their values only after admission.
@@ -1857,12 +1872,20 @@ export class RenderPublicationReceiver {
         return shapeError('upsert template/transform');
       const staged = stageTemplate(template);
       if (staged instanceof RenderPublicationError) return staged;
+      const resolvedInstances = this.resolveUpsertInstances(
+        entityKey,
+        staged.instances,
+        stagedInstanceTransforms,
+      );
+      if (resolvedInstances instanceof RenderPublicationError) return resolvedInstances;
+      if (resolvedInstances !== undefined) updatedInstanced.add(entityKey);
       const transform = this.poses.capture(packet.transforms, matrixIndex * 16);
       updated.add(entityKey);
       releaseEntityMaterials(entityKey);
       holdTemplateMaterials(template.snapshot);
       const snapshot: RenderableSnapshot = {
         ...staged,
+        ...(resolvedInstances === undefined ? {} : { instances: resolvedInstances }),
         entityKey,
         transform,
       };
@@ -1890,6 +1913,13 @@ export class RenderPublicationReceiver {
     };
     const sceneError = stageSceneEdits();
     if (sceneError !== undefined) return err(sceneError);
+    const instanceError = this.validateDeltaInstanceTransforms(
+      stagedInstanceTransforms,
+      updated,
+      updatedInstanced,
+      removed,
+    );
+    if (instanceError !== undefined) return err(instanceError);
     const drawParameters =
       packet.drawParameters === undefined
         ? undefined
@@ -2008,6 +2038,12 @@ export class RenderPublicationReceiver {
         this.acceptedMetadata = packet.metadata;
         for (const [key, released] of this.releasedPreparedMeshes)
           if (released.until < this.revision) this.dropReleasedPrepared(key);
+        prepared = this.commitInstanceTransformDeltas(
+          prepared,
+          stagedInstanceTransforms,
+          updated,
+          removed,
+        );
         prepared = this.commitTransformRows(prepared, worldRows);
         this.publishPreparedMeshes(packet);
         return ok(prepared);
@@ -2596,7 +2632,20 @@ export class RenderPublicationReceiver {
         if (previous !== undefined) this.indexMaterialSource(id, previous.resource, false);
         this.indexMaterialSource(id, resource, true);
       }
-      if (previous !== undefined) current.adopt(resource.snapshot);
+      if (previous !== undefined) {
+        const prevSnapshot = previous.resource.snapshot;
+        const incoming = resource.snapshot;
+        const nextSnapshot =
+          incoming !== prevSnapshot &&
+          previous.resource.ownsValues(prevSnapshot) &&
+          resource.ownsValues(incoming)
+            ? captureMaterialSnapshot(
+                prepareMaterialProgramSnapshot({ ...incoming }, prevSnapshot),
+                incoming.sourceAssets,
+              )
+            : incoming;
+        current.adopt(nextSnapshot);
+      }
       this.materials.set(id, {
         resource: current,
         holds: holds.get(id) ?? previous?.holds ?? 0,
@@ -2720,6 +2769,97 @@ export class RenderPublicationReceiver {
 
   private hasRow(entity: number): boolean {
     return this.rows.lookup(entity) !== undefined;
+  }
+
+  private stagePacketInstanceTransforms(
+    packet: RenderPublication,
+  ): Result<StagedInstanceTransforms | undefined, RenderPublicationError> {
+    if (packet.instanceTransforms === undefined) return ok(undefined);
+    const staged = stagePublishedInstanceTransforms(packet.instanceTransforms);
+    return staged === undefined
+      ? rejectPublication('shape', 'instance transform rows')
+      : ok(staged);
+  }
+
+  private resolveUpsertInstances(
+    entityKey: number,
+    instances: RenderableSnapshot['instances'],
+    stagedTransforms: StagedInstanceTransforms | undefined,
+  ): RenderableSnapshot['instances'] | RenderPublicationError {
+    if (instances === undefined) return undefined;
+    if (
+      !Number.isInteger(instances.instanceCount) ||
+      instances.instanceCount < 0 ||
+      !(instances.transforms instanceof Float32Array)
+    )
+      return shapeError('instance transforms');
+    const expectedFloats = instances.instanceCount * INSTANCE_TRANSFORM_FLOATS;
+    if (instances.transforms.length === expectedFloats) {
+      if (instances.instanceCount > 0 && stagedTransforms?.byEntity.has(entityKey))
+        return shapeError('duplicate instance transforms payload');
+      return instances;
+    }
+    if (instances.transforms.length !== 0) return shapeError('instance transforms length');
+    const existingRow = this.rows.lookup(entityKey);
+    const existing = existingRow === undefined ? undefined : slotContent(existingRow).instances;
+    const reconstructed = this.instanceTransforms.reconstructForUpsert(
+      instances.instanceCount,
+      stagedTransforms?.byEntity.get(entityKey),
+      stagedTransforms?.floats,
+      existing,
+    );
+    if (reconstructed === undefined) return shapeError('instance transforms payload');
+    return { ...instances, transforms: reconstructed };
+  }
+
+  private validateDeltaInstanceTransforms(
+    stagedTransforms: StagedInstanceTransforms | undefined,
+    updated: ReadonlySet<number>,
+    updatedInstanced: ReadonlySet<number>,
+    removed: ReadonlySet<number>,
+  ): RenderPublicationError | undefined {
+    if (stagedTransforms === undefined) return undefined;
+    for (const [entityKey, entry] of stagedTransforms.byEntity) {
+      if (updated.has(entityKey)) {
+        if (!updatedInstanced.has(entityKey)) return shapeError('instance transforms target');
+        continue;
+      }
+      if (removed.has(entityKey)) return shapeError('removed instance transforms target');
+      const row = this.rows.lookup(entityKey);
+      const existing = row === undefined ? undefined : slotContent(row).instances;
+      if (existing === undefined || existing.instanceCount !== entry.totalCount)
+        return shapeError('unknown instance transforms target');
+    }
+    return undefined;
+  }
+
+  private commitInstanceTransformDeltas(
+    prepared: PreparedRenderPublication,
+    stagedTransforms: StagedInstanceTransforms | undefined,
+    updated: ReadonlySet<number>,
+    removed: ReadonlySet<number>,
+  ): PreparedRenderPublication {
+    for (const entity of removed) this.instanceTransforms.delete(entity);
+    for (const entity of updated) this.instanceTransforms.delete(entity);
+    if (stagedTransforms === undefined) return prepared;
+    let deltaOperations: RenderSceneOperation[] | undefined;
+    for (const [entityKey, entry] of stagedTransforms.byEntity) {
+      if (updated.has(entityKey)) continue;
+      const existingRow = this.rows.lookup(entityKey);
+      const existing = existingRow === undefined ? undefined : slotContent(existingRow).instances;
+      if (existing === undefined) throw new Error('missing accepted instanced row during commit');
+      const nextInstances = this.instanceTransforms.applyDelta(
+        entityKey,
+        existing,
+        entry,
+        stagedTransforms.floats,
+      );
+      deltaOperations ??= [];
+      deltaOperations.push({ kind: 'update', entityKey, instances: nextInstances });
+    }
+    return deltaOperations === undefined
+      ? prepared
+      : { ...prepared, operations: [...prepared.operations, ...deltaOperations] };
   }
 
   private commitTransformRows(
@@ -2858,6 +2998,7 @@ export class RenderPublicationReceiver {
     this.transformRows.dispose();
     this.skinJoints.clear();
     this.jointMatrices.clear();
+    this.instanceTransforms.clear();
     this.drawParameters = undefined;
     this.acceptedMetadata = undefined;
   }

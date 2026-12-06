@@ -39,6 +39,9 @@ const RENDER_PROFILE_KEYS = new Set([
   'forwardShadowViewFade',
   'forwardShadowSpotFilter',
   'subsurfaceQuality',
+  'surfaceFrameTimeClock',
+  'shaderFloat16',
+  'tsrQuality',
   'visibleSurface',
   'diffuseGi',
   'probePlacement',
@@ -158,6 +161,17 @@ const SINGLE_VALUE_PROFILE_OPTIONS: readonly (readonly [keyof RenderProfile, unk
   ],
 ];
 
+const ENUM_PROFILE_OPTIONS: readonly (readonly [keyof RenderProfile, readonly string[], string])[] =
+  [
+    ['subsurfaceQuality', ['low', 'high'], 'RenderProfile.subsurfaceQuality must be low or high'],
+    [
+      'surfaceFrameTimeClock',
+      ['sample', 'world-elapsed'],
+      "RenderProfile.surfaceFrameTimeClock must be 'sample' or 'world-elapsed'",
+    ],
+    ['tsrQuality', ['standard', 'fast'], "RenderProfile.tsrQuality must be 'standard' or 'fast'"],
+  ];
+
 function validateStandardPipelineSelection(profile: RenderProfile): string | undefined {
   if (profile.pipelineId !== STANDARD_PIPELINE_ID)
     return `RenderProfile.pipelineId must be '${STANDARD_PIPELINE_ID}'`;
@@ -173,12 +187,10 @@ function validateStandardPipelineSelection(profile: RenderProfile): string | und
   for (const [field, expected, message] of SINGLE_VALUE_PROFILE_OPTIONS) {
     if (profile[field] !== undefined && profile[field] !== expected) return message;
   }
-  if (
-    profile.subsurfaceQuality !== undefined &&
-    profile.subsurfaceQuality !== 'low' &&
-    profile.subsurfaceQuality !== 'high'
-  )
-    return 'RenderProfile.subsurfaceQuality must be low or high';
+  for (const [field, allowed, message] of ENUM_PROFILE_OPTIONS) {
+    const value = profile[field];
+    if (value !== undefined && !allowed.includes(value as string)) return message;
+  }
   return undefined;
 }
 
@@ -198,7 +210,10 @@ function validAtmosphereSetting(key: string, value: unknown): boolean {
     case 'aerialPerspectiveQuality':
       return value === undefined || value === 'fast' || value === 'rgb';
     case 'skyAtmosphereAffectsHeightFog':
+    case 'skyViewVariableSteps':
       return value === undefined || typeof value === 'boolean';
+    case 'skyViewPositionQuantizationM':
+      return validAtmosphereNumber(value, 0, Number.POSITIVE_INFINITY);
     case 'aerialPerspectiveStartM':
       return validAtmosphereNumber(value, 0, 1e8);
     case 'aerialPerspectiveRangeM':
@@ -215,7 +230,10 @@ function validAtmosphereSetting(key: string, value: unknown): boolean {
 }
 
 function validAtmosphereNumber(value: unknown, min: number, max: number): boolean {
-  return value === undefined || (typeof value === 'number' && value >= min && value <= max);
+  return (
+    value === undefined ||
+    (typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max)
+  );
 }
 
 function validateVolumetricFogProfile(volume: RenderProfile['volumetricFog']): string | undefined {
@@ -237,6 +255,7 @@ const OPTIONAL_BOOLEAN_FLAGS = [
   'directOutput',
   'featureReadOnlyDepthBatching',
   'featureReadOnlyDepthBatchDiagnostic',
+  'shaderFloat16',
   'visibleSurface',
   'gpuOcclusion',
 ] as const;

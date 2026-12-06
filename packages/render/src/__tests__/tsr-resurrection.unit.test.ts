@@ -103,3 +103,110 @@ it('applies a staged store only when its submit is accepted', () => {
   expect(accept(resurrection, false, 8)).toBe(true);
   expect(resurrection.slots[0].exposure).toBe(8);
 });
+
+it('swaps ring-buffer surfaces zero-copy across intervals, consecutive resets, and aborts without aliasing', () => {
+  const mk = (id: string) => ({ texture: id, view: id }) as unknown as TsrResurrectionSlot['guide'];
+  const allGuides = [mk('g0'), mk('g1'), mk('g2'), mk('g3')];
+  const allColors = [mk('c0'), mk('c1'), mk('c2'), mk('c3')];
+  const allStab = [mk('s0'), mk('s1'), mk('s2'), mk('s3')];
+  const active = {
+    guide: [allGuides[0], allGuides[1]] as [
+      TsrResurrectionSlot['guide'],
+      TsrResurrectionSlot['guide'],
+    ],
+    color: [allColors[0], allColors[1]] as [
+      TsrResurrectionSlot['color'],
+      TsrResurrectionSlot['color'],
+    ],
+    stability: [allStab[0], allStab[1]] as [
+      TsrResurrectionSlot['stability'],
+      TsrResurrectionSlot['stability'],
+    ],
+  };
+  const resurrection: TsrResurrection = {
+    slots: [
+      {
+        guide: allGuides[2] as TsrResurrectionSlot['guide'],
+        color: allColors[2] as TsrResurrectionSlot['color'],
+        stability: allStab[2] as TsrResurrectionSlot['stability'],
+        viewProjection: new Float32Array(16),
+        storedAt: undefined,
+        inputWidth: 0,
+        inputHeight: 0,
+        exposure: 1,
+      },
+      {
+        guide: allGuides[3] as TsrResurrectionSlot['guide'],
+        color: allColors[3] as TsrResurrectionSlot['color'],
+        stability: allStab[3] as TsrResurrectionSlot['stability'],
+        viewProjection: new Float32Array(16),
+        storedAt: undefined,
+        inputWidth: 0,
+        inputHeight: 0,
+        exposure: 1,
+      },
+    ],
+    frame: 0,
+    pending: undefined,
+  };
+
+  let readIndex: 0 | 1 = 0;
+  const runFrame = (reset: boolean, abort = false) => {
+    const writeIndex: 0 | 1 = readIndex === 0 ? 1 : 0;
+    const sourceSlot = resurrectionSourceFor(resurrection, input, reset);
+    const readSlot = sourceSlot ?? resurrectionStoreSlot(resurrection);
+    // Invariant during frame encoding: write surface never aliases read or resurrection source surface.
+    expect(active.guide[writeIndex]).not.toBe(active.guide[readIndex]);
+    expect(active.guide[writeIndex]).not.toBe(resurrection.slots[readSlot].guide);
+    expect(active.color[writeIndex]).not.toBe(resurrection.slots[readSlot].color);
+    expect(active.stability[writeIndex]).not.toBe(resurrection.slots[readSlot].stability);
+    expect(active.guide[readIndex]).not.toBe(resurrection.slots[readSlot].guide);
+
+    const writtenGuide = active.guide[writeIndex];
+    const writtenColor = active.color[writeIndex];
+    const due = resurrectionStoreDue(resurrection, reset);
+    const targetSlot = resurrectionStoreSlot(resurrection);
+    if (due) {
+      resurrection.pending = {
+        slot: targetSlot,
+        viewProjection: new Float32Array(16).fill(resurrection.frame + 1),
+        inputWidth: input.width,
+        inputHeight: input.height,
+        exposure: 1,
+        reset,
+      };
+    }
+    if (abort) {
+      abortResurrection(resurrection);
+      return;
+    }
+    commitResurrection(resurrection, {
+      guide: active.guide,
+      color: active.color,
+      stability: active.stability,
+      writeIndex,
+    });
+    readIndex = writeIndex;
+    if (due) {
+      // Newly stored snapshot slot points directly to the just-written surfaces (zero copy).
+      expect(resurrection.slots[targetSlot].guide).toBe(writtenGuide);
+      expect(resurrection.slots[targetSlot].color).toBe(writtenColor);
+    }
+    // Conservation invariant: all 4 allocated surfaces remain accounted for across active + slots + spare.
+    const liveGuides = new Set([
+      active.guide[0],
+      active.guide[1],
+      resurrection.slots[0].guide,
+      resurrection.slots[1].guide,
+      ...(resurrection.spare ? [resurrection.spare.guide] : []),
+    ]);
+    expect(liveGuides.size).toBe(4);
+  };
+
+  // Run 100 frames spanning 3+ intervals, an abort right after a store, and consecutive resets.
+  for (let f = 0; f < 100; f++) {
+    if (f === 1) runFrame(false, true);
+    const consecutiveReset = f === 70 || f === 71;
+    runFrame(consecutiveReset);
+  }
+});

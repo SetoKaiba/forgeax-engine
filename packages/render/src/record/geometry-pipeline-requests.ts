@@ -42,6 +42,7 @@ import {
   colorlessFragmentEntry,
   effectiveStandardShadowReception,
   effectiveStandardSurfaceDiscards,
+  entryUsesForwardLightingSpecialization,
   materialAbiRasterConstants,
   standardSurfaceDiscardMask,
 } from '../material-stage-constants';
@@ -437,9 +438,10 @@ export interface GeometryPipelineRequestContext {
   readonly splitLdrSprite: boolean;
   readonly transparentColorFormat: GPUTextureFormat | undefined;
   readonly warnedNineSliceScaleEntities: Set<number>;
-  /** The frame's directional shadow qualifies for the one-cascade Vogel receiver. */
+  /** The frame's directional shadow qualifies for the plane-bias Vogel receiver. */
   readonly directionalShadowSimple?: boolean;
   readonly leanLighting?: boolean;
+  readonly standardLightingSpecialization?: number;
   readonly forwardInlineSsr?: boolean;
   readonly waterInfoFormat?: 'rgba16float' | 'rgba32float';
 }
@@ -464,6 +466,7 @@ export function geometryPipelineRequestContext(
     | 'frameState'
     | 'directionalShadowSimple'
     | 'leanLighting'
+    | 'standardLightingSpecialization'
     | 'waterInfoFormat'
   >,
 ): GeometryPipelineRequestContext {
@@ -486,6 +489,9 @@ export function geometryPipelineRequestContext(
     warnedNineSliceScaleEntities: c.frameState.warnedNineSliceScaleEntities,
     directionalShadowSimple: c.directionalShadowSimple === true,
     leanLighting: c.leanLighting === true,
+    ...(c.standardLightingSpecialization === undefined
+      ? {}
+      : { standardLightingSpecialization: c.standardLightingSpecialization }),
     forwardInlineSsr: admitsInlineSsr(ssr),
     ...(c.waterInfoFormat === undefined ? {} : { waterInfoFormat: c.waterInfoFormat }),
   };
@@ -565,11 +571,32 @@ type PipelineRequestWorkspace = {
   readonly materialFacts: MaterialPipelineRequestFacts;
 };
 
+function resolveForwardLightingSpecialization(
+  passKind: GeometryPipelineRequestOptions['passKind'],
+  colorless: boolean,
+  coverageOnly: boolean,
+  standardLightingSpecialization: number | undefined,
+): number | undefined {
+  return passKind === 'forward' && !colorless && !coverageOnly
+    ? standardLightingSpecialization
+    : undefined;
+}
+
+function entryLightingSpecialization(
+  forwardLightingSpecialization: number | undefined,
+  fragmentEntry: string | null | undefined,
+): number | undefined {
+  return entryUsesForwardLightingSpecialization(fragmentEntry)
+    ? forwardLightingSpecialization
+    : undefined;
+}
+
 class GeometryPipelineRequests {
   private readonly colorFormatOverride: GPUTextureFormat | undefined;
   private readonly clusteredLighting: boolean;
   private readonly isHdrTarget: boolean;
   private readonly frameLightingAxes: string | undefined;
+  private readonly forwardLightingSpecialization: number | undefined;
   private readonly dataOnlyPass: boolean;
   private readonly materialPipelines: MaterialPipelineRequestCache<MaterialShaderPipelineEntry>;
   private readonly lookupFacts: MaterialPipelineRequestFacts;
@@ -625,6 +652,12 @@ class GeometryPipelineRequests {
       new MaterialPipelineRequestCache<MaterialShaderPipelineEntry>(Infinity);
     this.lookupFacts = workspace?.materialFacts ?? [];
     this.colorless = passKind === 'forward' && colorFormats.length === 0;
+    this.forwardLightingSpecialization = resolveForwardLightingSpecialization(
+      passKind,
+      this.colorless,
+      coverageOnly,
+      c.standardLightingSpecialization,
+    );
     this.forwardInlineSsr =
       c.forwardInlineSsr === true &&
       oit === undefined &&
@@ -777,6 +810,7 @@ class GeometryPipelineRequests {
           textureMask,
           surfaceDiscards,
           effectiveStandardShadowReception(shaderArtifact, c.viewShadows),
+          entryLightingSpecialization(this.forwardLightingSpecialization, fragmentEntry),
         ),
         waterInfoFormat,
       ) ?? null;
@@ -839,6 +873,10 @@ class GeometryPipelineRequests {
       lookupFacts[12] = layoutKind;
       lookupFacts[13] = waterInfoFormat;
       lookupFacts[14] = factory;
+      lookupFacts[15] = entryLightingSpecialization(
+        this.forwardLightingSpecialization,
+        resolved.fragmentEntry,
+      );
       const previous = this.materialPipelines.get(lookupFacts);
       if (previous !== undefined) return previous;
       const issued = this.materialPipelines.captureFacts(lookupFacts);

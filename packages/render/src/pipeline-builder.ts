@@ -1,7 +1,11 @@
 import { findMaterialShaderEntry, STANDARD_TEXTURE_MASK_OVERRIDE } from '@forgeax/engine-shader';
 import { isStripTopology } from '@forgeax/engine-types';
 import { markPositionOnlyMeshPipeline } from './device/mesh-vertex-streams';
-import { pipelineVertexConstants } from './material-stage-constants';
+import {
+  pipelineVertexConstants,
+  projectFragmentEntrySpecializationConstants,
+} from './material-stage-constants';
+import { pbrShaderFloat16Active, promotePbrSourceToFloat16 } from './pbr-shader-f16';
 import { standardMaskDisplacesVertices } from './standard-displacement-bounds';
 // pipeline-builder.ts -- runtime-internal helper for building per-MaterialShader
 // render pipelines (feat-20260523-shader-template-instance-split M9-T01).
@@ -155,6 +159,8 @@ export interface PipelineBuilderContext {
   readonly colorFormats?: readonly GPUTextureFormat[] | undefined;
   /** Common pipeline-time overrides, including vertex displacement texture selection. */
   readonly constants?: Readonly<Record<string, number>> | undefined;
+  /** Opt-in Tier 2 FP16 PBR math promotion (active only when device enables `shader-f16`). */
+  readonly shaderFloat16?: boolean | undefined;
   /** Explicit vertex-stage values; omitted uses the common overrides. */
   readonly vertexConstants?: Readonly<Record<string, number>> | undefined;
   /** The selected stock Standard WGSL projects its resources from the material mask. */
@@ -450,14 +456,15 @@ function materialFragmentConstants(
   format: GPUTextureFormat | undefined,
   constants: PipelineBuilderContext['constants'],
 ): PipelineBuilderContext['constants'] {
-  if (entry !== 'fs_scene_velocity' || format !== 'rg32uint') return constants;
+  const specialized = projectFragmentEntrySpecializationConstants(source, entry, format, constants);
+  if (entry !== 'fs_scene_velocity' || format !== 'rg32uint') return specialized;
   const supportsExtendedVelocity =
     typeof source === 'string'
       ? source.includes('override sceneVelocityWithDepthOutput')
       : source.overrideIds.includes(SCENE_VELOCITY_WITH_DEPTH_OVERRIDE);
   return supportsExtendedVelocity
-    ? { ...constants, [SCENE_VELOCITY_WITH_DEPTH_OVERRIDE]: 1 }
-    : constants;
+    ? { ...specialized, [SCENE_VELOCITY_WITH_DEPTH_OVERRIDE]: 1 }
+    : specialized;
 }
 
 function resolveTemporalFragmentEntry(
@@ -467,6 +474,15 @@ function resolveTemporalFragmentEntry(
   if (fsEntry !== 'fs_temporal_depth') return fsEntry;
   const code = typeof source === 'string' ? source : source.source;
   return code.includes('fn fs_temporal_depth') ? fsEntry : 'fs_temporal';
+}
+
+function resolveFloat16MaterialSource(
+  source: string | MaterialShaderProgram,
+  ctx: Pick<PipelineBuilderContext, 'shaderFloat16' | 'device'>,
+): string | MaterialShaderProgram {
+  return pbrShaderFloat16Active({ shaderFloat16: ctx.shaderFloat16 }, ctx.device)
+    ? promotePbrSourceToFloat16(source)
+    : source;
 }
 
 export function buildPipelineForMaterialShader(
@@ -494,7 +510,7 @@ export function buildPipelineForMaterialShader(
 
   const resolvedSource = materialPipelineSource(entry, defines);
   if (!resolvedSource.ok) return resolvedSource;
-  const source = resolvedSource.value;
+  const source = resolveFloat16MaterialSource(resolvedSource.value, ctx);
   const resolvedFsEntry = resolveTemporalFragmentEntry(source, fsEntry);
   const attachmentFormats = ctx.colorFormats ?? colorFormatsForPassKind(passKind, ctx.colorFormat);
   const { positionOnly, vertexBuffers, vsEntry, vertexContext } = materialVertexInput(

@@ -16,14 +16,16 @@
 var<workgroup> rjTileA: array<vec2<u32>, 400>;
 var<workgroup> rjTileB: array<vec2<u32>, 400>;
 var<workgroup> rjAux: array<u32, 400>;
-var<workgroup> rjAnyRes: atomic<u32>;
+var<workgroup> rjAnyResCand: atomic<u32>;
+var<workgroup> rjAnyResCloser: atomic<u32>;
+var<workgroup> rjAnyAlias: atomic<u32>;
 var<workgroup> rjDoRes: u32;
 
 fn rjPack4(v: vec4<f32>) -> vec2<u32> {
-  return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+  return tsrStoreLds4(tsrToH4(v));
 }
-fn rjUnpack4(p: vec2<u32>) -> vec4<f32> {
-  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+fn rjUnpack4(p: vec2<u32>) -> TsrH4 {
+  return tsrLoadLds4(p);
 }
 fn rjDivMod20(n: u32) -> vec2<i32> {
   let y = (n * 3277u) >> 16u;
@@ -52,20 +54,20 @@ fn rjMedian3x3(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> vec2<u32> 
   var b = rjUnpack4(rjTileA[u32(y1 + x0)]);
   var c = rjUnpack4(rjTileA[u32(y2 + x0)]);
   var lows = min(a, min(b, c)); var highs = max(a, max(b, c));
-  let mid0 = tsrMedian3(a, b, c);
+  let mid0 = tsrMedian3H4(a, b, c);
 
   a = rjUnpack4(rjTileA[u32(y0 + x1)]);
   b = rjUnpack4(rjTileA[u32(y1 + x1)]);
   c = rjUnpack4(rjTileA[u32(y2 + x1)]);
   lows = max(lows, min(a, min(b, c))); highs = min(highs, max(a, max(b, c)));
-  let mid1 = tsrMedian3(a, b, c);
+  let mid1 = tsrMedian3H4(a, b, c);
 
   a = rjUnpack4(rjTileA[u32(y0 + x2)]);
   b = rjUnpack4(rjTileA[u32(y1 + x2)]);
   c = rjUnpack4(rjTileA[u32(y2 + x2)]);
   lows = max(lows, min(a, min(b, c))); highs = min(highs, max(a, max(b, c)));
-  let mid2 = tsrMedian3(a, b, c);
-  return rjPack4(tsrMedian3(lows, tsrMedian3(mid0, mid1, mid2), highs));
+  let mid2 = tsrMedian3H4(a, b, c);
+  return tsrStoreLds4(tsrMedian3H4(lows, tsrMedian3H4(mid0, mid1, mid2), highs));
 }
 
 fn rjMaxMin3x3(cx: i32, cy: i32, minL: vec2<i32>, maxL: vec2<i32>, delta: vec3<f32>) -> TsrBlend {
@@ -86,7 +88,7 @@ fn rjMaxMin3x3(cx: i32, cy: i32, minL: vec2<i32>, maxL: vec2<i32>, delta: vec3<f
   m = rjUnpack4(rjTileB[u32(y2 + x0)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
   m = rjUnpack4(rjTileB[u32(y2 + x1)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
   m = rjUnpack4(rjTileB[u32(y2 + x2)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
-  return TsrBlend(tsrMin3(saturate(vec3<f32>(1.0) - energy / delta)), clampBlend);
+  return TsrBlend(tsrMin3(saturate(vec3<f32>(1.0) - vec3<f32>(energy) / delta)), f32(clampBlend));
 }
 
 fn rjCooperativeCloser(groupOrigin: vec2<i32>, local: vec2<i32>, lane: u32, checkSelf: bool) -> bool {
@@ -149,7 +151,9 @@ fn tsr_reject(
   let cy = i32(local.y) + 2;
 
   if (lane == 0u) {
-    atomicStore(&rjAnyRes, 0u);
+    atomicStore(&rjAnyResCand, 0u);
+    atomicStore(&rjAnyResCloser, 0u);
+    atomicStore(&rjAnyAlias, 0u);
     rjDoRes = 0u;
   }
 
@@ -182,20 +186,16 @@ fn tsr_reject(
       resurrection = tsrLoadIn(tsrResurrected, pixel);
       if (resurrection.a >= 0.0) {
         candidatePixel = true;
-        atomicOr(&rjAnyRes, 1u);
+        atomicOr(&rjAnyResCand, 1u);
       }
     }
     workgroupBarrier();
-    if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyRes); }
-    workgroupBarrier();
+    if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyResCand); }
     if (workgroupUniformLoad(&rjDoRes) != 0u) {
       let closer = rjCooperativeCloser(groupOrigin, vec2<i32>(local.xy), lane, candidatePixel);
-      if (lane == 0u) { atomicStore(&rjAnyRes, 0u); }
+      if (closer) { atomicOr(&rjAnyResCloser, 1u); }
       workgroupBarrier();
-      if (closer) { atomicOr(&rjAnyRes, 1u); }
-      workgroupBarrier();
-      if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyRes); }
-      workgroupBarrier();
+      if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyResCloser); }
       if (workgroupUniformLoad(&rjDoRes) != 0u) {
         rjTileA[lane] = rjPack4(tsrLoadIn(tsrResurrectedRaw, tileOrigin + rjDivMod20(lane)));
         if (lane < 144u) {
@@ -222,16 +222,12 @@ fn tsr_reject(
 
   // Cooperative 18x18 load of tsrDecimate.rg (always needed) and ballot-gated 18x18 SMCS tsrInput
   // (only needed when at least one pixel in the tile has rejection < 0.25 or disoccluded).
-  let rawHistory = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), tsrLoadIn(tsrHistory, pixel), inside);
+  var rawHistory = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (inside) { rawHistory = tsrLoadIn(tsrHistory, pixel); }
   let disoccluded = rawHistory.a < 0.5;
   let freshHistory = disoccluded && !resurrect;
-  if (lane == 0u) {
-    atomicStore(&rjAnyRes, 0u);
-    rjDoRes = 0u;
-  }
-  workgroupBarrier();
   if (inside && (blend.rejection < 0.25 || freshHistory)) {
-    atomicOr(&rjAnyRes, 1u);
+    atomicOr(&rjAnyAlias, 1u);
   }
   let epOrigin = groupOrigin - vec2<i32>(1);
   let ec0 = rjDivMod18(lane);
@@ -243,8 +239,7 @@ fn tsr_reject(
     rjAux[en1] = pack4x8unorm(vec4<f32>(tsrLoadIn(tsrDecimate, ep1).rg, 0.0, 0.0));
   }
   workgroupBarrier();
-  if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyRes); }
-  workgroupBarrier();
+  if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyAlias); }
 
   let doAlias = workgroupUniformLoad(&rjDoRes) != 0u;
   if (doAlias) {
@@ -274,7 +269,7 @@ fn tsr_reject(
     c = rjUnpack4(rjTileA[u32(dr2 + dx - 1)]).rgb; boxLow = min(boxLow, c); boxHigh = max(boxHigh, c);
     c = rjUnpack4(rjTileA[u32(dr2 + dx)]).rgb; boxLow = min(boxLow, c); boxHigh = max(boxHigh, c);
     c = rjUnpack4(rjTileA[u32(dr2 + dx + 1)]).rgb; boxLow = min(boxLow, c); boxHigh = max(boxHigh, c);
-    aliasingVisible = dot(boxHigh - boxLow, vec3<f32>(0.299, 0.587, 0.114)) > 0.05;
+    aliasingVisible = dot(vec3<f32>(boxHigh - boxLow), vec3<f32>(0.299, 0.587, 0.114)) > 0.05;
   }
 
   let centerDec = unpack4x8unorm(rjAux[u32(dr1 + dx)]);

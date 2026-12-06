@@ -50,6 +50,8 @@ export interface EngineSettings {
     readonly renderPipelineCapacity?: 2 | 3 | 4;
     /** Maximum unique transferred backing bytes across outstanding draw publications (default 256 MiB). */
     readonly renderPublicationTransferBudgetBytes?: number;
+    /** Opt-in worker-side rAF pacing in dual-worker execution (default false). */
+    readonly autonomousPacing?: boolean;
   };
   readonly assets?: { readonly assetBudgetBytes?: number };
   readonly audio?: {

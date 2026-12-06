@@ -24,6 +24,12 @@ struct StandardOutputV2Params {
 const DITHER_AT_FINISH: u32 = 1u;
 const DITHER_AT_ENCODING: u32 = 2u;
 
+// Pipeline overrides specialize away inactive post-effects while preserving dynamic defaults.
+@id(64011) override OUTPUT_HAS_FRINGE: bool = true;
+@id(64012) override OUTPUT_HAS_VIGNETTE: bool = true;
+@id(64013) override OUTPUT_HAS_GRAIN: bool = true;
+@id(64014) override OUTPUT_HAS_LUT: bool = true;
+
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var sourceSampler: sampler;
 @group(1) @binding(0) var outputLut: texture_3d<f32>;
@@ -52,7 +58,7 @@ fn decodeSrgb(color: vec3<f32>) -> vec3<f32> {
 
 fn sampleScene(uv: vec2<f32>) -> vec4<f32> {
   let center = textureSampleLevel(source, sourceSampler, uv, 0.0);
-  if (all(output.fringeLut.xy == vec2<f32>(0.0))) { return center; }
+  if (!OUTPUT_HAS_FRINGE || all(output.fringeLut.xy == vec2<f32>(0.0))) { return center; }
   // The same UE lens-space model as LensEffects; Bloom samples the unshifted
   // scene independently and is added only after this scene-color lookup.
   let lens = uv * 2.0 - 1.0;
@@ -90,6 +96,7 @@ fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {
 }
 
 fn gradeLut(color: vec3<f32>) -> vec3<f32> {
+  if (!OUTPUT_HAS_LUT) { return color; }
   let size = f32(textureDimensions(outputLut).x);
   let encoded = encodeSrgb(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
   let uvw = encoded * ((size - 1.0) / size) + 0.5 / size;
@@ -107,7 +114,7 @@ fn hash12(position: vec2<f32>) -> f32 {
 
 fn finishNoise(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
   var result = color;
-  if (output.finish.x > 0.0) {
+  if (OUTPUT_HAS_GRAIN && output.finish.x > 0.0) {
     let pixel = floor((position - 0.5) / max(output.finish.y, 1.0)) + 0.5;
     let seed = pixel + fract(output.finish.w * vec2<f32>(7.31, 3.17)) * vec2<f32>(311.7, 173.3);
     let grain = hash12(seed) + hash12(seed + 57.3) - 1.0;
@@ -122,11 +129,18 @@ fn finishNoise(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
   return result;
 }
 
+fn vignetteMix(color: vec3<f32>, vignetteColor: vec3<f32>, amount: f32) -> vec3<f32> {
+  return mix(color, vignetteColor, amount);
+}
+
 fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
-  let distance = length((input.uv - 0.5) * 2.0);
-  let vignette = smoothstep(output.vignette.y,
-    output.vignette.y + max(output.vignette.z, 0.0001), distance) * output.vignette.x;
-  let linear = mix(color, output.vignetteColor.rgb, vignette);
+  var linear = color;
+  if (OUTPUT_HAS_VIGNETTE && output.vignette.x > 0.0) {
+    let distance = length((input.uv - 0.5) * 2.0);
+    let vignette = smoothstep(output.vignette.y,
+      output.vignette.y + max(output.vignette.z, 0.0001), distance) * output.vignette.x;
+    linear = vignetteMix(color, output.vignetteColor.rgb, vignette);
+  }
   if (output.policy.y != 0u) { return vec4<f32>(linear, alpha); }
   return encodeGrade(linear, alpha, input);
 }

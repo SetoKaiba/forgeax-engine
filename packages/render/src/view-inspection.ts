@@ -45,6 +45,7 @@ import {
   type StandardLutState,
 } from './pipeline/standard-output/lut-state';
 import { inspectBarrelDistortionState } from './record/barrel-distortion-frame';
+import { inspectDirectionalShadowCache } from './record/directional-shadow-cache';
 import {
   type FrameObservation,
   type FrameObservationOptions,
@@ -160,6 +161,7 @@ export function viewRenderScene(owner: ViewSettlementOwner): RenderSceneInspecti
           ? {}
           : { geometry: structuredClone(frameState.renderBundleCounters.geometry) }),
       },
+      directionalShadowCache: inspectDirectionalShadowCache(frameState),
     },
     ...(submission === undefined ? {} : { submission }),
   };
@@ -362,37 +364,42 @@ export function viewBloom(owner: ViewSettlementOwner): BloomInspection {
 
 /** Single production projection of the view's Directional author/extract/record facts. */
 export function viewDirectionalShadow(owner: ViewSettlementOwner): DirectionalShadowInspection {
+  const cache = inspectDirectionalShadowCache(owner.frameState);
   const settled = recordHistoryOf(owner)?.directionalShadow.settled;
-  if (settled !== undefined) return inspectSettledDirectionalShadow(owner, settled);
+  if (settled !== undefined)
+    return Object.freeze({ ...inspectSettledDirectionalShadow(owner, settled), cache });
   const { frameState, internals } = owner;
   const lights = viewLightsOf(renderWorldFor(internals), internals.viewEntity);
   const cascadeCount = lights?.cascades?.cascadeCount ?? 0;
   const requested = directionalShadowProfileFromQuality(lights?.cascades?.directionalShadowQuality);
   const shadowReady = frameState.frameOutputs.directionalShadowView !== null;
   const directionalShadow = recordHistoryOf(owner)?.directionalShadow;
-  return projectDirectionalShadowInspectionSource({
-    requested,
-    candidate: directionalShadow?.candidate ?? 'failed',
-    ...(frameState.directionalShadowCache === null
-      ? {}
-      : {
-          lastKnownGood: directionalShadowProfileFromQuality(
-            frameState.directionalShadowCache.directionalShadowQuality,
-          ),
-        }),
-    cascadeCount,
-    mapSize: recordContext(internals).getPipelineState()?.perPassResources.shadowMapSize ?? 0,
-    shadowMapBytes: shadowReady
-      ? (frameState.shadowDepthLayers?.byteSize('directional-shadow-depth') ?? 0)
-      : 0,
-    writerPasses: directionalShadowWriterPasses(frameState.compiledFrameGraph, cascadeCount),
-    shadowAngularRadius: lights?.directionalCsmConfig?.shadowAngularRadius,
-    maxPenumbraTexels: lights?.directionalCsmConfig?.maxPenumbraTexels,
-    deviceGeneration: recordContext(internals).deviceScope.generation,
-    graphGeneration:
-      frameState.compiledFrameGraph?.targets.graphGeneration ?? frameState.graphGeneration,
-    shadowReady,
-    ...(directionalShadow?.error === undefined ? {} : { error: directionalShadow.error }),
+  return Object.freeze({
+    ...projectDirectionalShadowInspectionSource({
+      requested,
+      candidate: directionalShadow?.candidate ?? 'failed',
+      ...(frameState.directionalShadowCache === null
+        ? {}
+        : {
+            lastKnownGood: directionalShadowProfileFromQuality(
+              frameState.directionalShadowCache.directionalShadowQuality,
+            ),
+          }),
+      cascadeCount,
+      mapSize: recordContext(internals).getPipelineState()?.perPassResources.shadowMapSize ?? 0,
+      shadowMapBytes: shadowReady
+        ? (frameState.shadowDepthLayers?.byteSize('directional-shadow-depth') ?? 0)
+        : 0,
+      writerPasses: directionalShadowWriterPasses(frameState.compiledFrameGraph, cascadeCount),
+      shadowAngularRadius: lights?.directionalCsmConfig?.shadowAngularRadius,
+      maxPenumbraTexels: lights?.directionalCsmConfig?.maxPenumbraTexels,
+      deviceGeneration: recordContext(internals).deviceScope.generation,
+      graphGeneration:
+        frameState.compiledFrameGraph?.targets.graphGeneration ?? frameState.graphGeneration,
+      shadowReady,
+      ...(directionalShadow?.error === undefined ? {} : { error: directionalShadow.error }),
+    }),
+    cache,
   });
 }
 

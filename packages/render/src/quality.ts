@@ -21,6 +21,10 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'directOutput',
   'featureReadOnlyDepthBatching',
   'roughRefraction',
+  'atmosphere',
+  'surfaceFrameTimeClock',
+  'shaderFloat16',
+  'tsrQuality',
 ] as const;
 export type RenderingRequirements = Partial<
   Pick<RenderProfile, Exclude<(typeof RENDERING_REQUIREMENT_KEYS)[number], 'ambientOcclusion'>>

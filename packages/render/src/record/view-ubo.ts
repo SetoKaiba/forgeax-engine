@@ -616,7 +616,12 @@ export function writeSsrQualityLanes(
   const tier = quality?.quality ?? 'high';
   const multiRay = !inlineSsr && phase > 0 && tier === 'high';
   const steps = tier === 'low' || multiRay ? 8 : 16;
-  viewPayload[324] = quality?.resolutionScale ?? 1;
+  const authorScale = ssr?.resolutionScale;
+  const ssrScale =
+    authorScale !== undefined && Number.isFinite(authorScale) && authorScale > 0 && authorScale < 1
+      ? Math.min(quality?.resolutionScale ?? 1, authorScale)
+      : (quality?.resolutionScale ?? 1);
+  viewPayload[324] = ssrScale;
   viewPayload[325] = steps;
   viewPayload[326] = multiRay ? 4 : 1;
   viewPayload[327] = phase;

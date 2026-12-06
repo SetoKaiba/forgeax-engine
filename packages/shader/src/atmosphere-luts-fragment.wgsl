@@ -1,6 +1,6 @@
 #define_import_path forgeax_atmosphere::luts_fragment
 #import forgeax_view::common::{View, FullscreenOutput, fullscreen_triangle, view_atmosphere_fast_ap, view_atmosphere_fast_ap_samples}
-#import forgeax_atmosphere::table_kernels::{atmosphere_transmittance_texel, atmosphere_multiple_scattering_texel, atmosphere_sky_view_texel, atmosphere_aerial_texel, atmosphere_distant_sky_sample, atmosphere_transmittance_steps, atmosphere_ue5_multiple_texel, atmosphere_ue5_sky_texel}
+#import forgeax_atmosphere::table_kernels::{atmosphere_transmittance_texel, atmosphere_multiple_scattering_texel, atmosphere_sky_view_texel, atmosphere_sky_view_texel_variable, atmosphere_aerial_texel, atmosphere_distant_sky_sample, atmosphere_transmittance_steps, atmosphere_ue5_multiple_texel, atmosphere_ue5_sky_texel}
 
 @group(0) @binding(0) var<uniform> parameters: View;
 @group(0) @binding(1) var transmittance: texture_2d<f32>;
@@ -23,6 +23,10 @@ fn atmosphere_multiple_scattering_fragment(@builtin(position) p: vec4<f32>) -> @
 @fragment
 fn atmosphere_sky_view_fragment(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
   return atmosphere_sky_view_texel(parameters, p.xy/vec2<f32>(192.0,208.0), transmittance, multiple, filtering);
+}
+@fragment
+fn atmosphere_sky_view_variable_fragment(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  return atmosphere_sky_view_texel_variable(parameters, p.xy/vec2<f32>(192.0,208.0), transmittance, multiple, filtering);
 }
 
 @fragment

@@ -100,7 +100,6 @@ fn tsr_clamp(
   if (flags != 0u) { atomicOr(&rrcAnyNeed, flags); }
   workgroupBarrier();
   if (lane == 0u) { rrcDoWork = atomicLoad(&rrcAnyNeed); }
-  workgroupBarrier();
   if (workgroupUniformLoad(&rrcDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);
@@ -121,8 +120,9 @@ fn tsr_clamp(
   let cx = i32(local.x) + 2;
   let cy = i32(local.y) + 2;
   let cIdx = u32(cy * 20 + cx);
-  let ownA = rrcUnpack3(rrcTileA[cIdx]);
-  let ownB = rrcUnpack3(rrcTileB[cIdx]);
+  let ownAPack = rrcTileA[cIdx];
+  let ownBPack = rrcTileB[cIdx];
+  let ownZPack = (ownAPack.y & 0xffffu) | (ownBPack.y << 16u);
   let r0 = rrcStep1(cx, cy, minL, maxL);
   var r1 = RrcPair(vec2<u32>(0u), vec2<u32>(0u));
   var rPos = vec2<i32>(0);
@@ -165,6 +165,9 @@ fn tsr_clamp(
   a = rrcUnpack3(rrcTileA[u32(y2 + x2)]); b = rrcUnpack3(rrcTileB[u32(y2 + x2)]);
   inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
 
+  let ownZ = unpack2x16float(ownZPack);
+  let ownA = vec3<f32>(unpack2x16float(ownAPack.x), ownZ.x);
+  let ownB = vec3<f32>(unpack2x16float(ownBPack.x), ownZ.y);
   let pixel = vec2<i32>(id.xy);
   textureStore(clampedInput, pixel, vec4<f32>(tsrFastClamp(ownA, inLo, inHi), 1.0));
   textureStore(clampedHistory, pixel, vec4<f32>(tsrFastClamp(ownB, hiLo, hiHi), 1.0));

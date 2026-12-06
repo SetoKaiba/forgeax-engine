@@ -130,7 +130,11 @@ fn tsrAnalyze(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
   let preliminary = dilatedEdge.r;
   var velocityEdge = 1.0;
   if (dilatedEdge.g > 0.5) {
-    velocityEdge = select(tsrNeighbourhoodEdge(pixel, dilatedOrigin), preliminary, preliminary > 0.9);
+    if (preliminary > 0.9) {
+      velocityEdge = preliminary;
+    } else {
+      velocityEdge = tsrNeighbourhoodEdge(pixel, dilatedOrigin);
+    }
   }
   let historyUncertainty = select(0.0, reprojectedGuide.a, params.historyValid != 0u && params.analysisValid != 0u);
   return TsrAnalysisResult(vec4<f32>(inputGcs, 1.0),

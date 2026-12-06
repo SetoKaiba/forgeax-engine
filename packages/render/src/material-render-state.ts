@@ -193,26 +193,34 @@ const seededDepthState = (state: MaterialRenderState | undefined): MaterialRende
   depthCompare: 'less-equal',
   depthWriteEnabled: false,
 });
-const seededMaskState = (state: MaterialRenderState | undefined): MaterialRenderState => ({
+const seededEqualState = (state: MaterialRenderState | undefined): MaterialRenderState => ({
   ...state,
   depthCompare: 'equal',
   depthWriteEnabled: false,
 });
 
+function seededDefaultDepthWriter(state: MaterialRenderState | undefined): boolean {
+  return state?.depthWriteEnabled !== false && (state?.depthCompare ?? 'less') === 'less';
+}
+
 /**
  * Forward `main` over a depth seeded by the identical prepass raster (see
- * the shared primary depth attachment). The visible fragment meets equal depth, so `less`
- * accepts it as `less-equal` without rewriting depth. An alpha-masked writer already resolved its
- * coverage in the prepass; it draws with `equal` and no depth write, so its
- * clipped and hidden fragments never shade (UE
- * r.EarlyZPassOnlyMaterialMasking). Other comparisons are authored intent.
+ * the shared primary depth attachment). Default-depth opaque and alpha-masked
+ * writers share `@invariant` clip position math with the prepass, so they test
+ * `equal` with no depth write and never shade hidden or clipped fragments (UE
+ * r.EarlyZPassOnlyMaterialMasking). Non-writing or inclusive `less-equal`
+ * writers remain read-only `less-equal`; other comparisons are authored intent.
  */
 export function seededDepthRenderState(
   state: MaterialRenderState | undefined,
   alphaMask: boolean,
 ): MaterialRenderState | undefined {
-  if (seededDepthMasked(state, alphaMask))
-    return derivedRenderState(state, 'seeded-depth-mask', seededMaskState);
+  if (seededDepthMasked(state, alphaMask) || seededDefaultDepthWriter(state))
+    return derivedRenderState(
+      state,
+      alphaMask ? 'seeded-depth-mask' : 'seeded-depth-equal',
+      seededEqualState,
+    );
   return (state?.depthCompare ?? 'less') === 'less' || state?.depthCompare === 'less-equal'
     ? derivedRenderState(state, 'seeded-depth', seededDepthState)
     : state;
@@ -226,7 +234,5 @@ export function seededDepthMasked(
   state: MaterialRenderState | undefined,
   alphaMask: boolean,
 ): boolean {
-  return (
-    alphaMask && state?.depthWriteEnabled !== false && (state?.depthCompare ?? 'less') === 'less'
-  );
+  return alphaMask && seededDefaultDepthWriter(state);
 }

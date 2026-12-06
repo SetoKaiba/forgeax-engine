@@ -27,7 +27,7 @@ import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import { recordContext } from '../world/view-record-context';
-import type { SelectedEnvironmentFrame } from './frame';
+import type { SelectedEnvironmentFrame, SunCandidate } from './frame';
 
 type Runtime = { readonly device: RhiDevice; readonly deviceScope: DeviceScope };
 interface MediumTables {
@@ -43,6 +43,20 @@ interface MediumTables {
   readonly ue5MultipleScattering: Texture;
   ue5RecordedEncoder?: RhiCommandEncoder | undefined;
   ue5SubmittedKey?: string | undefined;
+}
+export interface AtmosphereOptInParameters {
+  readonly aerialPerspectiveShadows?: boolean;
+  readonly aerialPerspectiveFarShadowOnly?: boolean;
+  readonly skyCaptureMinAngleDeg?: number;
+  readonly skyCaptureMaxDeferSeconds?: number;
+  readonly cullSunShadowBelowHorizon?: boolean;
+}
+export interface AtmosphereCaptureBaseline {
+  readonly entityKey: number;
+  readonly sourceKey: string;
+  readonly atmosphere: AtmosphereParameters;
+  readonly sun: SunCandidate;
+  readonly timeSeconds: number | undefined;
 }
 /** A capture pins physical inputs; newer display frames cannot overwrite them. */
 export interface AtmosphereStorage {
@@ -71,6 +85,7 @@ export interface AtmosphereStorage {
   recordedEncoder?: RhiCommandEncoder | undefined;
   recordedMediumEncoder?: RhiCommandEncoder | undefined;
   submittedSignature?: string | undefined;
+  submittedCapture?: AtmosphereCaptureBaseline | undefined;
   readonly mediumRevision: number;
   submittedMedium?: number | undefined;
 }
@@ -153,11 +168,38 @@ const MEDIUM_SCALAR_KEYS = [
 
 const MEDIUM_VEC3_KEYS = ['rayleighScattering', 'absorption', 'groundAlbedo'] as const;
 
+const NON_MEDIUM_SCALAR_KEYS = [
+  'backgroundOnly',
+  'multipleScattering',
+  'sunAngularRadius',
+  'aerialPerspectiveStart',
+  'aerialPerspectiveDistanceScale',
+] as const;
+
+const NON_MEDIUM_VEC3_KEYS = ['groundOrigin', 'capturePosition'] as const;
+
 /** Only the optical properties read by the medium tables affect their physical contents. */
 function sameAtmosphereMedium(a: AtmosphereParameters, b: AtmosphereParameters): boolean {
   return (
     MEDIUM_SCALAR_KEYS.every((k) => a[k] === b[k]) &&
     MEDIUM_VEC3_KEYS.every((k) => sameCoefficients(a[k], b[k]))
+  );
+}
+
+/** Whether two Atmosphere parameter snapshots produce identical sky-capture inputs. */
+export function sameAtmosphereParameters(
+  a: AtmosphereParameters,
+  b: AtmosphereParameters,
+): boolean {
+  const optA = a as AtmosphereOptInParameters;
+  const optB = b as AtmosphereOptInParameters;
+  return (
+    sameAtmosphereMedium(a, b) &&
+    (optA.aerialPerspectiveShadows ?? true) === (optB.aerialPerspectiveShadows ?? true) &&
+    (optA.aerialPerspectiveFarShadowOnly ?? false) ===
+      (optB.aerialPerspectiveFarShadowOnly ?? false) &&
+    NON_MEDIUM_SCALAR_KEYS.every((k) => a[k] === b[k]) &&
+    NON_MEDIUM_VEC3_KEYS.every((k) => sameCoefficients(a[k], b[k]))
   );
 }
 
@@ -406,12 +448,24 @@ export function atmosphereStorage(frame: RenderPipelineFrame): AtmosphereStorage
 }
 
 /** Only the aerial volume depends on the full projection. The prefix is already serialized. */
-export function atmosphereViewKey(frame: RenderPipelineFrame, table: 'sky' | 'aerial'): string {
+export function atmosphereViewKey(
+  frame: RenderPipelineFrame,
+  table: 'sky' | 'aerial',
+  skyPositionQuantizationM = 0,
+): string {
   const environment = atmosphereStorage(frame).environment.environmentSignature;
   const camera = frame.camera;
+  const quantize =
+    table === 'sky' && Number.isFinite(skyPositionQuantizationM) && skyPositionQuantizationM > 0;
   const view =
     table === 'sky'
-      ? Array.from(camera.position)
+      ? quantize
+        ? [
+            Math.round((camera.position[0] ?? 0) / skyPositionQuantizationM),
+            Math.round((camera.position[1] ?? 0) / skyPositionQuantizationM),
+            Math.round((camera.position[2] ?? 0) / skyPositionQuantizationM),
+          ]
+        : Array.from(camera.position)
       : [
           Array.from(camera.world),
           camera.captureProjection === undefined ? null : Array.from(camera.captureProjection),

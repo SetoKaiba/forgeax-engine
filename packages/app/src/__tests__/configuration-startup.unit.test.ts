@@ -77,6 +77,48 @@ describe('configuration before construction', () => {
     expect(options.startup).toBe(plan.value);
   });
 
+  it('validates and projects opt-in rendering, audio, and autonomous worker pacing settings', async () => {
+    const plan = await prepareEngineStartup(
+      {
+        settings: {
+          rendering: {
+            renderPath: 'forward',
+            atmosphere: { aerialPerspectiveQuality: 'fast' },
+            surfaceFrameTimeClock: 'world-elapsed',
+          },
+          execution: { autonomousPacing: true },
+          audio: { host: { gestureUnlock: 'on-demand' } },
+        },
+      },
+      { readDeviceFacts: () => ({ platform: 'macos', runtime: 'browser' }) },
+    );
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    const options = projectEngineStartup(plan.value, {
+      execution: { bootstrap: 'https://example.test/game.js' },
+    });
+    expect(options.standardProfile?.renderPath).toBe('forward');
+    expect(options.standardProfile?.atmosphere?.aerialPerspectiveQuality).toBe('fast');
+    expect(options.standardProfile?.surfaceFrameTimeClock).toBe('world-elapsed');
+    expect(options.execution?.autonomousPacing).toBe(true);
+    expect(options.startup?.settings.audio?.host?.gestureUnlock).toBe('on-demand');
+
+    const badAudio = resolveEngineStartup(
+      { settings: { audio: { host: { gestureUnlock: 'lazy' } } } },
+      { platform: 'unknown' },
+    );
+    expect(!badAudio.ok && badAudio.error.detail.path).toBe(
+      'configuration.settings.audio.host.gestureUnlock',
+    );
+    const badPacing = resolveEngineStartup(
+      { settings: { execution: { autonomousPacing: 'yes' } } },
+      { platform: 'unknown' },
+    );
+    expect(!badPacing.ok && badPacing.error.detail.path).toBe(
+      'configuration.settings.execution.autonomousPacing',
+    );
+  });
+
   it('rejects competing legacy and managed policy inputs', async () => {
     const result = await prepareConfiguredApp(
       { configuration: {}, textureMipSkip: 2 },

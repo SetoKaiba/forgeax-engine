@@ -46,6 +46,7 @@ import {
   applySurfaceDiscardAxis,
   COLORLESS_COVERAGE_FRAGMENT_ENTRY,
   materialProgramRasterConstants,
+  projectFragmentEntrySpecializationConstants,
   projectStandardCoverageConstants,
   variantSetForSurfaceDiscards,
 } from '../material-stage-constants';
@@ -60,6 +61,7 @@ import {
   SKIN_MATERIAL_SHADER_ID,
   skinMeshArrayLayoutDescriptor,
 } from '../pbr-pipeline';
+import { pbrShaderFloat16Active } from '../pbr-shader-f16';
 import { isForwardShadowColorEntry } from '../pipeline/forward-shadow-admission';
 import { pipelineVertexEntry } from '../pipeline-builder';
 import { cacheKeyOf, type PipelineSpec } from '../pipeline-spec';
@@ -714,6 +716,13 @@ function resolveMaterialPipelineStages(
       constants,
       fragmentEntry === null ? 'vertex' : 'projected-coverage',
     );
+  else
+    constants = projectFragmentEntrySpecializationConstants(
+      program,
+      fragmentEntry,
+      undefined,
+      constants,
+    );
   return { constants, vertexEntry, vertexEntryPoint, fragmentEntry };
 }
 
@@ -804,6 +813,9 @@ interface MaterialPipelineOwner {
   >;
   readonly currentPipelineCacheState: () => RendererPipelineCacheState;
   readonly currentBuildDevice: () => RhiDevice;
+  readonly currentStandardProfile?: () =>
+    | { readonly shaderFloat16?: boolean | undefined }
+    | undefined;
   readonly preparedPipelineOwners: WeakMap<RendererPipelineCacheState, PreparedRenderPipelineOwner>;
 }
 
@@ -833,6 +845,7 @@ export function createMaterialPipelineBuilder(
     pipelineRequests,
     currentPipelineCacheState,
     currentBuildDevice,
+    currentStandardProfile,
     preparedPipelineOwners,
   } = owner;
   function requestedMaterialVariantSet(
@@ -844,6 +857,24 @@ export function createMaterialPipelineBuilder(
       (pipelineShaderId === 'forgeax::sprite' || pipelineShaderId === 'forgeax::sprite-lit')
       ? undefined
       : resolveCachedMaterialShaderVariantSet(variantSet, manifestEntry);
+  }
+  function activeShaderFloat16(): boolean {
+    return pbrShaderFloat16Active(
+      currentStandardProfile?.() ?? internals.options?.standardProfile,
+      currentBuildDevice(),
+    );
+  }
+  function composeMaterialPipelineCacheKey(
+    spec: PipelineSpec,
+    resolvedVertexEntry: string | undefined,
+    fragmentEntry: string | null | undefined,
+    layoutKindOverride: LayoutKind | undefined,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
+    storageIdentity: string | undefined,
+    shaderFloat16: boolean,
+  ): string {
+    const f16Suffix = shaderFloat16 ? '|f16' : '';
+    return `${materialPipelineCacheKey(cacheKeyOf(spec), resolvedVertexEntry, fragmentEntry)}|layout:${layoutKindOverride ?? ''}|water-info:${waterInfoFormat ?? ''}|storage:${storageIdentity ?? ''}${f16Suffix}`;
   }
   function buildMaterialShaderPipeline(
     materialShaderId: string,
@@ -988,7 +1019,16 @@ export function createMaterialPipelineBuilder(
       ? getOrBuildPreparedStoragePipelineLayout(pipelineShaderId, effectiveVariantSet)
       : undefined;
     if (preparedStorageBindings && !storageLayout) return null;
-    const cacheKey = `${materialPipelineCacheKey(cacheKeyOf(spec), resolvedVertexEntry, fragmentEntry)}|layout:${layoutKindOverride ?? ''}|water-info:${waterInfoFormat ?? ''}|storage:${storageLayout?.identity ?? ''}`;
+    const shaderFloat16 = activeShaderFloat16();
+    const cacheKey = composeMaterialPipelineCacheKey(
+      spec,
+      resolvedVertexEntry,
+      fragmentEntry,
+      layoutKindOverride,
+      waterInfoFormat,
+      storageLayout?.identity,
+      shaderFloat16,
+    );
     const requestCounter = pipelineRequests.get(currentPipelineCacheState());
     if (requestCounter !== undefined) requestCounter.keyCharacters += cacheKey.length;
     const cached = currentPipelineCacheState().materialShaderPipelineCache.get(cacheKey);

@@ -267,6 +267,70 @@ export async function prewarmMaterialShaderVariants(
   }
 }
 
+/** Select Forward Inline SSR (`FORWARD_INLINE_SSR=true`) Standard variants for boot prewarm. */
+export function selectForwardInlineSsrPrewarmVariants(
+  manifestEntry: MaterialShaderManifestEntry | undefined,
+  storageBufferCapable: boolean,
+  directionalPcssAvailable = true,
+  projectorAvailable: boolean = true,
+  extendedLightingShaderAvailable = true,
+  atmosphereAvailable = false,
+): readonly ManifestVariant[] {
+  if (manifestEntry === undefined || !storageBufferCapable || !extendedLightingShaderAvailable)
+    return [];
+  if (isShaderTemplateManifestRow(manifestEntry)) {
+    const axes = materialShaderAxes(manifestEntry);
+    if (!axes.includes('FORWARD_INLINE_SSR')) return [];
+    const capabilities: Readonly<Record<string, boolean>> = {
+      EXTENDED_LIGHTING_AVAILABLE: extendedLightingShaderAvailable,
+      DIRECTIONAL_PCSS_AVAILABLE: directionalPcssAvailable,
+      PROJECTOR_AVAILABLE: projectorAvailable,
+    };
+    const selected: ManifestVariant[] = [];
+    for (const sceneIndex of [false, true]) {
+      const exact = findVariantByDefines(manifestEntry, {
+        ...Object.fromEntries(axes.map((axis) => [axis, capabilities[axis] === true])),
+        STORAGE_BUFFER_AVAILABLE: true,
+        GPU_DRIVEN_SCENE_INDEX_AVAILABLE: sceneIndex,
+        ATMOSPHERE_AVAILABLE: atmosphereAvailable,
+        FORWARD_INLINE_SSR: true,
+      });
+      if (exact !== undefined) selected.push(exact);
+    }
+    return selected;
+  }
+  const selected: ManifestVariant[] = [];
+  const seen = new Set<string>();
+  for (const sceneIndex of [false, true]) {
+    const declared = manifestEntry.variants.find(
+      (variant) =>
+        isOrdinaryMaterialVariant(variant) &&
+        matchesLightingCapabilityAxes(
+          variant.defines,
+          extendedLightingShaderAvailable,
+          directionalPcssAvailable,
+          projectorAvailable,
+          atmosphereAvailable,
+        ) &&
+        variant.defines.FORWARD_INLINE_SSR === true &&
+        (variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === true) === sceneIndex &&
+        variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
+        variant.defines.CLUSTER_FORWARD_AVAILABLE === false &&
+        variant.defines.VERTEX_COLOR_AVAILABLE === false &&
+        variant.defines.PROBE_BLEND_AVAILABLE !== true &&
+        variant.defines.REFLECTION_FALLBACK_AVAILABLE !== true &&
+        variant.defines.TRANSMISSION_AVAILABLE !== true,
+    );
+    if (declared === undefined || seen.has(declared.definesKey)) continue;
+    const exact = findVariantByKey(manifestEntry, declared.definesKey);
+    if (exact !== undefined) {
+      seen.add(exact.definesKey);
+      selected.push(exact);
+    }
+  }
+  return selected;
+}
+
 export function selectStandardPbrTransmissionPrewarmVariants(
   manifestEntry: MaterialShaderManifestEntry | undefined,
   storageBufferCapable: boolean,
@@ -277,6 +341,7 @@ export function selectStandardPbrTransmissionPrewarmVariants(
 ): readonly ManifestVariant[] {
   if (manifestEntry === undefined) return [];
   const selected: ManifestVariant[] = [];
+  const seen = new Set<string>();
   for (const transmissionAvailable of [false, true]) {
     const declared = manifestEntry.variants.find(
       (variant) =>
@@ -288,6 +353,7 @@ export function selectStandardPbrTransmissionPrewarmVariants(
           projectorAvailable,
           atmosphereAvailable,
         ) &&
+        variant.defines.FORWARD_INLINE_SSR !== true &&
         variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE !== true &&
         variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
         variant.defines.CLUSTER_FORWARD_AVAILABLE === false &&
@@ -304,7 +370,21 @@ export function selectStandardPbrTransmissionPrewarmVariants(
       throw new Error(
         `Standard material shader manifest exact lookup failed for TRANSMISSION_AVAILABLE=${transmissionAvailable}`,
       );
+    seen.add(exact.definesKey);
     selected.push(exact);
+  }
+  for (const inlineVariant of selectForwardInlineSsrPrewarmVariants(
+    manifestEntry,
+    storageBufferCapable,
+    directionalPcssAvailable,
+    projectorAvailable,
+    extendedLightingShaderAvailable,
+    atmosphereAvailable,
+  )) {
+    if (!seen.has(inlineVariant.definesKey)) {
+      seen.add(inlineVariant.definesKey);
+      selected.push(inlineVariant);
+    }
   }
   return selected;
 }

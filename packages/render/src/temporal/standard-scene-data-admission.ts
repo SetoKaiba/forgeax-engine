@@ -1,5 +1,6 @@
 import { runtimeMaterialShaderId } from '@forgeax/engine-assets-runtime';
 import { isDeepFrozenJson, isStandardRootModule, type MaterialPass } from '@forgeax/engine-types';
+import { compareAscii } from '../ascii-sort';
 import { LIGHTING_CHANNELS_DEFAULT } from '../components/lighting-channels';
 import { materialUsesDirectDfgLut } from '../device/direct-dfg-lut';
 import { SceneDataUnavailableError } from '../errors/render';
@@ -86,17 +87,54 @@ function sceneDataOwnerForTarget(
   return owner;
 }
 
+function escapeJsonString(value: string, first: number): string {
+  let out = `"${value.slice(0, first)}`;
+  for (let i = first; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 34) out += '\\"';
+    else if (code === 92) out += '\\\\';
+    else if (code === 8) out += '\\b';
+    else if (code === 9) out += '\\t';
+    else if (code === 10) out += '\\n';
+    else if (code === 12) out += '\\f';
+    else if (code === 13) out += '\\r';
+    else if (code < 32) out += `\\u${code.toString(16).padStart(4, '0')}`;
+    else out += value[i];
+  }
+  return `${out}"`;
+}
+
+function encodeJsonString(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 34 || code === 92 || code < 32) return escapeJsonString(value, i);
+  }
+  return `"${value}"`;
+}
+
+function encodeJsonPrimitive(value: string | number | boolean | undefined): string {
+  if (value === undefined) return 'null';
+  if (typeof value === 'string') return encodeJsonString(value);
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  return Number.isFinite(value) ? String(value) : 'null';
+}
+
+function encodeSourceTupleId(tuple: StandardSceneDataContributorTuple): string {
+  const a = tuple[0];
+  const b = tuple[1];
+  const c = tuple[2];
+  return `[${Number.isFinite(a) ? a : 'null'},${Number.isFinite(b) ? b : 'null'},${Number.isFinite(c) ? c : 'null'}]`;
+}
+
 function sceneDataOwnerKey(owner: SceneDataBindingOwner, schema: SceneDataSchemaId): string {
   const surfaceSchema = schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA;
-  return JSON.stringify([
-    owner.featureIdentity,
-    owner.viewIdentity,
-    owner.planIdentity,
-    owner.generation,
-    owner.deviceGeneration,
-    surfaceSchema ? owner.surfaceAdmissionIdentity : undefined,
-    surfaceSchema ? owner.surfaceAdmissionRevision : undefined,
-  ]);
+  return (
+    `[${encodeJsonString(owner.featureIdentity)},${encodeJsonString(owner.viewIdentity)},` +
+    `${encodeJsonString(owner.planIdentity)},${encodeJsonPrimitive(owner.generation)},` +
+    `${encodeJsonPrimitive(owner.deviceGeneration)},` +
+    `${encodeJsonPrimitive(surfaceSchema ? owner.surfaceAdmissionIdentity : undefined)},` +
+    `${encodeJsonPrimitive(surfaceSchema ? owner.surfaceAdmissionRevision : undefined)}]`
+  );
 }
 
 /**
@@ -141,7 +179,7 @@ export function sceneDataSurfaceBindings(
   if (owners === undefined) return NO_SCENE_DATA_BINDINGS;
   return Object.freeze(
     [...owners.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
+      .sort(([left], [right]) => compareAscii(left, right))
       .map(([schema, schemaOwners]) =>
         Object.freeze({
           schema: schema as SceneDataSurfaceBinding['schema'],
@@ -544,6 +582,39 @@ function coverageHeader(input: SurfaceView, producer: string | undefined) {
   ];
 }
 
+function encodeContributorIdentityJson(
+  row: StandardSceneDataContributor,
+  rejection: StandardSceneDataContributorRejectionReason | undefined,
+): string {
+  return (
+    `[${encodeJsonString(row.id)},${encodeJsonString(row.publication)},` +
+    `${encodeJsonString(row.materialShaderId)},${encodeJsonString(row.geometry)},` +
+    `${encodeJsonString(row.deformation)},${encodeJsonPrimitive(row.entryPoint)},` +
+    `${encodeJsonString(row.selectedProgram)},${row.forwardOnly === true ? 'true' : 'false'},` +
+    `${encodeJsonPrimitive(rejection)},${row.gbufferWriter === true ? 'true' : 'false'}]`
+  );
+}
+
+function encodeCoverageHeaderPrefix(header: ReturnType<typeof coverageHeader>): string {
+  let out = '[';
+  for (let i = 0; i < header.length; i++) {
+    if (i > 0) out += ',';
+    out += encodeJsonPrimitive(header[i]);
+  }
+  return out;
+}
+
+function encodeRejectedPairs(rejected: readonly [string, string][]): string {
+  if (rejected.length === 0) return '[]';
+  let out = '[';
+  for (let i = 0; i < rejected.length; i++) {
+    const pair = rejected[i] as [string, string];
+    if (i > 0) out += ',';
+    out += `[${encodeJsonString(pair[0])},${encodeJsonString(pair[1])}]`;
+  }
+  return `${out}]`;
+}
+
 /** Detached observation of the exact coverage inputs. No per-draw decision objects survive the frame. */
 class SurfaceCoverageIdentity {
   private serialized: string | undefined;
@@ -557,30 +628,29 @@ class SurfaceCoverageIdentity {
 
   read(): string {
     if (this.serialized !== undefined) return this.serialized;
-    const ordered: string[] = [],
-      singleton: unknown[][] = [],
-      rejected: [string, string][] = [];
+    const rejected: [string, string][] = [];
+    if (this.rows.length < 2) {
+      const singleton: unknown[][] = [];
+      for (let i = 0; i < this.rows.length; i++) {
+        const row = this.rows[i] as StandardSceneDataContributor;
+        const reason = rejectionByCode[this.rejections?.[i] ?? 0]?.reason;
+        singleton.push(contributorIdentityFields(row, reason));
+        if (reason !== undefined) rejected.push([row.id, reason]);
+      }
+      rejected.sort((a, b) => compareAscii(a[0], b[0]));
+      this.serialized = JSON.stringify([...this.header, singleton, rejected]);
+      return this.serialized;
+    }
+    const ordered: string[] = [];
     for (let i = 0; i < this.rows.length; i++) {
       const row = this.rows[i] as StandardSceneDataContributor;
       const reason = rejectionByCode[this.rejections?.[i] ?? 0]?.reason;
-      const fields = contributorIdentityFields(row, reason);
-      if (this.rows.length < 2) singleton.push(fields);
-      else ordered.push(JSON.stringify(fields));
+      ordered.push(encodeContributorIdentityJson(row, reason));
       if (reason !== undefined) rejected.push([row.id, reason]);
     }
-    rejected.sort((a, b) => a[0].localeCompare(b[0]));
-    if (this.rows.length < 2)
-      this.serialized = JSON.stringify([...this.header, singleton, rejected]);
-    else {
-      ordered.sort((a, b) => a.localeCompare(b));
-      this.serialized =
-        JSON.stringify(this.header).slice(0, -1) +
-        ',[' +
-        ordered.join(',') +
-        '],' +
-        JSON.stringify(rejected) +
-        ']';
-    }
+    rejected.sort((a, b) => compareAscii(a[0], b[0]));
+    ordered.sort(compareAscii);
+    this.serialized = `${encodeCoverageHeaderPrefix(this.header)},[${ordered.join(',')}],${encodeRejectedPairs(rejected)}]`;
     return this.serialized;
   }
 }
@@ -829,7 +899,7 @@ function retainDiagnostic(
   const limit = 32;
   if (
     rows.length === limit &&
-    contributor.id.localeCompare((rows[limit - 1] as RejectedSurfaceContributor).contributor.id) >=
+    compareAscii(contributor.id, (rows[limit - 1] as RejectedSurfaceContributor).contributor.id) >=
       0
   )
     return;
@@ -837,7 +907,7 @@ function retainDiagnostic(
     hi = rows.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (contributor.id.localeCompare((rows[mid] as RejectedSurfaceContributor).contributor.id) < 0)
+    if (compareAscii(contributor.id, (rows[mid] as RejectedSurfaceContributor).contributor.id) < 0)
       hi = mid;
     else lo = mid + 1;
   }
@@ -1237,7 +1307,7 @@ function incompleteContributor(
       : undefined;
   const geometry = material?.snapshot.materialContext?.geometry ?? 'unknown';
   return {
-    id: JSON.stringify(sourceTuple),
+    id: encodeSourceTupleId(sourceTuple),
     publication: '',
     materialShaderId: candidateFact?.authoredShaderId ?? materialShaderId ?? '',
     geometry,

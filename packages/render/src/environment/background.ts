@@ -24,6 +24,7 @@ import {
   createFullscreenRenderPipeline,
   STAGE_F,
 } from '../assembly/bgl-helpers';
+import type { AtmosphereParameters } from '../extract/environment';
 import { tryResult } from '../gpu-resource';
 import type { AtmosphereTextureContent } from '../hdrp-buffers';
 import type { StandardClusterGraphBuffers } from '../pipeline/standard-lighting/graph';
@@ -39,8 +40,10 @@ import type {
   RenderPipelineTarget,
   RenderPipelineTopology,
 } from '../render-pipeline';
+import type { SelectedEnvironmentFrame, SunCandidate } from './frame';
 import { addAtmosphereIbl, type GraphEnvironment } from './ibl';
 import {
+  type AtmosphereSkyLutOptions,
   addAtmosphereLuts,
   addAtmosphereRasterPass,
   addAtmosphereSkyLuts,
@@ -50,7 +53,14 @@ import {
   importAtmosphereViewUniform,
   requireAtmosphereShader,
 } from './luts';
-import { atmosphereStorage, atmosphereViewKey, stageAtmospherePublish } from './storage';
+import {
+  type AtmosphereCaptureBaseline,
+  type AtmosphereOptInParameters,
+  atmosphereStorage,
+  atmosphereViewKey,
+  sameAtmosphereParameters,
+  stageAtmospherePublish,
+} from './storage';
 import { writeAtmosphereUniform } from './uniform';
 import {
   type AtmosphereVisibility,
@@ -58,9 +68,135 @@ import {
   atmosphereVisibilityDirty,
   atmosphereVisibilityLayout,
   bindAtmosphereVisibility,
+  stageAtmosphereCloudVisibility,
 } from './visibility';
 
 const CUBE_SIZE = 128;
+const SKY_CAPTURE_COLOR_REL_TOLERANCE = 0.02;
+
+function skyCaptureCoalescingConfig(
+  atmosphere: AtmosphereParameters,
+): { readonly minSunCos: number; readonly maxDeferSeconds: number } | undefined {
+  const opt = atmosphere as AtmosphereOptInParameters;
+  const minAngleDeg = opt.skyCaptureMinAngleDeg ?? 0;
+  const maxDeferSeconds = opt.skyCaptureMaxDeferSeconds ?? 0;
+  if (
+    !Number.isFinite(minAngleDeg) ||
+    !Number.isFinite(maxDeferSeconds) ||
+    minAngleDeg <= 0 ||
+    maxDeferSeconds <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    minSunCos: Math.cos((Math.min(minAngleDeg, 180) * Math.PI) / 180),
+    maxDeferSeconds,
+  };
+}
+
+function readCaptureTimeSeconds(context: _InternalRenderPipelineContext): number | undefined {
+  try {
+    const elapsed = context.world?.time?.elapsed;
+    return typeof elapsed === 'number' && Number.isFinite(elapsed) ? elapsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function captureBaselineOf(
+  environment: SelectedEnvironmentFrame | undefined,
+  timeSeconds: number | undefined,
+): AtmosphereCaptureBaseline | undefined {
+  if (environment?.source.kind !== 'atmosphere' || environment.sun === undefined) return undefined;
+  return {
+    entityKey: environment.source.entityKey,
+    sourceKey: environment.source.sourceKey,
+    atmosphere: environment.source.atmosphere,
+    sun: environment.sun,
+    timeSeconds,
+  };
+}
+
+function sunDirectionCos(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  const al = Math.hypot(a[0], a[1], a[2]);
+  const bl = Math.hypot(b[0], b[1], b[2]);
+  if (al <= 1e-6 || bl <= 1e-6) return -1;
+  return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (al * bl);
+}
+
+function sameEffectiveSunColor(previous: SunCandidate, next: SunCandidate): boolean {
+  let prevMax = 0;
+  let nextMax = 0;
+  let maxDiff = 0;
+  for (let axis = 0; axis < 3; axis++) {
+    const prev = (previous.color[axis] ?? 0) * previous.intensity;
+    const curr = (next.color[axis] ?? 0) * next.intensity;
+    prevMax = Math.max(prevMax, Math.abs(prev));
+    nextMax = Math.max(nextMax, Math.abs(curr));
+    maxDiff = Math.max(maxDiff, Math.abs(curr - prev));
+  }
+  const scale = Math.max(prevMax, nextMax);
+  if (scale <= 1e-6) return maxDiff <= 1e-6;
+  return maxDiff / scale < SKY_CAPTURE_COLOR_REL_TOLERANCE;
+}
+
+function canDeferAtmosphereCapture(
+  baseline: AtmosphereCaptureBaseline,
+  environment: SelectedEnvironmentFrame,
+  timeSeconds: number | undefined,
+): boolean {
+  if (environment.source.kind !== 'atmosphere' || environment.sun === undefined) return false;
+  const coalescing = skyCaptureCoalescingConfig(environment.source.atmosphere);
+  if (coalescing === undefined) return false;
+  if (
+    timeSeconds === undefined ||
+    baseline.timeSeconds === undefined ||
+    timeSeconds < baseline.timeSeconds ||
+    timeSeconds - baseline.timeSeconds >= coalescing.maxDeferSeconds
+  ) {
+    return false;
+  }
+  const source = environment.source;
+  if (source.entityKey !== baseline.entityKey || source.sourceKey !== baseline.sourceKey) {
+    return false;
+  }
+  if (!sameAtmosphereParameters(baseline.atmosphere, source.atmosphere)) return false;
+  if (environment.sun.entityKey !== baseline.sun.entityKey) return false;
+  if (sunDirectionCos(baseline.sun.direction, environment.sun.direction) < coalescing.minSunCos) {
+    return false;
+  }
+  return sameEffectiveSunColor(baseline.sun, environment.sun);
+}
+
+/** Rebuilds synchronously on every environmentSignature change by default; coalesces micro-steps when opted in. */
+export function atmosphereCaptureDirty(frame: RenderPipelineFrame, mode: 'full' | 'sky'): boolean {
+  const context = frame as _InternalRenderPipelineContext;
+  if (mode !== 'full' && context.skylight === undefined) return false;
+  const storage = atmosphereStorage(frame);
+  if (storage.recordedEncoder === frame.encoder) return false;
+  const environment = context.frameState.environmentFrame;
+  if (
+    environment === undefined ||
+    environment.environmentSignature === storage.submittedSignature
+  ) {
+    return false;
+  }
+  if (
+    context.capturedAtmosphere !== undefined ||
+    storage.submittedSignature === undefined ||
+    storage.submittedCapture === undefined
+  ) {
+    return true;
+  }
+  return !canDeferAtmosphereCapture(
+    storage.submittedCapture,
+    environment,
+    readCaptureTimeSeconds(context),
+  );
+}
 
 /** Group 0 of the `atmosphere_background` program, shared by scene and capture backgrounds. */
 export function createAtmosphereBackgroundLayout(device: RhiDevice): BindGroupLayout {
@@ -103,6 +239,17 @@ export function createAtmosphereBackgroundGroup(
     .unwrap();
 }
 
+export interface DeferredAtmosphereBackground {
+  readonly addBackgroundPass: (
+    depth: RenderPipelineTarget,
+    resolve?: RenderPipelineTarget,
+  ) => Result<void, RenderGraphError>;
+}
+
+export type StandardAtmosphereResult = GraphEnvironment & {
+  readonly deferredBackground?: DeferredAtmosphereBackground | undefined;
+};
+
 type AtmosphereBackgroundOptions =
   | {
       readonly mode: 'full';
@@ -111,8 +258,33 @@ type AtmosphereBackgroundOptions =
       readonly clusters?: StandardClusterGraphBuffers | null | undefined;
       readonly ue5?: boolean;
       readonly realtimeSkyCapture?: boolean;
+      readonly skyOptions?: AtmosphereSkyLutOptions | undefined;
+      readonly deferBackground?: boolean | undefined;
     }
-  | { readonly mode: 'sky'; readonly computeSkySh?: boolean };
+  | {
+      readonly mode: 'sky';
+      readonly computeSkySh?: boolean;
+      readonly skyOptions?: AtmosphereSkyLutOptions | undefined;
+      readonly deferBackground?: boolean | undefined;
+    };
+
+function canUseAtmosphereSkyLut(frame: RenderPipelineFrame): boolean {
+  const context = frame as _InternalRenderPipelineContext;
+  if (context.capturedAtmosphere !== undefined) return false;
+  if (context.runtime.viewContext?.captureView !== undefined) return false;
+  if (frame.camera.projection === 'orthographic') return false;
+  const env = context.frameState?.environmentFrame;
+  if (env?.source.kind !== 'atmosphere') return false;
+  const atmo = env.source.atmosphere;
+  const px = (frame.camera.position[0] ?? 0) * 0.001 - (atmo.groundOrigin[0] ?? 0) * 0.001;
+  const py =
+    (frame.camera.position[1] ?? 0) * 0.001 -
+    (atmo.groundOrigin[1] ?? 0) * 0.001 +
+    atmo.planetRadius * 0.001;
+  const pz = (frame.camera.position[2] ?? 0) * 0.001 - (atmo.groundOrigin[2] ?? 0) * 0.001;
+  const topKm = (atmo.planetRadius + atmo.atmosphereHeight) * 0.001;
+  return Math.hypot(px, py, pz) < topKm - 0.01;
+}
 
 function addFullAtmosphereTables(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -130,6 +302,7 @@ function addFullAtmosphereTables(
       dirty,
       visibility,
       options.fastAerialPerspective,
+      options.skyOptions,
     );
   return addAtmosphereLuts(
     graph,
@@ -139,6 +312,7 @@ function addFullAtmosphereTables(
     options.fastAerialPerspective,
     options.ue5,
     options.realtimeSkyCapture,
+    options.skyOptions,
   );
 }
 
@@ -155,11 +329,22 @@ export function addStandardAtmosphere(
   color: RenderPipelineTarget,
   visibility: AtmosphereVisibility,
   clusters?: StandardClusterGraphBuffers | null,
-): Result<GraphEnvironment | undefined, RenderGraphError> {
+  options?: { readonly deferBackground?: boolean | undefined },
+): Result<StandardAtmosphereResult | undefined, RenderGraphError> {
   if (topology.atmosphere !== true) return ok(undefined);
   const computeSkySh = topology.lane.compute && topology.lane.storageBuffer;
+  const skyOptions: AtmosphereSkyLutOptions = {
+    variableSteps: topology.standardProfile?.atmosphere?.skyViewVariableSteps === true,
+    positionQuantizationM: topology.standardProfile?.atmosphere?.skyViewPositionQuantizationM ?? 0,
+  };
+  const deferBackground = options?.deferBackground === true;
   if (topology.atmosphereBackgroundOnly === true)
-    return addAtmosphereBackground(graph, color, {}, { mode: 'sky', computeSkySh });
+    return addAtmosphereBackground(
+      graph,
+      color,
+      {},
+      { mode: 'sky', computeSkySh, skyOptions, deferBackground },
+    );
   return addAtmosphereBackground(graph, color, visibility, {
     mode: 'full',
     clusters,
@@ -168,7 +353,65 @@ export function addStandardAtmosphere(
       topology.standardProfile?.atmosphere?.aerialPerspectiveQuality === 'fast',
     ue5: topology.standardProfile?.atmosphereLutModel === 'ue5-desktop',
     realtimeSkyCapture: topology.standardProfile?.realtimeSkyCapture === true,
+    skyOptions,
+    deferBackground,
   });
+}
+
+interface BackgroundRenderState {
+  cubePipeline: RenderPipeline;
+  cubeLayout: BindGroupLayout;
+  backgroundPipeline: RenderPipeline;
+  backgroundLutPipeline: RenderPipeline;
+  backgroundDepthPipeline?: RenderPipeline;
+  backgroundDepthLutPipeline?: RenderPipeline;
+  backgroundDepthFormat?: GPUTextureFormat;
+  backgroundLayout: BindGroupLayout;
+  backgroundPipelineLayout: import('@forgeax/engine-rhi').PipelineLayout;
+  backgroundModule: import('@forgeax/engine-rhi').ShaderModule;
+  sampler: Sampler;
+  cubeBinding?: {
+    readonly params: Buffer;
+    readonly sky: TextureView;
+    readonly group: BindGroup;
+  };
+}
+
+function createBackgroundPipelinePair(
+  device: RhiDevice,
+  state: Pick<BackgroundRenderState, 'backgroundPipelineLayout' | 'backgroundModule'>,
+  color: RenderPipelineTarget,
+  depthFormat?: GPUTextureFormat,
+) {
+  const depthStencil =
+    depthFormat === undefined
+      ? undefined
+      : {
+          format: depthFormat,
+          depthWriteEnabled: false,
+          depthCompare: 'equal' as const,
+        };
+  const make = (label: string, fragmentEntry: string) =>
+    createFullscreenRenderPipeline(device, {
+      label,
+      layout: state.backgroundPipelineLayout,
+      module: state.backgroundModule,
+      vertexEntry: 'atmosphere_background_vs',
+      fragmentEntry,
+      targets: [{ format: color.format }],
+      sampleCount: color.sampleCount,
+      ...(depthStencil === undefined ? {} : { depthStencil }),
+    }).unwrap();
+  return {
+    full: make(
+      depthFormat === undefined ? 'atmosphere_background' : 'atmosphere_background_depth',
+      'atmosphere_background_fs',
+    ),
+    lut: make(
+      depthFormat === undefined ? 'atmosphere_background_lut' : 'atmosphere_background_depth_lut',
+      'atmosphere_background_lut_fs',
+    ),
+  };
 }
 
 export function addAtmosphereBackground(
@@ -176,8 +419,8 @@ export function addAtmosphereBackground(
   color: RenderPipelineTarget,
   visibility: AtmosphereVisibility = {},
   options: AtmosphereBackgroundOptions = { mode: 'full' },
-): Result<GraphEnvironment, RenderGraphError> {
-  return tryResult<GraphEnvironment, RenderGraphError>((u) => {
+): Result<StandardAtmosphereResult, RenderGraphError> {
+  return tryResult<StandardAtmosphereResult, RenderGraphError>((u) => {
     const mode = options.mode;
     const { ue5, directCapture } = atmosphereBackgroundCapture(options);
     const cube = u(
@@ -207,26 +450,9 @@ export function addAtmosphereBackground(
       ),
     );
     const view = u(importAtmosphereViewUniform(graph, 'atmosphere-view'));
-    let state:
-      | {
-          cubePipeline: RenderPipeline;
-          cubeLayout: BindGroupLayout;
-          backgroundPipeline: RenderPipeline;
-          backgroundLayout: BindGroupLayout;
-          sampler: Sampler;
-          cubeBinding?: {
-            readonly params: Buffer;
-            readonly sky: TextureView;
-            readonly group: BindGroup;
-          };
-        }
-      | undefined;
+    let state: BackgroundRenderState | undefined;
     const frameOf = (frame: RenderPipelineFrame) => frame as _InternalRenderPipelineContext;
-    const dirty = (frame: RenderPipelineFrame) =>
-      (mode === 'full' || frameOf(frame).skylight !== undefined) &&
-      frameOf(frame).frameState.environmentFrame?.environmentSignature !==
-        atmosphereStorage(frame).submittedSignature &&
-      atmosphereStorage(frame).recordedEncoder !== frame.encoder;
+    const dirty = (frame: RenderPipelineFrame) => atmosphereCaptureDirty(frame, mode);
     const values = new Float32Array(VIEW_UNIFORM_BYTES / Float32Array.BYTES_PER_ELEMENT);
     u(
       graph.addCopyPass('atmosphere-prepare', {
@@ -256,7 +482,9 @@ export function addAtmosphereBackground(
     );
     const full = addFullAtmosphereTables(graph, options, params, dirty, visibility);
     const fullValue = full === undefined ? undefined : u(full);
-    const tables = fullValue ?? u(addAtmosphereSkyLuts(graph, { parameters: params, dirty }));
+    const tables =
+      fullValue ??
+      u(addAtmosphereSkyLuts(graph, { parameters: params, dirty }, {}, options.skyOptions));
     const ensureState = (frame: RenderPipelineFrame) => {
       if (state !== undefined) return state;
       const { source: sources, factory } = requireAtmosphereShader(
@@ -282,6 +510,11 @@ export function addAtmosphereBackground(
         })
         .unwrap();
       const backgroundLayout = createAtmosphereBackgroundLayout(device);
+      const backgroundPipelineLayout = device
+        .createPipelineLayout({
+          bindGroupLayouts: [backgroundLayout, atmosphereVisibilityLayout(device)],
+        })
+        .unwrap();
       const cubePipeline = device
         .createRenderPipeline({
           label: 'atmosphere_cube',
@@ -304,23 +537,24 @@ export function addAtmosphereBackground(
           primitive: { topology: 'triangle-list', cullMode: 'none' },
         })
         .unwrap();
-      const backgroundPipeline = createFullscreenRenderPipeline(device, {
-        label: 'atmosphere_background',
-        layout: device
-          .createPipelineLayout({
-            bindGroupLayouts: [backgroundLayout, atmosphereVisibilityLayout(device)],
-          })
-          .unwrap(),
-        module: backgroundModule,
-        vertexEntry: 'atmosphere_background_vs',
-        fragmentEntry: 'atmosphere_background_fs',
-        targets: [{ format: color.format }],
-        sampleCount: color.sampleCount,
-      }).unwrap();
+      const pair = createBackgroundPipelinePair(
+        device,
+        { backgroundPipelineLayout, backgroundModule },
+        color,
+      );
       const sampler = device
         .createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear' })
         .unwrap();
-      state = { cubePipeline, cubeLayout, backgroundPipeline, backgroundLayout, sampler };
+      state = {
+        cubePipeline,
+        cubeLayout,
+        backgroundPipeline: pair.full,
+        backgroundLutPipeline: pair.lut,
+        backgroundLayout,
+        backgroundPipelineLayout,
+        backgroundModule,
+        sampler,
+      };
       return state;
     };
     for (let face = 0; face < ATMOSPHERE_SKY_FACES; face += 1) {
@@ -368,10 +602,14 @@ export function addAtmosphereBackground(
             pass.setVertexBuffer(0, resources.buffer(vertices).unwrap());
             pass.draw(3, 1, face * 3, 0);
             if (face === 5) {
-              const signature = frameOf(frame).frameState.environmentFrame?.environmentSignature;
+              const context = frameOf(frame);
+              const environment = context.frameState.environmentFrame;
+              const signature = environment?.environmentSignature;
+              const baseline = captureBaselineOf(environment, readCaptureTimeSeconds(context));
               const storage = atmosphereStorage(frame);
-              stageAtmospherePublish(frameOf(frame).frameState, () => {
+              stageAtmospherePublish(context.frameState, () => {
                 storage.submittedSignature = signature;
+                storage.submittedCapture = baseline;
               });
             }
           },
@@ -379,7 +617,10 @@ export function addAtmosphereBackground(
       );
     }
     const ibl = u(addAtmosphereIbl(graph, cubeView, options.computeSkySh === true, dirty));
-    u(
+    const addSkyPass = (
+      depth?: RenderPipelineTarget,
+      resolve?: RenderPipelineTarget,
+    ): Result<void, RenderGraphError> =>
       graph.addRasterPass(SkyPass.atmosphereBackground, {
         accesses: [
           ...atmosphereVisibilityAccesses(visibility),
@@ -388,13 +629,56 @@ export function addAtmosphereBackground(
           { resource: tables.multipleScattering, usage: 'sampled-read' },
           { resource: view, usage: 'uniform-read' },
           { resource: color.view, usage: 'color-attachment' },
+          ...(resolve === undefined
+            ? []
+            : [{ resource: resolve.view, usage: 'color-attachment' as const }]),
+          ...(depth === undefined
+            ? []
+            : [{ resource: depth.view, usage: 'depth-stencil-read' as const }]),
         ],
-        // Initialize scene radiance before opaque and transparent draws. Geometry
-        // uses the normal scene depth authority, so alpha blending sees the sky
-        // and no later background pass can overwrite a transparent foreground.
-        colorAttachments: [{ view: color.view, loadOp: 'clear', storeOp: 'store' }],
+        colorAttachments: [
+          {
+            view: color.view,
+            ...(resolve === undefined ? {} : { resolveTarget: resolve.view }),
+            loadOp: depth === undefined ? 'clear' : 'load',
+            storeOp: 'store',
+          },
+        ],
+        ...(depth === undefined
+          ? {}
+          : {
+              depthStencilAttachment: {
+                view: depth.view,
+                depthReadOnly: true,
+                ...(depth.format.includes('stencil') ? { stencilReadOnly: true } : {}),
+              },
+            }),
         encodeDirect: (pass, frame, resources) => {
           const current = ensureState(frame);
+          const lutOnly = canUseAtmosphereSkyLut(frame);
+          let pipeline: RenderPipeline;
+          if (depth !== undefined) {
+            if (
+              current.backgroundDepthPipeline === undefined ||
+              current.backgroundDepthFormat !== depth.format
+            ) {
+              const pair = createBackgroundPipelinePair(
+                frame.runtime.device,
+                current,
+                color,
+                depth.format,
+              );
+              current.backgroundDepthPipeline = pair.full;
+              current.backgroundDepthLutPipeline = pair.lut;
+              current.backgroundDepthFormat = depth.format;
+            }
+            pipeline =
+              lutOnly && current.backgroundDepthLutPipeline !== undefined
+                ? current.backgroundDepthLutPipeline
+                : current.backgroundDepthPipeline;
+          } else {
+            pipeline = lutOnly ? current.backgroundLutPipeline : current.backgroundPipeline;
+          }
           const backgroundGroup = createAtmosphereBackgroundGroup(
             frame.runtime.device,
             current.backgroundLayout,
@@ -407,13 +691,20 @@ export function addAtmosphereBackground(
               multiple: resources.textureView(tables.multipleScattering).unwrap(),
             },
           );
-          pass.setPipeline(current.backgroundPipeline);
+          pass.setPipeline(pipeline);
           pass.setBindGroup(0, backgroundGroup);
           bindAtmosphereVisibility(pass, frame, resources, view, visibility);
           pass.draw(3);
         },
-      }),
-    );
+      });
+    if (options.deferBackground === true) {
+      return {
+        ...ibl,
+        ...(fullValue === undefined ? {} : { atmosphere: fullValue }),
+        deferredBackground: { addBackgroundPass: (depth, resolve) => addSkyPass(depth, resolve) },
+      };
+    }
+    u(addSkyPass());
     return { ...ibl, ...(fullValue === undefined ? {} : { atmosphere: fullValue }) };
   });
 }
@@ -438,6 +729,7 @@ export function addAtmospherePackedLuts(
   captureDirty: (frame: RenderPipelineFrame) => boolean,
   visibility: AtmosphereVisibility,
   fastAerialPerspective = false,
+  skyOptions?: AtmosphereSkyLutOptions,
 ): Result<GraphAtmosphere, RenderGraphError> {
   const region = clusters.textureLayout.atmosphere;
   if (region === undefined)
@@ -460,6 +752,7 @@ export function addAtmospherePackedLuts(
         graph,
         { parameters: captureParameters, dirty: captureDirty },
         visibility,
+        skyOptions,
       ),
     );
     const distantView = u(
@@ -547,6 +840,7 @@ export function addAtmospherePackedLuts(
                   const next = key(frame);
                   target.recordedEncoder = frame.encoder;
                   target.recordedKey = next;
+                  if (stage.aerial) stageAtmosphereCloudVisibility(frame, localVisibility);
                   stageAtmospherePublish(
                     (frame as _InternalRenderPipelineContext).frameState,
                     () => {

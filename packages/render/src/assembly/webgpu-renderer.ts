@@ -61,6 +61,7 @@ import {
   type OutputColorSpace,
 } from '../output-color-space';
 import { retainStandardPipelineMaterialLayout, SKIN_MATERIAL_SHADER_ID } from '../pbr-pipeline';
+import { pbrShaderFloat16Active } from '../pbr-shader-f16';
 import { createRenderProfileSelection } from '../pipeline/render-profile-selection';
 import { resolvePremultipliedForwardPipeline } from '../pipeline/standard-forward-output';
 import { standardPipeline } from '../pipeline/standard-pipeline';
@@ -1360,6 +1361,7 @@ async function makeWebGPURenderer(
         ...ctx,
         stockStandardVertexProgram,
         projectSurfaceResources,
+        shaderFloat16: pbrShaderFloat16Active(activeProfile, currentBuildDevice()),
       },
     );
     const handleCompileFailure = (error: RhiError): null => {
@@ -1451,6 +1453,7 @@ async function makeWebGPURenderer(
       pipelineRequests,
       currentPipelineCacheState,
       currentBuildDevice,
+      currentStandardProfile: () => activeProfile,
       preparedPipelineOwners,
     },
     resolveCachedMaterialShaderVariantSet,

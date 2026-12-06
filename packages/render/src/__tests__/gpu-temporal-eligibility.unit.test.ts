@@ -26,13 +26,11 @@ describe('GPU temporal raster eligibility', () => {
     expect(gpuTemporalEligible(COOKED, 'rigid', 0, 'opaque-depth-velocity', certified)).toBe(true);
   });
 
-  it('draws the scene-data producers of a certified LOD chain on the GPU lane', () => {
-    // Deferred + TSR forward-only surfaces and the Forward producers: a direct
-    // draw here records every instance at LOD0 under GPU-selected colour.
+  it('draws the scene-data producers of certified single- and multi-LOD meshes on the GPU lane', () => {
     for (const filter of ['forward-only-opaque', 'opaque'] as const) {
       expect(gpuTemporalEligible(COOKED, 'rigid', 3, filter, certify())).toBe(true);
-      // Without an LOD chain a direct draw selects the same geometry.
-      expect(gpuTemporalEligible(COOKED, 'rigid', 1, filter, certify())).toBe(false);
+      expect(gpuTemporalEligible(COOKED, 'rigid', 1, filter, certify())).toBe(true);
+      expect(gpuTemporalEligible(COOKED, 'rigid', 0, filter, certify())).toBe(true);
     }
   });
 
@@ -70,7 +68,8 @@ describe('GPU temporal raster eligibility', () => {
     expect(gpuTemporalEligible(COOKED, 'skin', 3, 'opaque-depth-velocity', certify())).toBe(false);
     expect(gpuTemporalEligible(COOKED, 'skin', 3, 'opaque', certify())).toBe(false);
     expect(gpuTemporalEligible('forgeax::default-standard-pbr', 'rigid', 3, 'opaque')).toBe(true);
-    expect(gpuTemporalEligible('forgeax::default-standard-pbr', 'rigid', 1, 'opaque')).toBe(false);
+    expect(gpuTemporalEligible('forgeax::default-standard-pbr', 'rigid', 1, 'opaque')).toBe(true);
+    expect(gpuTemporalEligible('forgeax::default-standard-pbr', 'rigid', 0, 'opaque')).toBe(true);
     expect(gpuTemporalEligible('forgeax::default-unlit', 'rigid', 3, 'opaque')).toBe(false);
   });
 });

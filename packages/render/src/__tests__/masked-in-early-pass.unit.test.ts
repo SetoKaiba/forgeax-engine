@@ -27,7 +27,7 @@ describe('alpha test only in the depth prepass (UE r.EarlyZPassOnlyMaterialMaski
     expect(maskedInEarlyPassVariantSet(MASKED, undefined, seeded(undefined), undefined)).toBe(
       OPAQUE,
     );
-    for (const entry of ['fs_main', 'fs_opaque', 'fs_forward_screen'])
+    for (const entry of ['fs_main', 'fs_opaque', 'fs_forward_screen', 'fs_forward_sun_shadow'])
       expect(maskedInEarlyPassVariantSet(MASKED, {}, seeded({}), entry)).toBe(OPAQUE);
   });
 
@@ -35,8 +35,15 @@ describe('alpha test only in the depth prepass (UE r.EarlyZPassOnlyMaterialMaski
     // Not seeded: the authored `less` + write state.
     expect(maskedInEarlyPassVariantSet(MASKED, undefined, undefined, undefined)).toBe(MASKED);
     expect(maskedInEarlyPassVariantSet(MASKED, {}, {}, undefined)).toBe(MASKED);
-    // Seeded as opaque (`less-equal`): the prepass did not alpha-test this draw.
-    expect(maskedInEarlyPassVariantSet(MASKED, {}, seeded({}, false), undefined)).toBe(MASKED);
+    // Seeded with `less-equal`: the prepass did not prove equal masked coverage.
+    expect(
+      maskedInEarlyPassVariantSet(
+        MASKED,
+        {},
+        { depthCompare: 'less-equal', depthWriteEnabled: false },
+        undefined,
+      ),
+    ).toBe(MASKED);
     // An authored `equal` is not the seed: nothing proves the prepass ran its alpha test.
     const authoredEqual: MaterialRenderState = { depthCompare: 'equal', depthWriteEnabled: false };
     expect(maskedInEarlyPassVariantSet(MASKED, authoredEqual, authoredEqual, undefined)).toBe(
@@ -151,11 +158,12 @@ describe('GPU-driven seeded raster class', () => {
     expect(calls().map((call) => call.fragmentEntry)).toEqual(['fs_depth_masked']);
   });
 
-  it('keeps an opaque seeded row on less-equal with its simple receiver', () => {
+  it('draws an opaque seeded row equal without depth write on its simple receiver', () => {
     const { pipelines, calls } = shapeFor(OPAQUE);
     expect(pipelines(undefined, false, true)(['rgba16float']).ok).toBe(true);
     const [call] = calls();
-    expect(call?.state?.depthCompare).toBe('less-equal');
+    expect(call?.state?.depthCompare).toBe('equal');
+    expect(call?.state?.depthWriteEnabled).toBe(false);
     expect(call?.variantSet).toBe(OPAQUE_SIMPLE);
   });
 });

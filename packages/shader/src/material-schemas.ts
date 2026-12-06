@@ -40,6 +40,27 @@ export const STANDARD_SURFACE_DISCARDS_OVERRIDE = '64001';
  * program keep sharing a PSO (per-draw reception rides the Mesh / material lane).
  */
 export const STANDARD_SHADOW_RECEPTION_OVERRIDE = '64002';
+/**
+ * Active directional shadow filter specialization for general (non-SIMPLE)
+ * receivers: 0 = dynamic, 1..8 = plane-bias filter profile, 17..24 = constant-bias
+ * filter profile (16 + profile).
+ */
+export const STANDARD_DIRECTIONAL_SHADOW_FILTER_OVERRIDE = '64020';
+/**
+ * View-owned direct output tonemap & display encode gate. Zero on HDR
+ * floating-point passes where fullscreen tone mapping owns display encoding;
+ * one (default) when rendering directly to a display surface.
+ */
+export const STANDARD_DIRECT_OUTPUT_TONEMAP_OVERRIDE = '64021';
+/** One-way session-latched flag: zero when no punctual lights have been seen. */
+export const STANDARD_HAS_PUNCTUAL_LIGHTS_OVERRIDE = '64022';
+/** One-way session-latched flag: zero when no additional directional lights have been seen. */
+export const STANDARD_HAS_ADDITIONAL_DIRECTIONAL_OVERRIDE = '64023';
+/**
+ * Modifier-free lighting specialization for programs without a compile-time
+ * LEAN_LIGHTING variant axis (alpha-masked, skinned, and custom Surface shaders).
+ */
+export const STANDARD_LEAN_LIGHTING_OVERRIDE = '64024';
 /** The compile-time source macro axis that keeps LOD-fade and view-clipping discards. */
 export const STANDARD_SURFACE_DISCARD_LOD_AXIS = 'LOD_DITHER';
 /** Compile-time axis for camera view clipping planes. */

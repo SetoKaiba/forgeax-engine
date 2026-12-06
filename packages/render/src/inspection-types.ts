@@ -676,8 +676,30 @@ export interface DirectionalShadowInspectionError {
   readonly detail?: unknown;
 }
 
+export type DirectionalShadowCacheInvalidationCause =
+  | 'material'
+  | 'mesh'
+  | 'terrain'
+  | 'world-state'
+  | 'view-matrix'
+  | 'source'
+  | 'configuration'
+  | 'first-publication';
+
+export interface DirectionalShadowCacheInvalidationDetail {
+  readonly reason: ShadowViewInvalidationReason;
+  readonly cause: DirectionalShadowCacheInvalidationCause;
+  readonly detail?: string;
+}
+
+export interface DirectionalShadowCacheInspection extends FrameCacheCounters {
+  readonly lastInvalidationDetail?: DirectionalShadowCacheInvalidationDetail;
+}
+
 /** Bounded, detached Directional shadow facts for AI-readable inspection. */
 export interface DirectionalShadowInspection {
+  /** Cumulative directional shadow atlas cache hit/miss counters and last invalidation detail. */
+  readonly cache?: DirectionalShadowCacheInspection;
   /** The Forward display receiver installed with the accepted graph. */
   readonly forwardReceiver?: import('./pipeline/forward-shadow-admission').ForwardShadowInspection;
   /** RenderCommit attempt identity, not GPU completion or a successful FrameReceipt. */
@@ -1212,6 +1234,7 @@ export interface RenderFrameCacheInspection {
     readonly preparedHits?: number;
     readonly geometry?: import('./record/geometry-recording').GeometryRecordingTotals;
   };
+  readonly directionalShadowCache?: DirectionalShadowCacheInspection;
 }
 
 export type RenderSceneInspection = PersistentRenderSceneInspection & {

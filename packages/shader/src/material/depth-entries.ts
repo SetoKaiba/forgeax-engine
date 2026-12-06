@@ -5,8 +5,10 @@ export const PREDEPTH_FRAGMENT_ENTRY = 'fs_depth_masked';
 const MAIN = 1;
 const OPAQUE = 2;
 const SCREEN = 4;
-const MASKED = 8;
-const AO = 16;
+const SUN_SHADOW = 8;
+const MASKED = 16;
+const AO = 32;
+const FORWARD_COLORS = MAIN | OPAQUE | SCREEN | SUN_SHADOW;
 
 function entryBit(name: string): number {
   switch (name) {
@@ -16,6 +18,8 @@ function entryBit(name: string): number {
       return OPAQUE;
     case 'fs_forward_screen':
       return SCREEN;
+    case 'fs_forward_sun_shadow':
+      return SUN_SHADOW;
     case PREDEPTH_FRAGMENT_ENTRY:
       return MASKED;
     case 'fs_ao_input':
@@ -25,11 +29,11 @@ function entryBit(name: string): number {
   }
 }
 
-// The low three bits name color entries whose Surface coverage can be replayed.
+// The low four bits name color entries whose Surface coverage can be replayed.
 // MASKED selects the physical depth entry even if its effects prevent replay.
 function depthBits(
   entries: readonly ShaderEntryPointReads[],
-  colors = MAIN | OPAQUE | SCREEN,
+  colors = FORWARD_COLORS,
   names?: Map<string, ShaderEntryPointReads | null>,
 ): number {
   let declared = 0;
@@ -52,7 +56,7 @@ function depthBits(
   }
   const depth = declared & MASKED || AO;
   const replay = (pure & depth) !== 0 && (!declaresAo || (pure & AO) !== 0);
-  return (declared & MASKED) | (replay ? pure & (MAIN | OPAQUE | SCREEN) : 0);
+  return (declared & MASKED) | (replay ? pure & FORWARD_COLORS : 0);
 }
 
 type Entries = readonly ShaderEntryPointReads[];
@@ -68,7 +72,7 @@ const admitted = new WeakMap<Entries, PublishedEntries>();
 export function admitMaterialShaderEntries(entries: Entries): void {
   if (admitted.has(entries)) return;
   const names = new Map<string, ShaderEntryPointReads | null>();
-  const depth = depthBits(entries, MAIN | OPAQUE | SCREEN, names);
+  const depth = depthBits(entries, FORWARD_COLORS, names);
   admitted.set(entries, { depth, names });
 }
 
@@ -103,7 +107,7 @@ export function materialDepthFragmentEntry(program: DepthProgram): string {
 }
 
 export function materialDepthCoversEntry(program: DepthProgram, name: string): boolean {
-  const bit = entryBit(name) & (MAIN | OPAQUE | SCREEN);
+  const bit = entryBit(name) & FORWARD_COLORS;
   if (bit === 0) return false;
   const entries = program.entryPoints;
   return (

@@ -1,6 +1,7 @@
 #define_import_path forgeax_atmosphere::table_kernels
 #import forgeax_view::common::{View, AtmosphereMedium}
-#import forgeax_atmosphere::optics::{ATMOSPHERE_PI, atmosphere_medium, atmosphere_interval, atmosphere_sphere, atmosphere_segment, atmosphere_transmittance_ray, atmosphere_solar_transmittance, atmosphere_integrate, atmosphere_integrate_phases, atmosphere_integrate_with_sampling, atmosphere_rayleigh_phase, atmosphere_mie_phase, AtmosphereTransport}
+#import forgeax_atmosphere::optics::{ATMOSPHERE_PI, atmosphere_medium, atmosphere_medium_at_radius, atmosphere_interval, atmosphere_sphere, atmosphere_segment, atmosphere_segment_step, atmosphere_transmittance_ray, atmosphere_solar_transmittance, atmosphere_solar_transmittance_at, atmosphere_integrate, atmosphere_integrate_phases, atmosphere_integrate_with_sampling, atmosphere_rayleigh_phase, atmosphere_mie_phase, AtmosphereTransport}
+#import forgeax_atmosphere::table_access::{atmosphere_table_dimensions}
 #import forgeax_atmosphere::coordinates::{atmosphere_observer, atmosphere_sky_direction, atmosphere_view_ray, atmosphere_ue5_sky_direction}
 #import forgeax_atmosphere::sampling::{atmosphere_aerial_integrate}
 
@@ -20,7 +21,11 @@ fn atmosphere_transmittance_steps(m: AtmosphereMedium, uv: vec2f, count: u32, of
 }
 
 fn atmosphere_multiple_scattering_texel(m: AtmosphereMedium, uv: vec2<f32>, transmittance: texture_2d<f32>, filtering: sampler) -> vec4<f32> {
-  let origin=vec3<f32>(0.0,m.originRadius.w+max(0.001,uv.y*m.geometry.x),0.0);
+  let bottom=m.originRadius.w;
+  let top=bottom+m.geometry.x;
+  let H=sqrt((top-bottom)*(top+bottom));
+  let transDims=atmosphere_table_dimensions(transmittance,0u);
+  let origin=vec3<f32>(0.0,bottom+max(0.001,uv.y*m.geometry.x),0.0);
   let mu=uv.x*2.0-1.0;
   let sun=vec3<f32>(sqrt(max(1.0-mu*mu,0.0)),mu,0.0);
   var luminance=vec3<f32>(0.0); var feedback=vec3<f32>(0.0);
@@ -28,23 +33,32 @@ fn atmosphere_multiple_scattering_texel(m: AtmosphereMedium, uv: vec2<f32>, tran
   for(var angle=0u;angle<64u;angle+=1u) {
     let y=1.0-2.0*(f32(angle)+0.5)/64.0;
     let phi=f32(angle)*2.39996322973;
-    let direction=vec3<f32>(sqrt(1.0-y*y)*cos(phi),y,sqrt(1.0-y*y)*sin(phi));
+    let radial=sqrt(1.0-y*y);
+    let direction=vec3<f32>(radial*cos(phi),y,radial*sin(phi));
     let interval=atmosphere_interval(m,origin,direction,1e7);
     let step=(interval.y-interval.x)/32.0;
     var throughput=vec3<f32>(1.0);
     var rayLight=vec3<f32>(0.0); var rayFeedback=vec3<f32>(0.0);
     for(var i=0u;i<32u;i+=1u) {
       let p=origin+direction*(interval.x+(f32(i)+0.5)*step);
-      let medium=atmosphere_medium(m,p);
+      let r=length(p);
+      let up=p/max(r,0.0001);
+      let muSun=dot(up,sun);
+      let medium=atmosphere_medium_at_radius(m,r);
       let scattering=medium.rayleigh+medium.mie;
-      let weighted=throughput*atmosphere_segment(medium.extinction,step);
-      rayLight+=weighted*scattering*atmosphere_solar_transmittance(m,p,sun,transmittance,filtering)/(4.0*ATMOSPHERE_PI);
+      let seg=atmosphere_segment_step(medium.extinction,step);
+      let weighted=throughput*seg.integral;
+      rayLight+=weighted*scattering*atmosphere_solar_transmittance_at(m,bottom,top,H,r,muSun*r,muSun,transmittance,transDims,filtering)/(4.0*ATMOSPHERE_PI);
       rayFeedback+=weighted*scattering;
-      throughput*=exp(-medium.extinction*step);
+      throughput*=seg.transmittance;
     }
     let hit=origin+direction*interval.y;
-    if length(hit)<=m.originRadius.w+0.005 {
-      rayLight+=throughput*m.ground.rgb*max(dot(normalize(hit),sun),0.0)*atmosphere_solar_transmittance(m,normalize(hit)*(m.originRadius.w+0.001),sun,transmittance,filtering)/ATMOSPHERE_PI;
+    let hitLen=length(hit);
+    if hitLen<=bottom+0.005 {
+      let hitNormal=hit/max(hitLen,0.0001);
+      let hitMu=dot(hitNormal,sun);
+      let groundR=bottom+0.001;
+      rayLight+=throughput*m.ground.rgb*max(hitMu,0.0)*atmosphere_solar_transmittance_at(m,bottom,top,H,groundR,hitMu*groundR,hitMu,transmittance,transDims,filtering)/ATMOSPHERE_PI;
     }
     luminance+=rayLight/64.0;
     feedback+=rayFeedback/64.0;
@@ -60,6 +74,17 @@ fn atmosphere_sky_view_texel(v: View, uv: vec2<f32>, transmittance: texture_2d<f
   let sun=normalize(-v.lightDir);
   let direction=atmosphere_sky_direction(m,origin,sun,uv);
   let ray=atmosphere_integrate(m,origin,direction,1e7,sun,vec3<f32>(1.0),transmittance,multiple,filtering,64u,1.0);
+  return vec4<f32>(ray.luminance,dot(ray.transmittance,vec3<f32>(1.0/3.0)));
+}
+
+fn atmosphere_sky_view_texel_variable(v: View, uv: vec2<f32>, transmittance: texture_2d<f32>, multiple: texture_2d<f32>, filtering: sampler) -> vec4<f32> {
+  let m=v.atmosphere;
+  let origin=atmosphere_observer(m,v.cameraPos);
+  let sun=normalize(-v.lightDir);
+  let direction=atmosphere_sky_direction(m,origin,sun,uv);
+  let interval=atmosphere_interval(m,origin,direction,1e7);
+  let count=u32(mix(4.0,32.0,clamp((interval.y-interval.x)/150.0,0.0,1.0)));
+  let ray=atmosphere_integrate(m,origin,direction,1e7,sun,vec3<f32>(1.0),transmittance,multiple,filtering,count,1.0);
   return vec4<f32>(ray.luminance,dot(ray.transmittance,vec3<f32>(1.0/3.0)));
 }
 
@@ -83,7 +108,11 @@ fn atmosphere_distant_sky_sample(v:View, i:u32, transmittance:texture_2d<f32>, m
 
 fn atmosphere_ue5_multiple_texel(m: AtmosphereMedium, uv: vec2f,
   transmittance: texture_2d<f32>, filtering: sampler) -> vec4f {
-  let origin = vec3f(0.0, m.originRadius.w + uv.y * m.geometry.x, 0.0);
+  let bottom = m.originRadius.w;
+  let top = bottom + m.geometry.x;
+  let H = sqrt((top - bottom) * (top + bottom));
+  let transDims = atmosphere_table_dimensions(transmittance, 0u);
+  let origin = vec3f(0.0, bottom + uv.y * m.geometry.x, 0.0);
   let mu = uv.x * 2.0 - 1.0;
   let sun = vec3f(sqrt(max(0.0, 1.0 - mu * mu)), mu, 0.0);
   var luminance = vec3f(0.0);
@@ -95,18 +124,25 @@ fn atmosphere_ue5_multiple_texel(m: AtmosphereMedium, uv: vec2f,
     var throughput = vec3f(1.0);
     for (var i = 0u; i < 15u; i += 1u) {
       let p = origin + direction * (interval.x + (f32(i) + 0.3) * step);
-      let medium = atmosphere_medium(m, p);
+      let r = length(p);
+      let up = p / max(r, 0.0001);
+      let muSun = dot(up, sun);
+      let medium = atmosphere_medium_at_radius(m, r);
       let scattering = medium.rayleigh + medium.mie;
-      let weighted = throughput * atmosphere_segment(medium.extinction, step) * scattering;
-      luminance += 0.5 * weighted * atmosphere_solar_transmittance(m, p, sun, transmittance, filtering) / (4.0 * ATMOSPHERE_PI);
+      let seg = atmosphere_segment_step(medium.extinction, step);
+      let weighted = throughput * seg.integral * scattering;
+      luminance += 0.5 * weighted * atmosphere_solar_transmittance_at(m, bottom, top, H, r, muSun * r, muSun, transmittance, transDims, filtering) / (4.0 * ATMOSPHERE_PI);
       feedback += 0.5 * weighted;
-      throughput *= exp(-medium.extinction * step);
+      throughput *= seg.transmittance;
     }
     let hit = origin + direction * interval.y;
-    if length(hit) <= m.originRadius.w + 0.005 {
-      let normal = normalize(hit);
-      luminance += 0.5 * throughput * m.ground.rgb * max(dot(normal, sun), 0.0)
-        * atmosphere_solar_transmittance(m, normal * (m.originRadius.w + 0.001), sun, transmittance, filtering) / ATMOSPHERE_PI;
+    let hitLen = length(hit);
+    if hitLen <= bottom + 0.005 {
+      let normal = hit / max(hitLen, 0.0001);
+      let hitMu = dot(normal, sun);
+      let groundR = bottom + 0.001;
+      luminance += 0.5 * throughput * m.ground.rgb * max(hitMu, 0.0)
+        * atmosphere_solar_transmittance_at(m, bottom, top, H, groundR, hitMu * groundR, hitMu, transmittance, transDims, filtering) / ATMOSPHERE_PI;
     }
   }
   let r2 = feedback * feedback;

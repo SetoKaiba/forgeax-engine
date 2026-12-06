@@ -41,10 +41,16 @@ const settings: Rule = {
     taskWorkers: 'integer',
     renderPipelineCapacity: [2, 3, 4],
     renderPublicationTransferBudgetBytes: 'integer',
+    autonomousPacing: 'boolean',
   },
   assets: { assetBudgetBytes: 'integer' },
   audio: {
-    host: { maxCachedBytes: 'integer', maxCachedSources: 'integer', maxPendingPlays: 'integer' },
+    host: {
+      maxCachedBytes: 'integer',
+      maxCachedSources: 'integer',
+      maxPendingPlays: 'integer',
+      gestureUnlock: ['eager', 'on-demand'],
+    },
     publication: { maxPublishedBytes: 'integer', maxPublishedSources: 'integer' },
   },
   simulation: {

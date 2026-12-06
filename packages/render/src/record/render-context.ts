@@ -495,6 +495,7 @@ export interface PerPassResources {
     | ((
         stage: import('../ssao-screen-program').SsaoScreenStage,
         normalLayout?: import('../ssao-config').DeferredAoNormalLayout,
+        shaderFloat16?: boolean,
       ) => { readonly pipeline: RhiRenderPipeline; readonly layout: BindGroupLayout })
     | undefined;
   gtaoScreenComputePipeline?:
@@ -879,10 +880,12 @@ export interface _StandardForwardSceneView {
   readonly hdrpClusterMembershipBindGroup: BindGroup | null;
   /** Prepared Standard lighting declaration accepted by this graph frame. */
   readonly standardLighting?: StandardTopologyInputValue;
-  /** One Vogel-PCF cascade, no blend: Standard pipelines fold the general receiver away. */
+  /** Plane-bias Vogel-PCF directional shadow receiver (1..4 cascades). */
   readonly directionalShadowSimple?: boolean;
   /** Independent per-frame proof that no extended light modifiers are needed. */
   readonly leanLighting?: boolean;
+  /** Packed forward lighting override specialization (filter + latched light presence + lean). */
+  readonly standardLightingSpecialization?: number;
   readonly foldDispatchPlan: FoldDispatchPlan | null;
   readonly materialSlotIndices: FrameList<readonly number[]>;
   readonly materialSlots: readonly MaterialSnapshot[];

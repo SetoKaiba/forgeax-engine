@@ -187,6 +187,50 @@ describe('selected-view Standard projection', () => {
     expect(capture.config).toBe(config);
     expect(left.config?.ambientOcclusion?.enabled).toBe(true);
   });
+  it('selects Deferred for SSR by default and keeps Forward Inline SSR strictly opt-in', () => {
+    expect(
+      deriveCameraStandardConfiguration(base, config, { screenSpaceReflection: {} }, lane).unwrap()
+        .profile?.renderPath,
+    ).toBe('deferred');
+    expect(
+      deriveCameraStandardConfiguration(
+        base,
+        config,
+        { screenSpaceReflection: {} },
+        lane,
+        false,
+        'auto',
+      ).unwrap().profile?.renderPath,
+    ).toBe('deferred');
+    expect(
+      deriveCameraStandardConfiguration(
+        base,
+        config,
+        { screenSpaceReflection: {} },
+        lane,
+        false,
+        'deferred',
+      ).unwrap().profile?.renderPath,
+    ).toBe('deferred');
+    expect(
+      deriveCameraStandardConfiguration(
+        base,
+        config,
+        { screenSpaceReflection: {} },
+        lane,
+        false,
+        'forward',
+      ).unwrap().profile?.renderPath,
+    ).toBe('forward');
+    expect(
+      deriveCameraStandardConfiguration(
+        base,
+        config,
+        { screenSpaceReflection: {} },
+        { ...lane, storageBuffer: false },
+      ).unwrap().profile?.renderPath,
+    ).toBe('forward');
+  });
   it.each([
     { storageBuffer: false, maxColorAttachments: 8 },
     { storageBuffer: true, maxColorAttachments: 1 },

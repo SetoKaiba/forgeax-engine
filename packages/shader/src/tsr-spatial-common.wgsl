@@ -51,10 +51,14 @@ fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
   var direction = vec2<i32>(1, 0);
   var side = vec2<i32>(0, select(1, -1, diffN > diffS));
   var edgeLuma = select(s, n, diffN > diffS);
+  var sampleP1 = 0.5 * (e + select(se, ne, diffN > diffS));
+  var sampleN1 = 0.5 * (w + select(sw, nw, diffN > diffS));
   if (browseVertically) {
     direction = vec2<i32>(0, 1);
     side = vec2<i32>(select(1, -1, diffW > diffE), 0);
     edgeLuma = select(e, w, diffW > diffE);
+    sampleP1 = 0.5 * (s + select(se, sw, diffW > diffE));
+    sampleN1 = 0.5 * (n + select(ne, nw, diffW > diffE));
   }
   let lumaDelta = abs(edgeLuma - c) * 0.5;
   if (lumaDelta <= TSR_AA_MIN_LUMINANCE) { return vec4<f32>(0.0, 0.0, noise, 0.0); }
@@ -65,25 +69,30 @@ fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
   let minLuma = merged - 0.25 * abs(edgeLuma - c);
   let maxLuma = merged + 0.25 * abs(edgeLuma - c);
   let edgeMoreLuminous = edgeLuma > c;
-  var stopMinP = false;
-  var stopMaxP = false;
-  var stopMinN = false;
-  var stopMaxN = false;
-  var lengthP = TSR_AA_ITERATIONS;
-  var lengthN = TSR_AA_ITERATIONS;
-  for (var i = 1; i <= TSR_AA_ITERATIONS; i++) {
-    let sampleP = tsrAaBilinear(pixel + direction * i, side);
-    let sampleN = tsrAaBilinear(pixel - direction * i, side);
-    let byMinP = sampleP < minLuma && !stopMaxP;
-    let byMaxP = sampleP > maxLuma && !stopMinP;
-    let byMinN = sampleN < minLuma && !stopMaxN;
-    let byMaxN = sampleN > maxLuma && !stopMinN;
-    stopMinP = stopMinP || byMinP;
-    stopMaxP = stopMaxP || byMaxP;
-    stopMinN = stopMinN || byMinN;
-    stopMaxN = stopMaxN || byMaxN;
-    lengthP -= select(0, 1, stopMinP || stopMaxP);
-    lengthN -= select(0, 1, stopMinN || stopMaxN);
+  var stopMinP = sampleP1 < minLuma;
+  var stopMaxP = sampleP1 > maxLuma;
+  var stopMinN = sampleN1 < minLuma;
+  var stopMaxN = sampleN1 > maxLuma;
+  var stopP = stopMinP || stopMaxP;
+  var stopN = stopMinN || stopMaxN;
+  var lengthP = select(1, 0, stopP);
+  var lengthN = select(1, 0, stopN);
+  for (var i = 2; i <= TSR_AA_ITERATIONS; i++) {
+    if (stopP && stopN) { break; }
+    if (!stopP) {
+      let sampleP = tsrAaBilinear(pixel + direction * i, side);
+      stopMinP = sampleP < minLuma;
+      stopMaxP = sampleP > maxLuma;
+      stopP = stopMinP || stopMaxP;
+      if (!stopP) { lengthP += 1; }
+    }
+    if (!stopN) {
+      let sampleN = tsrAaBilinear(pixel - direction * i, side);
+      stopMinN = sampleN < minLuma;
+      stopMaxN = sampleN > maxLuma;
+      stopN = stopMinN || stopMaxN;
+      if (!stopN) { lengthN += 1; }
+    }
   }
   let incrementP = select(stopMinP, stopMaxP, edgeMoreLuminous);
   let incrementN = select(stopMinN, stopMaxN, edgeMoreLuminous);

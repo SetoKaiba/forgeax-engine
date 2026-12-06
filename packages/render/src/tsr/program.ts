@@ -9,22 +9,27 @@ import {
   TSR_ANALYZE_FRAGMENT_WGSL,
   TSR_ANALYZE_WGSL,
   TSR_CLAMP_FRAGMENT_WGSL,
+  TSR_CLAMP_MEASURE_WGSL,
   TSR_CLAMP_WGSL,
   TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
   TSR_DILATE_FRAGMENT_WGSL,
   TSR_DILATE_VELOCITY_WGSL,
   TSR_DILATE_WGSL,
+  TSR_FAST_REJECT_FRAGMENT_WGSL,
+  TSR_FAST_REJECT_WGSL,
   TSR_FLICKER_LUMA_FRAGMENT_WGSL,
   TSR_FLICKER_LUMA_WGSL,
   TSR_MEASURE_FRAGMENT_WGSL,
   TSR_MEASURE_WGSL,
   TSR_MOIRE_CLAMP_FRAGMENT_WGSL,
+  TSR_MOIRE_CLAMP_MEASURE_WGSL,
   TSR_MOIRE_CLAMP_WGSL,
   TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
   TSR_MOIRE_HISTORY_WGSL,
   TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
   TSR_MOIRE_MEASURE_WGSL,
   TSR_MOIRE_UPDATE_FRAGMENT_WGSL,
+  TSR_MOIRE_UPDATE_HISTORY_WGSL,
   TSR_MOIRE_UPDATE_WGSL,
   TSR_MOIRE_WGSL,
   TSR_RECONSTRUCT_FRAGMENT_WGSL,
@@ -38,6 +43,7 @@ import {
   TSR_RESOLVE_FRAGMENT_WGSL,
   TSR_RESOLVE_WGSL,
   TSR_RESURRECT_CLAMP_FRAGMENT_WGSL,
+  TSR_RESURRECT_CLAMP_MEASURE_WGSL,
   TSR_RESURRECT_CLAMP_WGSL,
   TSR_RESURRECT_GUIDE_FRAGMENT_WGSL,
   TSR_RESURRECT_GUIDE_WGSL,
@@ -45,6 +51,7 @@ import {
   TSR_RESURRECT_MEASURE_WGSL,
   TSR_SPATIAL_FRAGMENT_WGSL,
   TSR_SPATIAL_WGSL,
+  tsrFloat16Source,
 } from '@forgeax/engine-shader';
 import { createRasterState } from '../raster-graph-state';
 import type { RenderPipelineFrame } from '../render-pipeline';
@@ -126,6 +133,23 @@ const STAGES = {
     compute: TSR_MOIRE_WGSL,
     raster: TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
   },
+  // 2-stage half-fused compute UE ComputeMoireError (24x24 LDS tiles < 8 KB).
+  moireClampMeasure: {
+    entry: 'tsr_moire_clamp_measure',
+    sampled: 3,
+    formats: [HDR],
+    workgroupSize: 16,
+    compute: TSR_MOIRE_CLAMP_MEASURE_WGSL,
+    raster: TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
+  },
+  moireUpdateHistory: {
+    entry: 'tsr_moire_update_history',
+    sampled: 6,
+    formats: [TSR_ANALYSIS_FORMATS.moire, 'r32float'],
+    workgroupSize: 16,
+    compute: TSR_MOIRE_UPDATE_HISTORY_WGSL,
+    raster: TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
+  },
   // Multi-pass UE ComputeMoireError (20x20 LDS 16x16 compute tiles + raster fallback).
   moireClamp: {
     entry: 'tsr_moire_clamp',
@@ -160,6 +184,24 @@ const STAGES = {
     raster: TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
   },
   clamp: CLAMP,
+  // 2-stage half-fused compute AnnihilateMutually3x3 + MeasureRejection (24x24 LDS < 8 KB).
+  clampMeasure: {
+    entry: 'tsr_clamp_measure',
+    sampled: 3,
+    formats: [HDR, HDR],
+    workgroupSize: 16,
+    compute: TSR_CLAMP_MEASURE_WGSL,
+    raster: TSR_MEASURE_FRAGMENT_WGSL,
+  },
+  // 2-stage half-fused compute resurrection AnnihilateMutually3x3 + MeasureRejection (24x24 ballot + LDS < 8 KB).
+  resurrectClampMeasure: {
+    entry: 'tsr_resurrect_clamp_measure',
+    sampled: 3,
+    formats: [HDR, HDR],
+    workgroupSize: 16,
+    compute: TSR_RESURRECT_CLAMP_MEASURE_WGSL,
+    raster: TSR_RESURRECT_MEASURE_FRAGMENT_WGSL,
+  },
   // UE AnnihilateMutually3x3 of the input and the resurrected guide (usf:764-767) with clampEnergy ballot.
   resurrectClamp: {
     entry: 'tsr_clamp',
@@ -201,6 +243,16 @@ const STAGES = {
     workgroupSize: 16,
     compute: TSR_REJECT_FUSED_WGSL,
     raster: TSR_REJECT_FRAGMENT_WGSL,
+  },
+  // Single-pass lightweight temporal shading rejection (opt-in tsrQuality: 'fast').
+  fastReject: {
+    entry: 'tsr_fast_reject',
+    sampled: 6,
+    formats: [TSR_ANALYSIS_FORMATS.guide, TSR_ANALYSIS_FORMATS.decision],
+    filtered: [2],
+    workgroupSize: 16,
+    compute: TSR_FAST_REJECT_WGSL,
+    raster: TSR_FAST_REJECT_FRAGMENT_WGSL,
   },
   spatial: {
     entry: 'tsr_spatial',
@@ -300,6 +352,7 @@ export function createTsrProgram(
   velocity = false,
   writeHalf = false,
   leanReconstruct = false,
+  shaderFloat16 = false,
 ): TsrProgram {
   const factory = frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
   if (factory === undefined) throw new Error('TSR requires the renderer shader module factory');
@@ -314,9 +367,12 @@ export function createTsrProgram(
     : emitHalf
       ? TSR_RECONSTRUCT_HALF_WGSL
       : descriptor.compute;
+  const rawCode =
+    stage === 'reconstruct' ? reconstructCode : (scene?.compute ?? descriptor.compute);
+  const useFloat16 = shaderFloat16 && frame.runtime.device.features.has('shader-f16');
   const shader = factory.createShaderModule({
-    label: entry,
-    code: stage === 'reconstruct' ? reconstructCode : (scene?.compute ?? descriptor.compute),
+    label: useFloat16 ? `${entry}.f16` : entry,
+    code: useFloat16 ? tsrFloat16Source(rawCode) : rawCode,
   });
   if (!shader.ok) throw shader.error;
   const storageStart = descriptor.sampled + 2;

@@ -110,6 +110,9 @@ export function registerRasterPipelinePreparation(
         viewClipping: frame.viewClippingLive,
         directionalShadowSimple: frame.input.directionalShadowSimple === true,
         leanLighting: frame.input.leanLighting === true,
+        ...(frame.input.standardLightingSpecialization === undefined
+          ? {}
+          : { standardLightingSpecialization: frame.input.standardLightingSpecialization }),
         ...(onPending === undefined ? {} : { onPending }),
       });
       return ready && hiddenReady;

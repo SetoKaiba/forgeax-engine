@@ -1785,8 +1785,8 @@ export class GpuDrivenProduction {
     const discardSignature = frame.viewClippingLive
       ? `|view-clipping${frame.input.camera.clipping?.caps === true ? '-caps' : ''}`
       : '';
-    // Both independent lighting facts are fixed into the projected pipelines.
-    const variantSignature = `${discardSignature}${input.directionalShadowSimple === true ? '|simple' : ''}${input.leanLighting === true ? '|lean' : ''}${input.forwardInlineSsr ? '|inline-ssr' : ''}`;
+    // Independent lighting facts are fixed into the projected pipelines.
+    const variantSignature = `${discardSignature}${input.directionalShadowSimple === true ? '|simple' : ''}${input.leanLighting === true ? '|lean' : ''}${input.standardLightingSpecialization !== undefined ? `|lit=${input.standardLightingSpecialization}` : ''}${input.forwardInlineSsr ? '|inline-ssr' : ''}`;
     const signature = `gpu:${getOpaqueResourceIdentity(graphIdentity.raw)}${variantSignature}`;
     const recordingSignature = `gpu:${getOpaqueResourceIdentity(graphIdentity.recording)}${variantSignature}`;
 
@@ -2326,6 +2326,9 @@ export class GpuDrivenProduction {
       visibleSurface: frame.input.visibleSurface !== undefined,
       directionalShadowSimple: frame.input.directionalShadowSimple === true,
       leanLighting: frame.input.leanLighting === true,
+      ...(frame.input.standardLightingSpecialization === undefined
+        ? {}
+        : { standardLightingSpecialization: frame.input.standardLightingSpecialization }),
       forwardInlineSsr: frame.input.forwardInlineSsr === true,
     };
   }

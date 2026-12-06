@@ -187,9 +187,10 @@ export interface GpuDrivenPrepareInput {
   readonly materialPipelinePreparationFactory?: MaterialPipelineFactory;
   /** Capsule-ready casters leave the directional cascades (Deferred lane only). */
   readonly capsuleShadowDirectional?: boolean;
-  /** One-cascade Vogel receiver: forward colour pipelines take the simple Standard variant. */
+  /** Plane-bias Vogel receiver (1..4 cascades): forward colour pipelines take the simple Standard variant. */
   readonly directionalShadowSimple?: boolean;
   readonly leanLighting?: boolean;
+  readonly standardLightingSpecialization?: number;
   readonly forwardInlineSsr?: boolean;
   /** Entity keys admitted by the persistent visibility facet for this view. */
   readonly activeEntityKeys?: ReadonlySet<number>;

@@ -2,15 +2,17 @@ import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { DirectionalShadowQuality } from '../components/directional-shadow-filter';
 import { type MeshChange, type MeshChanges, ShadowMeshReads } from '../device/mesh-changes';
 import { viewFeaturesOf } from '../features/view-feature-work';
-import type { ShadowViewInvalidationReason } from '../inspection-types';
+import type {
+  DirectionalShadowCacheInspection,
+  DirectionalShadowCacheInvalidationDetail,
+  ShadowViewInvalidationReason,
+} from '../inspection-types';
 import type { RenderResourceScope } from '../publication/resource-scope';
-import type { RenderableSnapshot } from '../render-system-extract';
+import type { MaterialSnapshot, RenderableSnapshot } from '../render-system-extract';
 import { CapturedSceneTransform } from '../scene/captured-transform';
 import { sparseRowsOf } from '../scene/frame-list';
-import {
-  type ShadowMaterialContent,
-  sameShadowMaterialFrames,
-} from '../scene/material-shadow-content';
+import type { MaterialFrame } from '../scene/material-dispatch';
+import { type ShadowMaterialContent, sameShadowMaterial } from '../scene/material-shadow-content';
 import type {
   PersistentShadowCasterProjection,
   ShadowPublicationSource,
@@ -21,6 +23,7 @@ import {
   captureDirectionalMatrices,
   currentDirectionalShadowPublication,
   directionalShadowSourceChanged,
+  sameDirectionalShadowMaterials,
 } from './directional-cascade-cadence';
 import type {
   DirectionalShadowCache,
@@ -74,6 +77,79 @@ export interface DirectionalShadowCacheDecision {
   readonly next: DirectionalShadowCache | null;
 }
 
+interface MutableDirectionalShadowCacheStats {
+  hits: number;
+  misses: number;
+  lastInvalidationDetail: DirectionalShadowCacheInvalidationDetail | undefined;
+}
+
+const directionalShadowCacheStats = new WeakMap<
+  RenderFrameState,
+  MutableDirectionalShadowCacheStats
+>();
+
+const EMPTY_CACHE_INSPECTION: DirectionalShadowCacheInspection = Object.freeze({
+  hits: 0,
+  misses: 0,
+});
+
+/** Cumulative directional shadow cache hit/miss counters and latest invalidation detail. */
+export function inspectDirectionalShadowCache(
+  frameState: RenderFrameState,
+): DirectionalShadowCacheInspection {
+  const stats = directionalShadowCacheStats.get(frameState);
+  if (stats === undefined) return EMPTY_CACHE_INSPECTION;
+  return Object.freeze({
+    hits: stats.hits,
+    misses: stats.misses,
+    ...(stats.lastInvalidationDetail === undefined
+      ? {}
+      : { lastInvalidationDetail: stats.lastInvalidationDetail }),
+  });
+}
+
+function recordCacheOutcome(
+  frameState: RenderFrameState,
+  invalidation: DirectionalShadowCacheInvalidationDetail | undefined,
+): void {
+  let stats = directionalShadowCacheStats.get(frameState);
+  if (stats === undefined) {
+    stats = { hits: 0, misses: 0, lastInvalidationDetail: undefined };
+    directionalShadowCacheStats.set(frameState, stats);
+  }
+  if (invalidation === undefined) {
+    stats.hits += 1;
+    return;
+  }
+  stats.misses += 1;
+  stats.lastInvalidationDetail = Object.freeze(invalidation);
+}
+
+function formatMaterialDetail(snapshot: MaterialSnapshot | undefined): string | undefined {
+  if (snapshot === undefined) return undefined;
+  return snapshot.materialHandle !== undefined
+    ? `${snapshot.materialShaderId}#${snapshot.materialHandle}`
+    : snapshot.materialShaderId;
+}
+
+function firstChangedShadowMaterialDetail(
+  previousMaterials: MaterialFrame | undefined,
+  nextMaterials: MaterialFrame | undefined,
+): string {
+  if (previousMaterials === undefined || nextMaterials === undefined)
+    return 'material-frame-missing';
+  if (previousMaterials === nextMaterials) return 'shadow-material-content';
+  let shadowDiff: string | undefined;
+  let anyDiff: string | undefined;
+  nextMaterials.changesSince(previousMaterials, (before, after) => {
+    if (shadowDiff !== undefined) return;
+    const label = formatMaterialDetail(after?.snapshot ?? before?.snapshot);
+    if (anyDiff === undefined && label !== undefined) anyDiff = label;
+    if (!sameShadowMaterial(before?.snapshot, after?.snapshot)) shadowDiff = label;
+  });
+  return shadowDiff ?? anyDiff ?? 'shadow-material-content';
+}
+
 function readWorldState(lease: RenderReadLease): DirectionalShadowWorldState {
   return {
     worldIdentity: lease.worldIdentity,
@@ -125,7 +201,8 @@ function sameCasterContent(
   sourceScope: RenderResourceScope,
   lease: RenderReadLease | undefined,
   casters: PersistentShadowCasterProjection | undefined,
-  publicationSource?: ShadowPublicationSource,
+  publicationSource: ShadowPublicationSource | undefined,
+  materialsMatch: boolean,
 ): boolean {
   const previous = cached.casterContent;
   if (
@@ -134,7 +211,7 @@ function sameCasterContent(
     previous.owner !== casters.content.owner ||
     previous.sceneRevision !== casters.content.sceneRevision ||
     previous.dispatchRevision !== casters.content.dispatchRevision ||
-    !sameShadowMaterialFrames(previous.materials, casters.content.materials) ||
+    !materialsMatch ||
     cached.sourceScope !== sourceScope
   )
     return false;
@@ -207,6 +284,115 @@ function sameDirectionalShadowQuality(
   );
 }
 
+function sameDirectionalShadowConfig(
+  cached: DirectionalShadowCache,
+  shadowMapSize: number,
+  cascadeCount: number,
+  quality: DirectionalShadowQuality,
+  pipelineHandle: number,
+  target: DirectionalShadowCache['depthTarget'],
+): boolean {
+  return (
+    cached.shadowMapSize === shadowMapSize &&
+    cached.cascadeCount === cascadeCount &&
+    sameDirectionalShadowQuality(cached.directionalShadowQuality, quality) &&
+    cached.pipelineHandle === pipelineHandle &&
+    target !== undefined &&
+    cached.depthTarget === target
+  );
+}
+
+interface DirectionalShadowMissContext {
+  readonly cached: DirectionalShadowCache | null;
+  readonly sourceScope: RenderResourceScope;
+  readonly lease: RenderReadLease | undefined;
+  readonly shadowMapSize: number;
+  readonly cascadeCount: number;
+  readonly quality: DirectionalShadowQuality;
+  readonly pipelineHandle: number;
+  readonly target: DirectionalShadowCache['depthTarget'];
+  readonly mesh: ShadowMeshInput;
+  readonly casters: PersistentShadowCasterProjection | undefined;
+  readonly publicationSource: ShadowPublicationSource | undefined;
+  readonly shadowMaterials: readonly ShadowMaterialContent[] | undefined;
+  readonly lodSelection: object | undefined;
+  readonly cadenceSource: Parameters<typeof directionalShadowSourceChanged>[1] | undefined;
+  readonly matrices: readonly Float32Array[];
+}
+
+function classifyDirectionalShadowMiss(
+  input: DirectionalShadowMissContext,
+): DirectionalShadowCacheInvalidationDetail | undefined {
+  const { cached, mesh, casters, cadenceSource } = input;
+  if (cached === null) return { reason: 'first-publication', cause: 'first-publication' };
+  if (
+    !sameDirectionalShadowConfig(
+      cached,
+      input.shadowMapSize,
+      input.cascadeCount,
+      input.quality,
+      input.pipelineHandle,
+      input.target,
+    )
+  )
+    return { reason: 'configuration-changed', cause: 'configuration' };
+  const prevMaterials = cached.casterContent?.materials;
+  const nextMaterials = casters?.content.materials;
+  const materialsMatch = sameDirectionalShadowMaterials(
+    prevMaterials,
+    nextMaterials,
+    cached.shadowMaterials,
+    input.shadowMaterials,
+  );
+  if (cadenceSource !== undefined) {
+    if (mesh.change !== 'quiet') return { reason: 'source-changed', cause: 'mesh' };
+    if (!materialsMatch)
+      return {
+        reason: 'source-changed',
+        cause: 'material',
+        detail: firstChangedShadowMaterialDetail(prevMaterials, nextMaterials),
+      };
+    if (!sameTerrainShadowContent(cached.casterContent, casters?.content))
+      return { reason: 'source-changed', cause: 'terrain' };
+    if (directionalShadowSourceChanged(cached, cadenceSource))
+      return { reason: 'source-changed', cause: 'source' };
+  }
+  if (!materialsMatch)
+    return {
+      reason: 'content-changed',
+      cause: 'material',
+      detail: firstChangedShadowMaterialDetail(prevMaterials, nextMaterials),
+    };
+  if (
+    mesh.change !== 'quiet' ||
+    cached.meshReads !== mesh.reads ||
+    cached.lodSelection !== input.lodSelection
+  )
+    return { reason: 'content-changed', cause: 'mesh' };
+  if (
+    cadenceSource === undefined &&
+    !sameTerrainShadowContent(cached.casterContent, casters?.content)
+  )
+    return { reason: 'content-changed', cause: 'terrain' };
+  if (
+    !(
+      sameWorldState(cached, input.sourceScope, input.lease) ||
+      sameCasterContent(
+        cached,
+        input.sourceScope,
+        input.lease,
+        casters,
+        input.publicationSource,
+        materialsMatch,
+      )
+    )
+  )
+    return { reason: 'content-changed', cause: 'world-state' };
+  if (input.matrices !== cached.lightViewProj)
+    return { reason: 'view-changed', cause: 'view-matrix' };
+  return undefined;
+}
+
 export function prepareDirectionalShadowCache(
   frameState: RenderFrameState,
   sourceScope: RenderResourceScope,
@@ -220,6 +406,7 @@ export function prepareDirectionalShadowCache(
 ): DirectionalShadowCacheDecision {
   const cascadeCount = lights.cascades?.cascadeCount;
   const lightViewProj = lights.cascades?.lightViewProj;
+  const quality = lights.cascades?.directionalShadowQuality;
   // GPU feature buffers can change without an ECS mesh mutation. Until a
   // producer provides a stable content revision, never reuse their shadow atlas.
   if (
@@ -227,6 +414,11 @@ export function prepareDirectionalShadowCache(
       plan.passes.some((pass) => pass.kind === 'shadow-caster'),
     )
   ) {
+    recordCacheOutcome(frameState, {
+      reason: 'feature-draws',
+      cause: 'source',
+      detail: 'feature-draws',
+    });
     return { miss: 'feature-draws', next: null };
   }
   if (
@@ -236,16 +428,20 @@ export function prepareDirectionalShadowCache(
     cascadeCount === undefined ||
     cascadeCount <= 0 ||
     lightViewProj === undefined ||
-    lights.cascades?.directionalShadowQuality === undefined ||
+    quality === undefined ||
     mesh === undefined ||
     !shadowMeshInputCurrent(mesh) ||
     mesh.reads.tokens.size === 0
   ) {
+    recordCacheOutcome(frameState, {
+      reason: 'uncached',
+      cause: 'configuration',
+      detail: 'uncached',
+    });
     return { miss: 'uncached', next: null };
   }
 
   const cached = frameState.directionalShadowCache;
-
   const hasReadLease = lease !== undefined;
   const publicationSource =
     lights.directionalCsmConfig?.staggerCascades === true
@@ -253,6 +449,11 @@ export function prepareDirectionalShadowCache(
       : undefined;
   if (!hasReadLease && publicationSource === undefined) {
     // No current source witness: avoid preparing a token that cannot be retained.
+    recordCacheOutcome(frameState, {
+      reason: 'uncached',
+      cause: 'configuration',
+      detail: 'uncached',
+    });
     return { miss: 'uncached', next: null };
   }
   const meshReads = mesh.reads;
@@ -274,50 +475,25 @@ export function prepareDirectionalShadowCache(
     graph.directionalShadowViewCount === 'current'
       ? frameState.shadowDepthLayers?.allocation('directional-shadow-depth')
       : graph.topologyKey;
-  const sourceChanged =
-    cached !== null &&
-    cadenceSource !== undefined &&
-    (mesh.change !== 'quiet' ||
-      directionalShadowSourceChanged(cached, cadenceSource) ||
-      !sameTerrainShadowContent(cached.casterContent, casters?.content));
-  const miss: ShadowViewInvalidationReason | undefined =
-    cached === null
-      ? 'first-publication'
-      : cached.shadowMapSize !== shadowMapSize ||
-          cached.cascadeCount !== cascadeCount ||
-          !sameDirectionalShadowQuality(
-            cached.directionalShadowQuality,
-            lights.cascades?.directionalShadowQuality,
-          ) ||
-          cached.pipelineHandle !== frameState.installedPipelineHandle ||
-          target === undefined ||
-          cached.depthTarget !== target
-        ? 'configuration-changed'
-        : sourceChanged
-          ? 'source-changed'
-          : !sameShadowMaterialFrames(
-                cached.casterContent?.materials,
-                casters?.content.materials,
-              ) ||
-              !(shadowMaterials === undefined
-                ? cached.shadowMaterials === undefined
-                : shadowMaterials.length === cached.shadowMaterials?.length &&
-                  shadowMaterials.every((content, index) =>
-                    content.same(cached.shadowMaterials?.[index]),
-                  )) ||
-              mesh.change !== 'quiet' ||
-              cached.meshReads !== meshReads ||
-              cached.lodSelection !== lodSelection ||
-              (cadenceSource === undefined &&
-                !sameTerrainShadowContent(cached.casterContent, casters?.content)) ||
-              !(
-                sameWorldState(cached, sourceScope, lease) ||
-                sameCasterContent(cached, sourceScope, lease, casters, publicationSource)
-              )
-            ? 'content-changed'
-            : matrices !== cached.lightViewProj
-              ? 'view-changed'
-              : undefined;
+  const invalidation = classifyDirectionalShadowMiss({
+    cached,
+    sourceScope,
+    lease,
+    shadowMapSize,
+    cascadeCount,
+    quality,
+    pipelineHandle: frameState.installedPipelineHandle,
+    target,
+    mesh,
+    casters,
+    publicationSource,
+    shadowMaterials,
+    lodSelection,
+    cadenceSource,
+    matrices,
+  });
+  recordCacheOutcome(frameState, invalidation);
+  const miss = invalidation?.reason;
   if (miss === undefined)
     return {
       miss: undefined,
@@ -341,7 +517,7 @@ export function prepareDirectionalShadowCache(
       depthTarget: target,
       shadowMapSize,
       cascadeCount,
-      directionalShadowQuality: lights.cascades?.directionalShadowQuality,
+      directionalShadowQuality: quality,
       lightViewProj: matrices,
       meshReads,
       meshEpoch: mesh.epoch,

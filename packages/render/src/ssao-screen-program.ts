@@ -20,7 +20,15 @@ export const SSAO_SCREEN_PROGRAMS = {
   setup: { entry: 'fs_ssao_setup', format: 'rgba16float', bindings: [14, 5, 4] },
   'setup-coarse': { entry: 'fs_ssao_setup_coarse', format: 'rgba16float', bindings: [14, 15] },
   'full-depth': { entry: 'fs_ssao_full_depth', format: 'r8unorm', bindings: [14, 5, 16] },
+  'half-depth': { entry: 'fs_ssao_half_depth', format: 'rgba16float', bindings: [14, 5, 16] },
+  'upsample-depth': { entry: 'fs_ssao_upsample_depth', format: 'r8unorm', bindings: [14, 5, 15] },
   'full-normal': { entry: 'fs_ssao_full_normal', format: 'r8unorm', bindings: [14, 5, 4, 16] },
+  'half-normal': { entry: 'fs_ssao_half_normal', format: 'rgba16float', bindings: [14, 5, 4, 16] },
+  'upsample-normal': {
+    entry: 'fs_ssao_upsample_normal',
+    format: 'r8unorm',
+    bindings: [14, 5, 4, 15],
+  },
   'full-normal-upsample': {
     entry: 'fs_ssao_full_normal_upsample',
     format: 'r8unorm',

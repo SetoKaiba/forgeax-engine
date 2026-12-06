@@ -86,8 +86,9 @@ fn tsr_clamp(
   let cx = i32(local.x) + 2;
   let cy = i32(local.y) + 2;
   let cIdx = u32(cy * 20 + cx);
-  let ownA = rcUnpack3(rcTileA[cIdx]);
-  let ownB = rcUnpack3(rcTileB[cIdx]);
+  let ownAPack = rcTileA[cIdx];
+  let ownBPack = rcTileB[cIdx];
+  let ownZPack = (ownAPack.y & 0xffffu) | (ownBPack.y << 16u);
   let r0 = rcStep1(cx, cy, minL, maxL);
   var r1 = RcPair(vec2<u32>(0u), vec2<u32>(0u));
   var rPos = vec2<i32>(0);
@@ -130,6 +131,9 @@ fn tsr_clamp(
   a = rcUnpack3(rcTileA[u32(y2 + x2)]); b = rcUnpack3(rcTileB[u32(y2 + x2)]);
   inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
 
+  let ownZ = unpack2x16float(ownZPack);
+  let ownA = vec3<f32>(unpack2x16float(ownAPack.x), ownZ.x);
+  let ownB = vec3<f32>(unpack2x16float(ownBPack.x), ownZ.y);
   let pixel = vec2<i32>(id.xy);
   let smcsDiff = dot(abs(ownA - ownB), vec3<f32>(1.0));
   textureStore(clampedInput, pixel, vec4<f32>(tsrFastClamp(ownA, inLo, inHi), 1.0));

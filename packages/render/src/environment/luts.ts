@@ -41,6 +41,7 @@ import {
   atmosphereVisibilityDirty,
   atmosphereVisibilityLayout,
   bindAtmosphereVisibility,
+  stageAtmosphereCloudVisibility,
 } from './visibility';
 
 export function requireAtmosphereShader<T>(
@@ -185,6 +186,11 @@ export function addAtmosphereRasterPass(
   });
 }
 
+export interface AtmosphereSkyLutOptions {
+  readonly variableSteps?: boolean | undefined;
+  readonly positionQuantizationM?: number | undefined;
+}
+
 /** Two-dimensional atmosphere tables share the optical kernels and generation owner. */
 export function addAtmosphereSkyLuts(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -193,6 +199,7 @@ export function addAtmosphereSkyLuts(
     readonly dirty: (frame: RenderPipelineFrame) => boolean;
   },
   visibility: AtmosphereVisibility = {},
+  skyOptions?: AtmosphereSkyLutOptions,
 ): Result<GraphAtmosphereTables, RenderGraphError> {
   return tryResult<GraphAtmosphereTables, RenderGraphError>((u) => {
     const view = u(importAtmosphereViewUniform(graph, 'atmosphere-sky-view-parameters'));
@@ -262,13 +269,19 @@ export function addAtmosphereSkyLuts(
             },
           ]),
     ];
+    const skyVariableSteps = skyOptions?.variableSteps === true;
+    const skyQuantizeM = skyOptions?.positionQuantizationM ?? 0;
     for (const stage of stages) {
       let submittedSkyKey: string | undefined;
       const parameters =
         stage.captured && captureInput !== undefined ? captureInput.parameters : view;
       const passName = AtmosphereRasterLutPass[stage.captured ? 'capture_sky_view' : stage.name];
+      const entry =
+        stage.name === 'sky_view' && !stage.captured && skyVariableSteps
+          ? 'atmosphere_sky_view_variable_fragment'
+          : `atmosphere_${stage.name}_fragment`;
       const writer = atmosphereRasterWriter(parameters, stage.inputs, {
-        entry: `atmosphere_${stage.name}_fragment`,
+        entry,
         format: 'rgba16float',
         sampler: stage.inputs.length > 0,
         visibility: stage.name === 'sky_view' ? stage.vis : undefined,
@@ -282,11 +295,12 @@ export function addAtmosphereSkyLuts(
               : stage.name === 'sky_view'
                 ? (frame) =>
                     atmosphereVisibilityDirty(frame, stage.vis) ||
-                    submittedSkyKey !== atmosphereViewKey(frame, 'sky')
+                    submittedSkyKey !== atmosphereViewKey(frame, 'sky', skyQuantizeM)
                 : atmosphereMediumDirty,
           afterDraw: (frame) => {
             if (stage.name === 'sky_view' && !stage.captured) {
-              const key = atmosphereViewKey(frame, 'sky');
+              const key = atmosphereViewKey(frame, 'sky', skyQuantizeM);
+              stageAtmosphereCloudVisibility(frame, stage.vis);
               stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
                 submittedSkyKey = key;
               });
@@ -434,8 +448,13 @@ function addAerialLutTargets(
   });
 }
 
-function atmosphereLutEntryPoint(name: keyof typeof AtmosphereLutPass, fast: boolean): string {
+function atmosphereLutEntryPoint(
+  name: keyof typeof AtmosphereLutPass,
+  fast: boolean,
+  skyViewVariableSteps = false,
+): string {
   if (name === 'aerial_perspective' && fast) return 'atmosphere_aerial_perspective_fast';
+  if (name === 'sky_view' && skyViewVariableSteps) return 'atmosphere_sky_view_variable';
   return `atmosphere_${name === 'capture_sky_view' ? 'sky_view' : name}`;
 }
 
@@ -525,6 +544,7 @@ export function addAtmosphereLuts(
   fastAerialPerspective = false,
   ue5 = false,
   realtimeSkyCapture = false,
+  skyOptions?: AtmosphereSkyLutOptions,
 ): Result<GraphAtmosphere, RenderGraphError> {
   return tryResult<GraphAtmosphere, RenderGraphError>((u) => {
     const {
@@ -583,6 +603,8 @@ export function addAtmosphereLuts(
         shared: false,
       },
     ];
+    const skyViewVariableSteps = skyOptions?.variableSteps === true;
+    const skyViewPositionQuantizationM = skyOptions?.positionQuantizationM ?? 0;
     for (const stage of stages) {
       if (stage.name === 'capture_sky_view' && captureSky === undefined) continue;
       u(
@@ -594,6 +616,7 @@ export function addAtmosphereLuts(
               captureParameters,
               captureDirty,
               visibility,
+              skyViewPositionQuantizationM,
             )
           : addAtmosphereComputeLut(graph, stage, {
               view,
@@ -604,6 +627,8 @@ export function addAtmosphereLuts(
               distantBuffer,
               fastAerialPerspective,
               ue5,
+              skyViewVariableSteps,
+              skyViewPositionQuantizationM,
             }),
       );
     }
@@ -653,6 +678,7 @@ function addUeAtmosphereRasterLut(
   captureParameters: GraphBuffer,
   captureDirty: (frame: RenderPipelineFrame) => boolean,
   visibility: AtmosphereVisibility,
+  skyViewPositionQuantizationM = 0,
 ) {
   const isCapture = stage.name === 'capture_sky_view';
   const skyStage = stage.name === 'sky_view';
@@ -676,7 +702,7 @@ function addUeAtmosphereRasterLut(
           captureMediumKey(frame),
           env.source.kind === 'atmosphere' ? env.source.atmosphere.multipleScattering : 0,
         ])
-      : atmosphereViewKey(frame, 'sky');
+      : atmosphereViewKey(frame, 'sky', skyViewPositionQuantizationM);
   };
   return addAtmosphereRasterPass(
     graph,
@@ -699,6 +725,7 @@ function addUeAtmosphereRasterLut(
         const identity = key(frame);
         const storage = atmosphereStorage(frame);
         if (stage.name === 'multiple_scattering') storage.ue5RecordedMediumEncoder = frame.encoder;
+        if (skyStage) stageAtmosphereCloudVisibility(frame, localVisibility);
         stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
           if (stage.name === 'multiple_scattering') storage.ue5SubmittedMedium = identity;
           if (skyStage) submittedSky = identity;
@@ -717,6 +744,8 @@ interface AtmosphereComputeInputs {
   readonly distantBuffer: GraphBuffer | undefined;
   readonly fastAerialPerspective: boolean;
   readonly ue5: boolean;
+  readonly skyViewVariableSteps: boolean;
+  readonly skyViewPositionQuantizationM: number;
 }
 
 function addAtmosphereComputeLut(
@@ -733,16 +762,18 @@ function addAtmosphereComputeLut(
     distantBuffer,
     fastAerialPerspective,
     ue5,
+    skyViewVariableSteps,
+    skyViewPositionQuantizationM,
   } = inputs;
   let state: { layout: BindGroupLayout; pipeline: ComputePipeline; sampler: Sampler } | undefined;
   let submittedViewKey: string | undefined;
   const volume = stage.name === 'aerial_perspective';
   const viewKey = (frame: RenderPipelineFrame) =>
-    atmosphereViewKey(frame, volume ? 'aerial' : 'sky');
+    atmosphereViewKey(frame, volume ? 'aerial' : 'sky', volume ? 0 : skyViewPositionQuantizationM);
   const extinctionOutput = volume ? extinctionView : undefined;
   const entryPoint = ue5
     ? `atmosphere_ue5_${stage.name === 'capture_sky_view' ? 'sky_view' : stage.name}`
-    : atmosphereLutEntryPoint(stage.name, fastAerialPerspective);
+    : atmosphereLutEntryPoint(stage.name, fastAerialPerspective, skyViewVariableSteps);
   const bufferTarget = stage.name === 'distant_sky_light' ? distantBuffer : undefined;
   const usesVisibility = !stage.shared;
   const localVisibility = stage.name === 'sky_view' || volume ? visibility : {};
@@ -794,6 +825,7 @@ function addAtmosphereComputeLut(
     }
     if (stage.name === 'sky_view' || stage.name === 'aerial_perspective') {
       const key = viewKey(frame);
+      stageAtmosphereCloudVisibility(frame, localVisibility);
       stageAtmospherePublish((frame as _InternalRenderPipelineContext).frameState, () => {
         submittedViewKey = key;
       });

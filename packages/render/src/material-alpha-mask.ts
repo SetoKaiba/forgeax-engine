@@ -27,6 +27,7 @@ const MASKED_IN_EARLY_PASS_ENTRIES: ReadonlySet<string | undefined> = new Set([
   'fs_main',
   'fs_opaque',
   'fs_forward_screen',
+  'fs_forward_sun_shadow',
 ]);
 
 /**

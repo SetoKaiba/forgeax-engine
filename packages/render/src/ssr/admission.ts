@@ -589,15 +589,49 @@ export function validateScreenSpaceReflection(
       minInclusive: true,
       max: 1,
       maxInclusive: true,
-    });
+    }) ??
+    (config.resolutionScale === undefined
+      ? undefined
+      : checkRange('resolutionScale', config.resolutionScale, {
+          min: 0,
+          minInclusive: false,
+          max: 1,
+          maxInclusive: true,
+        }));
   if (failure !== undefined) return err(failure);
   return ok(
     Object.freeze({
       maxDistance: config.maxDistance,
       thickness: config.thickness,
       maxRoughness: config.maxRoughness,
+      ...(config.resolutionScale === undefined ? {} : { resolutionScale: config.resolutionScale }),
     }),
   );
+}
+
+/** Compose camera-authored SSR resolutionScale with quality tier budgets. */
+export function resolveEffectiveSsrQuality(
+  quality: import('../quality').RenderQualityBudgets['ssr'] | undefined,
+  config: ScreenSpaceReflectionData | undefined,
+): import('../quality').RenderQualityBudgets['ssr'] | undefined {
+  const authorScale = config?.resolutionScale;
+  if (
+    authorScale === undefined ||
+    !Number.isFinite(authorScale) ||
+    authorScale <= 0 ||
+    authorScale >= 1
+  )
+    return quality;
+  const effectiveScale = Math.min(quality?.resolutionScale ?? 1, authorScale);
+  if (quality?.resolutionScale === effectiveScale) return quality;
+  return {
+    // Tier budgets type resolutionScale as 0.5 | 1; trace resources and ssr-trace.wgsl consume (0, 1].
+    resolutionScale: effectiveScale as 0.5 | 1,
+    hizIterations: quality?.hizIterations ?? 64,
+    linearIterations: quality?.linearIterations ?? 1024,
+    refineSteps: quality?.refineSteps ?? 5,
+    ...(quality?.quality === undefined ? {} : { quality: quality.quality }),
+  };
 }
 
 const SPATIAL_RECOVERY: Partial<Record<SsrSpatialUnavailableReason, string>> = {

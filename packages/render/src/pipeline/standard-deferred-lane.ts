@@ -35,6 +35,7 @@ import {
 } from '../render-pipeline';
 import type { ShadowDepthLayers } from '../shadow-depth-layers';
 import { ssaoUsesLighting } from '../ssao-config';
+import { resolveEffectiveSsrQuality } from '../ssr/admission';
 import { addSsrCompositionPass } from '../ssr/compose';
 import { addSsrSpatialPasses, type SsrSpatialGraphProjection } from '../ssr/graph';
 import { addSsrHitColor } from '../ssr/hit-color';
@@ -870,7 +871,7 @@ function addDeferredSsr(
   const hitColor = addSsrHitColor(context, targets.scene, copySize, 'ssr-scene-color');
   if (!hitColor.ok) return hitColor;
   const spatial = addSsrSpatialPasses(context.graph, {
-    quality: topology.standardProfile?.quality?.ssr,
+    quality: resolveEffectiveSsrQuality(topology.standardProfile?.quality?.ssr, ssr.config),
     admission: ssr,
     execution: topology.lane.compute ? 'compute' : 'fragment',
     width: copySize.width,

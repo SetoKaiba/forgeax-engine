@@ -2131,7 +2131,7 @@ it('issues changing ordinary frames and reads their allocation totals without ex
   }
 });
 
-it('visits each admitted surface row once with stationary and changing World poses', async () => {
+it('repeats the admitted SceneData walk across stationary and changing World poses without re-reading surface rows', async () => {
   const catalogs: SceneDataCatalog[] = [];
   const feature = sceneDataConsumer(
     () => {},
@@ -2150,7 +2150,7 @@ it('visits each admitted surface row once with stationary and changing World pos
         fixture.update();
         read.mockClear();
         await completeSceneDataFrame(fixture);
-        expect(read).toHaveBeenCalledTimes(1);
+        expect(read).not.toHaveBeenCalled();
         expect(catalogs.at(-1)?.inspect(SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA).status).toBe(
           'available',
         );

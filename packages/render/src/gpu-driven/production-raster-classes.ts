@@ -111,6 +111,7 @@ export interface RasterPipelineShape {
   readonly visibleSurface: boolean;
   readonly directionalShadowSimple?: boolean;
   readonly leanLighting?: boolean;
+  readonly standardLightingSpecialization?: number;
   readonly forwardInlineSsr?: boolean;
 }
 
@@ -130,6 +131,7 @@ export function rasterPipelineShapeKey(shape: RasterPipelineShape): string | und
     shape.topology,
     shape.directionalShadowSimple === true,
     shape.leanLighting === true,
+    shape.standardLightingSpecialization ?? -1,
     shape.forwardInlineSsr === true,
     shape.stripIndexFormat ?? '',
     shape.renderState ?? null,
@@ -250,6 +252,7 @@ function buildRasterPipeline(
     forwardColorPass,
     preparation ? shape.preparationFactory : undefined,
     shape.standardSurfaceDiscards,
+    forwardColorPass ? shape.standardLightingSpecialization : undefined,
   );
 }
 

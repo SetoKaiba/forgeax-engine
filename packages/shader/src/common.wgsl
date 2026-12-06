@@ -475,6 +475,16 @@ fn view_atmosphere_light_direction(v: View) -> vec3<f32> {
 // clears only its own layer and cached cascades keep their depth.
 @group(0) @binding(3) var shadowMap       : texture_depth_2d_array;
 @group(0) @binding(4) var shadowSampler   : sampler_comparison;
+#if STORAGE_BUFFER_AVAILABLE == true
+// Non-filtering clamp sampler for quad-snapped raw-depth textureGather on shadowMap.
+@group(0) @binding(26) var shadowDepthSampler : sampler;
+#endif
+// Pipeline override for modifier-free lighting on programs that do not publish
+// a compile-time LEAN_LIGHTING variant axis (alpha-masked, skinned, custom Surface).
+@id(64024) override standardLeanLighting : bool = false;
+fn standardLeanLightingEnabled() -> bool {
+  return standardLeanLighting;
+}
 // feat-20260612-point-light-shadows-urp-hdrp M3 / T-M3-7 (plan-strategy §D-1 + §D-8):
 // Bindings 5 + 6 carry the cube_array shadow atlas + per-light shadow params
 // buffer. URP forward consumers (this file's `forgeax_view::common`) declare

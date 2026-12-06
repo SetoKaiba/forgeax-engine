@@ -395,7 +395,7 @@ it('feeds native Grade from the accumulated Bloom image without a full-resolutio
 it.each([
   false,
   true,
-])('packs only RGB Bloom raster filters (compute reduction=%s)', async (computeBloom) => {
+])('uses packed raster or shared-memory compute Bloom filters (compute=%s)', async (computeBloom) => {
   const extents = { width: 1280, height: 720 };
   const measuredBytes = [];
   for (const packedBloom of [false, true]) {
@@ -407,13 +407,18 @@ it.each([
       const bloom = inspectStandardBloomGraph(info);
       expect(bloom.status).toBe('valid');
       measuredBytes.push(bloom.targetBytes);
+      if (computeBloom) {
+        expect(bloom.passCount).toBe(3);
+        expect(info.passes.find((pass) => pass.name === 'bloom-filter')?.kind).toBe('compute');
+        expect(info.passes.some((pass) => pass.name === 'bloom-horizontal-0')).toBe(false);
+      }
       for (const resource of info.resources.filter(({ label }) => label.startsWith('bloom-'))) {
         const filter = /^bloom-(horizontal|vertical)-/.test(resource.label);
         expect(resource.descriptor).toMatchObject({
-          format: packedBloom && filter ? 'rg11b10ufloat' : 'rgba16float',
+          format: !computeBloom && packedBloom && filter ? 'rg11b10ufloat' : 'rgba16float',
         });
         if (filter) {
-          expect(resource.derivedUsage).toBe(0x10 | 0x04);
+          expect(resource.derivedUsage).toBe(computeBloom ? 0x08 | 0x04 : 0x10 | 0x04);
         }
       }
       expect(info.resources.find(({ label }) => label === 'scene')?.descriptor).toMatchObject({
@@ -427,12 +432,13 @@ it.each([
       f.scope.dispose();
     }
   }
-  // Four fewer physical bytes per texel across two filter levels at each scale.
+  // Four fewer physical bytes per texel across two raster filter levels at each scale;
+  // compute Bloom retains rgba16float storage textures so all 10 filter passes fuse into one.
   const texels = [1, 2, 3, 4, 5].reduce(
     (sum, lod) => sum + Math.ceil(extents.width / 2 ** lod) * Math.ceil(extents.height / 2 ** lod),
     0,
   );
-  expect((measuredBytes[0] ?? 0) - (measuredBytes[1] ?? 0)).toBe(texels * 8);
+  expect((measuredBytes[0] ?? 0) - (measuredBytes[1] ?? 0)).toBe(computeBloom ? 0 : texels * 8);
 });
 
 it.each([

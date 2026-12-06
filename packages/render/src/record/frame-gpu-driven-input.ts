@@ -51,6 +51,8 @@ export interface FrameGpuDrivenSources {
   readonly onSourceSceneIndexDemand?: (() => void) | undefined;
   /** `leanLightingFrame` of this view, staged with the frame's environment and cloud layer. */
   readonly leanLighting?: boolean;
+  /** Packed forward lighting override specialization (filter + latched lights + lean). */
+  readonly standardLightingSpecialization?: number;
 }
 
 /** Resident inputs shared by GPU preparation and the recording that consumes it. */
@@ -184,6 +186,7 @@ export function buildFrameGpuDrivenInput(
     directionalShadowSimple(sources.lights),
     sources.leanLighting === true,
     directSurface,
+    sources.standardLightingSpecialization,
   );
 
   const ssr =

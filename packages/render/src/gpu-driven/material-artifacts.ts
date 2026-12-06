@@ -9,6 +9,7 @@ import type { MaterialResource } from '../material-resource';
 import { rasterColorFormat, standardSurfaceDiscardMask } from '../material-stage-constants';
 import { SKIN_UNCOVERED_GBUFFER_ENTRY } from '../pbr-pipeline';
 import { PREDEPTH_FRAGMENT_ENTRY, predepthCoversMaterial } from '../predepth-coverage';
+import { standardLightingSpecializationForPass } from '../record/directional-shadow-simple';
 import { captureDispatchOverlays, type DispatchOverlays } from '../record/dispatch-overlays';
 import type { DrawRows, ValidatedRenderable } from '../record/frame-snapshot';
 import {
@@ -1144,6 +1145,7 @@ export function prepareHiddenGpuDrivenPipelines(input: {
   readonly visibleSurface: boolean;
   readonly directionalShadowSimple?: boolean;
   readonly leanLighting?: boolean;
+  readonly standardLightingSpecialization?: number;
   readonly forwardInlineSsr?: boolean;
   /** The recording view carries camera clipping planes; absent keeps them off. */
   readonly viewClipping?: boolean;
@@ -1247,6 +1249,10 @@ export function prepareHiddenGpuDrivenPipelines(input: {
         standardSurfaceDiscards: standardSurfaceDiscardMask(
           lodCoverageMayFade({ prepared, ...(draw.lod === undefined ? {} : { lod: draw.lod }) }),
           input.viewClipping === true,
+        ),
+        standardLightingSpecialization: standardLightingSpecializationForPass(
+          forwardColorPass,
+          input.standardLightingSpecialization,
         ),
         forwardColorPass,
       });

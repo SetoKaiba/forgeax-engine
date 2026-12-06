@@ -248,7 +248,7 @@ function selectedPresentationSource(
   if (state === undefined) return 'world';
   if (state.prepared === state.version) return state.active.has(entity) ? 'presentation' : 'world';
   if (
-    state.history.size === 0 &&
+    !world.hasComponent(entity, Transform) &&
     !(interpolates ?? world.hasComponent(entity, TransformInterpolation))
   )
     return 'world';

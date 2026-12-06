@@ -6,8 +6,8 @@ import { RenderScene } from '../scene/render-scene';
 import { receiptRow, receiptSelection } from './gpu-draw-selection-fixture';
 
 it.each([
-  ['forgeax::default-standard-pbr', 'rigid', undefined, false],
-  ['forgeax::default-standard-pbr', 'rigid', [1], false],
+  ['forgeax::default-standard-pbr', 'rigid', undefined, true],
+  ['forgeax::default-standard-pbr', 'rigid', [1], true],
   ['forgeax::default-standard-pbr', 'rigid', [1, 0.5], true],
   ['forgeax::default-standard-pbr', 'skin', [1, 0.5], false],
   ['game::custom', 'rigid', [1, 0.5], false],

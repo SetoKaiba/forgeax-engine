@@ -17,6 +17,7 @@ import {
 } from '@forgeax/engine-shader';
 import { postProcessShaderModuleLabel } from '../fullscreen-post-process-pass';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
+import { deviceSupportsShaderFloat16, promoteSsaoWgslToFloat16 } from '../pipeline/shader-f16';
 import {
   cacheKeyOf,
   getOrBuildPipeline,
@@ -544,6 +545,7 @@ export function createSsaoScreenPrograms(
   provider: PipelineDeviceProvider,
   cache: PipelineCache,
   readModule: () => NonNullable<EngineShaderModules['ssao']>,
+  readF16Module?: () => ShaderModule | undefined,
 ): Required<Pick<PerPassResources, 'ssaoScreenPipeline' | 'gtaoScreenComputePipeline'>> {
   const screenPrograms = new Map<
     string,
@@ -552,8 +554,10 @@ export function createSsaoScreenPrograms(
   const ssaoScreenPipeline: NonNullable<PerPassResources['ssaoScreenPipeline']> = (
     stage,
     normalLayout,
+    shaderFloat16,
   ) => {
-    const key = `${stage}:${normalLayout ?? 'depth'}`;
+    const f16Module = shaderFloat16 === true ? readF16Module?.() : undefined;
+    const key = `${stage}:${normalLayout ?? 'depth'}${f16Module === undefined ? '' : ':f16'}`;
     return getOrInit(screenPrograms, key, () => {
       const spec = SSAO_SCREEN_PROGRAMS[stage];
       const layout = device
@@ -569,7 +573,7 @@ export function createSsaoScreenPrograms(
         1,
       );
       const constants = aoNormalConstants(normalLayout);
-      const module = readModule();
+      const module = f16Module ?? readModule();
       const pipeline = buildPipelineOrThrow(
         constants === undefined
           ? descriptor
@@ -719,6 +723,25 @@ export function createFullscreenPassResources(
     };
   }
   const ssao = moduleReader('ssao', 'hdrp-ssao');
+  let ssaoF16Module: ShaderModule | null | undefined;
+  const ssaoF16 =
+    ssao === undefined ||
+    compile === undefined ||
+    modules.ssaoSource === undefined ||
+    !deviceSupportsShaderFloat16(device)
+      ? undefined
+      : (): ShaderModule | undefined => {
+          if (ssaoF16Module !== undefined) return ssaoF16Module ?? undefined;
+          const source = modules.ssaoSource as string;
+          const promoted = promoteSsaoWgslToFloat16(source);
+          if (promoted === source) {
+            ssaoF16Module = null;
+            return undefined;
+          }
+          const compiled = compile(promoted, 'hdrp-ssao-f16');
+          ssaoF16Module = compiled;
+          return compiled;
+        };
   const prepareBloomModules =
     entries === undefined || compile === undefined
       ? undefined
@@ -750,6 +773,6 @@ export function createFullscreenPassResources(
       modules.skybox !== null,
     ),
     prepareBloomModules,
-    ...(ssao === undefined ? {} : createSsaoScreenPrograms(device, provider, cache, ssao)),
+    ...(ssao === undefined ? {} : createSsaoScreenPrograms(device, provider, cache, ssao, ssaoF16)),
   };
 }

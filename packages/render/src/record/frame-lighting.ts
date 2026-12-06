@@ -341,23 +341,28 @@ export function buildViewBindGroup(
     const pushTexture = (binding: number, texture: TextureView) => {
       if (slots === undefined || slots.has(binding)) keys.push(texture);
     };
-    pushTexture(3, directional);
-    keys.push(shadowSampler);
-    pushTexture(5, point);
-    keys.push(pipelineState.shadowParamsBuffer);
-    pushTexture(8, spot);
-    if (extendedLightingResources !== undefined) {
-      keys.push(extendedLightingResources.sampler, extendedLightingResources.cookieMatrixBuffer);
-      pushTexture(11, extendedLightingResources.iesProfileTextureView);
-      pushTexture(12, extendedLightingResources.cookieTextureView);
-      pushTexture(13, extendedLightingResources.ltcLambertTextureView);
-      pushTexture(14, extendedLightingResources.ltcGgxTextureView);
-    } else if (projectorAvailable) {
-      pushTexture(11, b11View);
-      keys.push(b12Sampler);
-    }
-    if (!lowLimitCloudBindings) pushTexture(16, cloudShadowView);
-    keys.push(pipelineState.viewLinearSampler ?? pipelineState.defaultSampler);
+    const pushLightingKeys = () => {
+      pushTexture(3, directional);
+      keys.push(shadowSampler);
+      pushTexture(5, point);
+      keys.push(pipelineState.shadowParamsBuffer);
+      if (internals.device.caps.storageBuffer)
+        keys.push(pipelineState.surfaceMediumDepthSampler ?? pipelineState.defaultSampler);
+      pushTexture(8, spot);
+      if (extendedLightingResources !== undefined) {
+        keys.push(extendedLightingResources.sampler, extendedLightingResources.cookieMatrixBuffer);
+        pushTexture(11, extendedLightingResources.iesProfileTextureView);
+        pushTexture(12, extendedLightingResources.cookieTextureView);
+        pushTexture(13, extendedLightingResources.ltcLambertTextureView);
+        pushTexture(14, extendedLightingResources.ltcGgxTextureView);
+      } else if (projectorAvailable) {
+        pushTexture(11, b11View);
+        keys.push(b12Sampler);
+      }
+      if (!lowLimitCloudBindings) pushTexture(16, cloudShadowView);
+      keys.push(pipelineState.viewLinearSampler ?? pipelineState.defaultSampler);
+    };
+    pushLightingKeys();
     return { keys, viewLayout };
   };
   const { keys, viewLayout } = captureViewBindingKey();

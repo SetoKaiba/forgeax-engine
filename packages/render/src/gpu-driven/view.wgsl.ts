@@ -331,10 +331,34 @@ fn batchLod(batchIndex: u32, level: u32) -> GpuSceneLod {
   );
 }
 
-fn batchLods(batchIndex: u32, count: u32) -> array<GpuSceneLod, ${LOD_ROW_CAPACITY}> {
-  var rows: array<GpuSceneLod, ${LOD_ROW_CAPACITY}>;
-  for (var level = 0u; level < count; level += 1u) { rows[level] = batchLod(batchIndex, level); }
-  return rows;
+fn batchLodIndexCount(batchIndex: u32, level: u32) -> u32 {
+  return batchWord(batchIndex, ${BATCH_HEADER_STRIDE / 4}u + level * ${LOD_ROW_STRIDE / 4}u);
+}
+
+fn batchLodScreenSize(batchIndex: u32, level: u32) -> f32 {
+  return bitcast<f32>(batchWord(batchIndex, ${BATCH_HEADER_STRIDE / 4}u + level * ${LOD_ROW_STRIDE / 4}u + 5u));
+}
+
+fn batchLodReadyBit(batchIndex: u32, level: u32) -> u32 {
+  let ready = batchWord(batchIndex, ${BATCH_HEADER_STRIDE / 4}u + level * ${LOD_ROW_STRIDE / 4}u + 7u);
+  return select(0u, 1u << level, ready != 0u);
+}
+
+fn batchLods(batchIndex: u32, count: u32) -> LodChainView {
+  let clamped = min(count, ${LOD_ROW_CAPACITY}u);
+  var lo = vec4<f32>(0.0);
+  var hi = vec4<f32>(0.0);
+  let hysteresis = bitcast<f32>(batchWord(batchIndex, ${BATCH_HEADER_STRIDE / 4}u + 6u));
+  var readyMask = 0u;
+  if (clamped > 0u) { lo.x = batchLodScreenSize(batchIndex, 0u); readyMask |= batchLodReadyBit(batchIndex, 0u); }
+  if (clamped > 1u) { lo.y = batchLodScreenSize(batchIndex, 1u); readyMask |= batchLodReadyBit(batchIndex, 1u); }
+  if (clamped > 2u) { lo.z = batchLodScreenSize(batchIndex, 2u); readyMask |= batchLodReadyBit(batchIndex, 2u); }
+  if (clamped > 3u) { lo.w = batchLodScreenSize(batchIndex, 3u); readyMask |= batchLodReadyBit(batchIndex, 3u); }
+  if (clamped > 4u) { hi.x = batchLodScreenSize(batchIndex, 4u); readyMask |= batchLodReadyBit(batchIndex, 4u); }
+  if (clamped > 5u) { hi.y = batchLodScreenSize(batchIndex, 5u); readyMask |= batchLodReadyBit(batchIndex, 5u); }
+  if (clamped > 6u) { hi.z = batchLodScreenSize(batchIndex, 6u); readyMask |= batchLodReadyBit(batchIndex, 6u); }
+  if (clamped > 7u) { hi.w = batchLodScreenSize(batchIndex, 7u); readyMask |= batchLodReadyBit(batchIndex, 7u); }
+  return LodChainView(lo, hi, hysteresis, readyMask);
 }
 
 fn counterIndex(batchIndex: u32) -> u32 { return batchIndex * ${COUNTER_WORDS}u; }
@@ -499,13 +523,13 @@ fn appendCandidate(
   lod: LodCrossfade,
 ) {
   let level = lod.level;
-  var work = batchLod(candidate.batchIndex, level).indexCount;
-  if (lod.paired) { work += batchLod(candidate.batchIndex, level + 1u).indexCount; }
+  var work = batchLodIndexCount(candidate.batchIndex, level);
+  if (lod.paired) { work += batchLodIndexCount(candidate.batchIndex, level + 1u); }
   atomicAdd(&counters[counterIndex(candidate.batchIndex) + ${GEOMETRY_WORK_COUNTER_OFFSET}u], work);
   // The no-LOD baseline counts each source once, even during dual coverage.
   atomicAdd(
     &counters[counterIndex(candidate.batchIndex) + ${ROOT_GEOMETRY_WORK_COUNTER_OFFSET}u],
-    batchLod(candidate.batchIndex, 0u).indexCount,
+    batchLodIndexCount(candidate.batchIndex, 0u),
   );
   atomicAdd(&counters[counterIndex(candidate.batchIndex)], 1u);
   // Visible item ABI: x = GPU Scene instance row, y = scene material row,

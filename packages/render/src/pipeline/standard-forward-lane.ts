@@ -12,7 +12,10 @@ import { isMultisampleAntialias, isTemporalAntialias } from '../components/camer
 import { GraphPassBindings } from '../compute-graph-state';
 import { addTypedDebugOverlayPass } from '../debug-draw-glue';
 import { addProjectedDecalChannels, type ProjectedDecalChannels } from '../decals/graph';
-import { addStandardAtmosphere } from '../environment/background';
+import {
+  addStandardAtmosphere,
+  type DeferredAtmosphereBackground,
+} from '../environment/background';
 import type { GraphEnvironment } from '../environment/ibl';
 import type { GraphAtmosphere } from '../environment/luts';
 import { MOTION_BLUR_FEATURE_IDENTITY } from '../features/motion-blur/motion-blur-feature';
@@ -39,6 +42,7 @@ import {
   type RenderPipelineTarget,
 } from '../render-pipeline';
 import { ssaoUsesLighting } from '../ssao-config';
+import { resolveEffectiveSsrQuality } from '../ssr/admission';
 import { addSsrCompositionPass } from '../ssr/compose';
 import { addSsrSpatialPasses } from '../ssr/graph';
 import { addSsrHitColor } from '../ssr/hit-color';
@@ -123,7 +127,11 @@ import {
   type StandardPostSurface,
 } from './standard-post';
 import { forwardDirectOutputActive, forwardPrepassDisabled } from './standard-profile';
-import { addScreenSsaoParameters, addStandardScreenSsao } from './standard-screen-ssao';
+import {
+  addScreenSsaoParameters,
+  addStandardScreenSsao,
+  ssaoHalfResolutionRequested,
+} from './standard-screen-ssao';
 import { addStandardTransparentPasses, type StandardMediumInputs } from './standard-transparency';
 import { type ReadViewHzb, viewHzb } from './standard-view-hzb';
 
@@ -639,7 +647,11 @@ function addForwardAoAndHzb(
   );
   if (!aoEnabled) return ok({ ao: undefined, hzb, hzbDepth });
   const receiver = topology.forwardDirectionalShadow;
-  if (receiver?.mode === 'screen' && receiver.ambientOcclusion) {
+  if (
+    receiver?.mode === 'screen' &&
+    receiver.ambientOcclusion &&
+    !ssaoHalfResolutionRequested(topology)
+  ) {
     const pyramid = hzb();
     if (!pyramid.ok) return pyramid;
     const parameters = addScreenSsaoParameters(context, topology, size, 0);
@@ -976,12 +988,15 @@ export function addForwardOpaqueStage(
   mainOptions: TypedScenePassOptions,
   cloud: StandardCloudPhase | undefined,
   atmosphere: GraphEnvironment['atmosphere'] | undefined,
+  deferredBackground?: DeferredAtmosphereBackground | undefined,
 ): Result<SingleLayerMediumMsaaPair | undefined, RenderPipelineBuildError> {
   const graph = context.graph;
   // Only scene color has a previous writer. Initialize the reflection MRTs
   // on their first opaque raster, including when it loads a sky background.
   if (mainOptions.colorTargets !== undefined && mainOptions.colorLoadOp === 'load')
     mainOptions = { ...mainOptions, colorLoadOp: ['load'], clearColor: [0, 0, 0, 0] };
+  else if (mainOptions.colorTargets !== undefined && mainOptions.colorLoadOp === 'clear')
+    mainOptions = { ...mainOptions, clearColor: [0, 0, 0, 0] };
   const waterInputs = context.getWaterMeshGraphAccesses?.() ?? [];
   if (waterInputs.length > 0) {
     const direct = stripDirectOpaqueOptions(mainOptions);
@@ -1000,6 +1015,13 @@ export function addForwardOpaqueStage(
   }
   const opaque = addTypedScenePass(graph, mainOptions);
   if (!opaque.ok) return opaque;
+  if (deferredBackground !== undefined) {
+    const sky = deferredBackground.addBackgroundPass(
+      scene.depth,
+      scene.msaa && scene.directOutput !== true ? scene.resolved : undefined,
+    );
+    if (!sky.ok) return sky;
+  }
   const opaquePair = addForwardMediumOpaquePair(graph, topology, scene);
   if (!opaquePair.ok) return opaquePair;
   const composite = addForwardCloudComposite(context, topology, scene, cloud, atmosphere);
@@ -1111,12 +1133,14 @@ function forwardMainPassOptions(
   reflectionSurface: RenderPipelineTarget | undefined,
   fragmentEntryPoint: string | undefined,
   perPixelSolar: boolean,
+  deferredAtmosphereBackground = false,
 ): TypedScenePassOptions {
   return {
     environment,
     name: 'main',
     standardOpaqueRows: true,
-    colorStoreOp: scene.msaa ? 'auto' : 'store',
+    colorStoreOp:
+      deferredAtmosphereBackground && scene.msaa ? 'store' : scene.msaa ? 'auto' : 'store',
     ...(fragmentEntryPoint === undefined ? {} : { fragmentEntryPoint }),
     ...(isForwardShadowColorEntry(fragmentEntryPoint)
       ? { atmosphereReads: perPixelSolar ? 'solar' : 'none' }
@@ -1133,10 +1157,12 @@ function forwardMainPassOptions(
           ],
         }),
     depth: scene.depth,
-    ...(scene.msaa && scene.directOutput !== true ? { resolve: scene.resolved } : {}),
+    ...(scene.msaa && scene.directOutput !== true && !deferredAtmosphereBackground
+      ? { resolve: scene.resolved }
+      : {}),
     ...receiver,
     selector: FORWARD_PASS_SELECTOR,
-    colorLoadOp: 'load',
+    colorLoadOp: deferredAtmosphereBackground ? 'clear' : 'load',
     // Opaque, transmission and ordinary transparency are separate queue
     // segments. Keeping the opaque filter unconditional prevents an
     // ordinary transparent material from being drawn before the cloud pass.
@@ -1464,6 +1490,7 @@ export function buildStandardForwardLane(
     scene.color,
     { directional: shadows.value.directional?.view, cloud: cloud.value.shadow?.view },
     clusterBuffers.value,
+    { deferBackground: true },
   );
   if (!atmosphere.ok) return atmosphere;
   const gpuDriven = projectForwardGpuDriven(
@@ -1528,6 +1555,7 @@ export function buildStandardForwardLane(
     return receiver;
   };
   const receiver = createForwardReceiverInputs();
+  const deferredAtmosphereBackground = atmosphere.value?.deferredBackground !== undefined;
   const allOpaqueOptions = forwardMainPassOptions(
     scene,
     atmosphere.value,
@@ -1538,6 +1566,7 @@ export function buildStandardForwardLane(
     reflectionSurface?.attachment,
     colorEntry,
     topology.perPixelAtmosphereTransmittance !== false,
+    deferredAtmosphereBackground,
   );
   const resolveForwardOpaqueOptions = () => {
     const opaqueOptions =
@@ -1576,6 +1605,7 @@ export function buildStandardForwardLane(
       mainOptions,
       cloud.value,
       atmosphere.value?.atmosphere,
+      atmosphere.value?.deferredBackground,
     );
     if (!opaquePair.ok) return opaquePair;
     const waterRequested = topology.water === true;
@@ -1915,7 +1945,10 @@ function addForwardSsr(
       : ok(history);
   if (!hitColor.ok) return hitColor;
   const spatial = addSsrSpatialPasses(graph, {
-    quality: topology.standardProfile?.quality?.ssr,
+    quality: resolveEffectiveSsrQuality(
+      topology.standardProfile?.quality?.ssr,
+      topology.ssr.config,
+    ),
     admission: topology.ssr,
     execution,
     ...size,

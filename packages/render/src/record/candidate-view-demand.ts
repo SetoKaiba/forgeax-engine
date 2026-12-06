@@ -2,6 +2,7 @@ import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { standardBloomAdmitted } from '../bloom-admission';
 import { CAMERA_VIEW_DEFAULTS, cameraViewExtent } from '../components/camera-view';
 import type { MaterialResource } from '../material-resource';
+import { pbrShaderFloat16Active } from '../pbr-shader-f16';
 import { deriveCameraStandardConfiguration } from '../pipeline/camera-standard-profile';
 import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
 import type { MeshPipelinePreparation, RenderPublicationMetadata } from '../publication/contract';
@@ -14,7 +15,7 @@ import { MaterialFrame } from '../scene/material-dispatch';
 import { projectedProbeCount } from '../scene/probe-blend';
 import { hasScreenAoPrograms, ssaoUsesLighting } from '../ssao-config';
 import { resolveViewSsrDependencies } from '../world/reflection-systems';
-import { renderLightsOf } from '../world/render-lights';
+import { renderLightsOf, type ViewLights } from '../world/render-lights';
 import { renderProbesOf } from '../world/render-probes';
 import {
   displayShortSideLimit,
@@ -33,6 +34,10 @@ import {
 } from '../world/ssr-admission-systems';
 import { recordContext } from '../world/view-record-context';
 import type { ViewSettlementOwner } from '../world/view-settlement';
+import {
+  type ForwardLightingDemandSnapshot,
+  peekForwardLightingDemand,
+} from './directional-shadow-simple';
 import type { GeometryPipelineRequestContext } from './geometry-pipeline-requests';
 import { ssrSceneInputs } from './main-pass';
 import { matchesRecordMode } from './material-pass-selection';
@@ -252,7 +257,7 @@ function readLightingDemand(
     reflectedAbi !== undefined,
   );
   if (lighting.lightingKind === 'clustered' && reflectedAbi === undefined) return undefined;
-  return { pipelineState, renderPath, forwardPrepass, directOutput, ssao, lighting };
+  return { pipelineState, profile, renderPath, forwardPrepass, directOutput, ssao, lighting };
 }
 
 function readReflectionDemand(
@@ -319,6 +324,29 @@ function readReflectionDemand(
   return admitSsrPipelineDemand(input, renderPath, sceneInputs);
 }
 
+function readCandidateForwardLighting(
+  owner: ViewSettlementOwner,
+  lights: ViewLights,
+  profile: { readonly shaderFloat16?: boolean | undefined },
+): ForwardLightingDemandSnapshot {
+  return peekForwardLightingDemand(
+    owner.frameState,
+    lights,
+    pbrShaderFloat16Active(profile, owner.internals.device),
+  );
+}
+
+function sameForwardLightingDemand(
+  a: ForwardLightingDemandSnapshot,
+  b: ForwardLightingDemandSnapshot,
+): boolean {
+  return (
+    a.directionalShadowSimple === b.directionalShadowSimple &&
+    a.leanLighting === b.leanLighting &&
+    a.standardLightingSpecialization === b.standardLightingSpecialization
+  );
+}
+
 function currentAcceptedScene(owner: ViewSettlementOwner, accepted: AcceptedViewDemandSource) {
   const retained = owner.scene.compositionRetainedScene();
   if (retained === undefined || !retained.isSourceCurrent()) return undefined;
@@ -352,7 +380,8 @@ export function readCandidateViewDemand(
   if (fitted === undefined) return undefined;
   const lightingDemand = readLightingDemand(owner, lights, camera);
   if (lightingDemand === undefined) return undefined;
-  const { pipelineState, renderPath, ssao, lighting } = lightingDemand;
+  const { pipelineState, profile, renderPath, ssao, lighting } = lightingDemand;
+  const forwardLighting = readCandidateForwardLighting(owner, fitted, profile);
   const ssr = readReflectionDemand(
     owner,
     accepted,
@@ -389,7 +418,11 @@ export function readCandidateViewDemand(
       renderLightsOf(world).borrowFittedViewLights(accepted.metadata.lights, view, camera) !==
         fitted ||
       !sameValue(acceptedCamera(owner, accepted, view), camera) ||
-      owner.reflectionProbes.pipelineFallbackReceipt() !== probeReceipt
+      owner.reflectionProbes.pipelineFallbackReceipt() !== probeReceipt ||
+      !sameForwardLightingDemand(
+        readCandidateForwardLighting(owner, fitted, profile),
+        forwardLighting,
+      )
     )
       return false;
     const current = scene.compositionRetainedScene();
@@ -401,6 +434,9 @@ export function readCandidateViewDemand(
       runtime: internals,
       pipelineState,
       lightingKind: lighting.lightingKind,
+      directionalShadowSimple: forwardLighting.directionalShadowSimple,
+      leanLighting: forwardLighting.leanLighting,
+      standardLightingSpecialization: forwardLighting.standardLightingSpecialization,
       clipping: camera.clipping,
       visibleSurface,
       capturedAtmosphere: false,

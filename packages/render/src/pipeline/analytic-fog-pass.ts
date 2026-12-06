@@ -314,6 +314,7 @@ export function addOpaqueFogPasses(
       input.color,
       depthSample.value,
       input.atmosphere,
+      input.depth,
     );
     if (!composed.ok) return composed;
   }

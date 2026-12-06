@@ -146,7 +146,8 @@ function fixture(count: number) {
       },
       prepared: {
         identity: {
-          material: 'forgeax::default-standard-pbr',
+          material:
+            batch.binding?.material === shared ? 'forgeax::default-standard-pbr' : 'game::custom',
           geometry: 'triangle',
           deformation: 'rigid',
         },

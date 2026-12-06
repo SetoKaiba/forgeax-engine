@@ -94,6 +94,9 @@ export function prepareTypedScenePipelineDemand(
       visibleSurface: context.visibleSurface,
       directionalShadowSimple: context.directionalShadowSimple === true,
       leanLighting: context.leanLighting === true,
+      ...(context.standardLightingSpecialization === undefined
+        ? {}
+        : { standardLightingSpecialization: context.standardLightingSpecialization }),
       forwardInlineSsr: context.forwardInlineSsr === true,
       // Keep the normal typed pass's explicit preparation contract.
       onSelected: (entry, index) => {

@@ -39,8 +39,10 @@ import {
   effectiveStandardSurfaceDiscards,
   materialAbiRasterConstants,
   materialVertexConstants,
+  projectFragmentEntrySpecializationConstants,
 } from '../material-stage-constants';
 import { isCanonicalStandardPbrMaterialShader, isStandardGBufferEntry } from '../pbr-pipeline';
+import { standardLightingSpecializationForPass } from '../record/directional-shadow-simple';
 import { INSTANCE_STORAGE_STRIDE_FLOATS, packInstanceStorageBuffer } from '../record/mesh-ssbo';
 import type { PipelineState, RenderSystemInternals } from '../record/render-context';
 import type { SkinTaskBinding } from '../record/skin-tasks';
@@ -444,17 +446,25 @@ function legacyFragmentState(
   constants: Record<string, number> | undefined,
   targets: readonly TextureFormat[],
   renderState: MaterialRenderState | undefined,
+  program?: MaterialShaderArtifact['program'],
 ): { fragment?: RenderPipelineFragmentState } {
   if (fragmentEntry === null) return {};
+  const entryPoint =
+    fragmentEntry === undefined || fragmentEntry === STANDARD_OPAQUE_FRAGMENT_ENTRY
+      ? 'fs_main'
+      : fragmentEntry;
+  const fragmentConstants = projectFragmentEntrySpecializationConstants(
+    program,
+    entryPoint,
+    targets[0],
+    constants,
+  );
   return {
     fragment: {
       module,
       // The fixed legacy module predates fs_opaque; fs_main is output-equivalent.
-      entryPoint:
-        fragmentEntry === undefined || fragmentEntry === STANDARD_OPAQUE_FRAGMENT_ENTRY
-          ? 'fs_main'
-          : fragmentEntry,
-      ...(constants === undefined ? {} : { constants }),
+      entryPoint,
+      ...(fragmentConstants === undefined ? {} : { constants: fragmentConstants }),
       targets: targets.map((targetFormat, index) =>
         materialColorTarget(targetFormat, renderState, index),
       ),
@@ -477,6 +487,8 @@ interface MaterialAbiRasterPipelineInput {
   readonly standardTextureMask?: number | undefined;
   /** Standard surface discard bits; applied only to modules declaring the override. */
   readonly standardSurfaceDiscards?: number | undefined;
+  /** Packed forward lighting override specialization. */
+  readonly standardLightingSpecialization?: number | undefined;
   readonly forwardColorPass: boolean;
 }
 
@@ -540,7 +552,15 @@ export function requestMaterialAbiRasterPipeline(
     artifact.vertexEntry,
     fragmentEntry,
     undefined,
-    materialAbiRasterConstants(input.standardTextureMask, surfaceDiscards),
+    materialAbiRasterConstants(
+      input.standardTextureMask,
+      surfaceDiscards,
+      undefined,
+      standardLightingSpecializationForPass(
+        input.forwardColorPass,
+        input.standardLightingSpecialization,
+      ),
+    ),
   );
 }
 
@@ -1797,6 +1817,7 @@ export class MaterialAbiRasterAdapter {
     forwardColorPass = false,
     preparationFactory?: MaterialPipelineFactory,
     standardSurfaceDiscards?: number,
+    standardLightingSpecialization?: number,
   ): Result<RenderPipeline, RhiError> {
     const pipelineRenderState = gpuDrivenReflectionFallbackRenderState({
       renderState,
@@ -1834,7 +1855,16 @@ export class MaterialAbiRasterAdapter {
       this.pipelineFactory === undefined
         ? undefined
         : effectiveStandardSurfaceDiscards(selectedArtifact, standardSurfaceDiscards);
-    const constants = materialAbiRasterConstants(standardTextureMask, surfaceDiscards);
+    const lightingSpecialization = standardLightingSpecializationForPass(
+      forwardColorPass,
+      standardLightingSpecialization,
+    );
+    const constants = materialAbiRasterConstants(
+      standardTextureMask,
+      surfaceDiscards,
+      undefined,
+      lightingSpecialization,
+    );
     const fragmentEntry = colorlessFragmentEntry(
       format === null,
       selectedArtifact.variantSet,
@@ -1846,7 +1876,7 @@ export class MaterialAbiRasterAdapter {
     );
     // Projection identity and shader UV count already determine the aliased
     // layout. Do not build a temporary GPU descriptor just to look up its PSO.
-    const key = `${String(format)}:${additionalColorFormats.join(',')}|${sampleCount}|${layoutProjection.arrayStride}|${topology}|${stripIndexFormat ?? ''}|${JSON.stringify(pipelineRenderState ?? null)}|${selectedArtifact.material}|${selectedArtifact.layoutIdentity}|${receipt.receiptIdentity}|${receipt.generation}|${selectedArtifact.variantSet ?? ''}|${materialArtifactProgramIdentity(selectedArtifact)}|${selectedArtifact.vertexEntry ?? receipt.sceneIndexEntry}|${legacyFragmentKey(fragmentEntry)}|${layoutProjection.digest}|uv${pipelineUvSetCount}|textures=${standardTextureMask ?? ''}|discards=${surfaceDiscards ?? ''}`;
+    const key = `${String(format)}:${additionalColorFormats.join(',')}|${sampleCount}|${layoutProjection.arrayStride}|${topology}|${stripIndexFormat ?? ''}|${JSON.stringify(pipelineRenderState ?? null)}|${selectedArtifact.material}|${selectedArtifact.layoutIdentity}|${receipt.receiptIdentity}|${receipt.generation}|${selectedArtifact.variantSet ?? ''}|${materialArtifactProgramIdentity(selectedArtifact)}|${selectedArtifact.vertexEntry ?? receipt.sceneIndexEntry}|${legacyFragmentKey(fragmentEntry)}|${layoutProjection.digest}|uv${pipelineUvSetCount}|textures=${standardTextureMask ?? ''}|discards=${surfaceDiscards ?? ''}|lit=${String(lightingSpecialization)}`;
     const sceneEntry = isVelocityRasterEntry(selectedArtifact.fragmentEntry)
       ? 'vs_temporal'
       : receipt.sceneIndexEntry;
@@ -1878,6 +1908,7 @@ export class MaterialAbiRasterAdapter {
           additionalColorFormats,
           standardTextureMask,
           ...(surfaceDiscards === undefined ? {} : { standardSurfaceDiscards: surfaceDiscards }),
+          standardLightingSpecialization: lightingSpecialization,
           forwardColorPass,
         },
       );
@@ -1946,6 +1977,7 @@ export class MaterialAbiRasterAdapter {
         constants,
         format === null ? [] : [format, ...additionalColorFormats],
         pipelineRenderState,
+        selectedArtifact.program,
       ),
       primitive: {
         topology,

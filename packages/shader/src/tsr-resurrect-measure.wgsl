@@ -162,7 +162,6 @@ fn tsr_resurrect_measure(
   if (flags != 0u) { atomicOr(&rrmAnyNeed, flags); }
   workgroupBarrier();
   if (lane == 0u) { rrmDoWork = atomicLoad(&rrmAnyNeed); }
-  workgroupBarrier();
   if (workgroupUniformLoad(&rrmDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);

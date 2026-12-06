@@ -46,17 +46,20 @@ fn tsrCatmull5Coords(uv: vec2<f32>, size: vec2<f32>) -> TsrCatmull5 {
 // UE 5.8.1 TSRUpdateHistory.usf:988-1052: 5-tap Stubbe Catmull-Rom with center-tap anti-ringing
 // fallback on negative overshoot, offset from center tap so uniform histories stay bit-exact.
 fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
-  let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
+  let c2f = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
   if (abs(k.w0) + abs(k.w1) + abs(k.w3) + abs(k.w4) < 1e-4) {
-    return max(c2, vec3<f32>(0.0));
+    return max(c2f, vec3<f32>(0.0));
   }
-  let c0 = textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb;
-  let c1 = textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb;
-  let c3 = textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb;
-  let c4 = textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb;
-  var result = c2 + (c0 - c2) * k.w0 + (c1 - c2) * k.w1 + (c3 - c2) * k.w3 + (c4 - c2) * k.w4;
+  let hi = vec3<f32>(TSR_MAX_10_BIT_FLOAT);
+  let c2 = tsrToH3(clamp(c2f, vec3<f32>(0.0), hi));
+  let c0 = tsrToH3(clamp(textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb, vec3<f32>(0.0), hi));
+  let c1 = tsrToH3(clamp(textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb, vec3<f32>(0.0), hi));
+  let c3 = tsrToH3(clamp(textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb, vec3<f32>(0.0), hi));
+  let c4 = tsrToH3(clamp(textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb, vec3<f32>(0.0), hi));
+  let resH = c2 + (c0 - c2) * tsrToH(k.w0) + (c1 - c2) * tsrToH(k.w1) + (c3 - c2) * tsrToH(k.w3) + (c4 - c2) * tsrToH(k.w4);
+  var result = vec3<f32>(resH);
   if (any(result < vec3<f32>(0.0))) {
-    result = max(c2, vec3<f32>(0.0));
+    result = max(c2f, vec3<f32>(0.0));
   }
   return result;
 }
@@ -109,31 +112,31 @@ fn tsrFilteredInput(dKO: vec2<f32>, sourcePixel: vec2<i32>, sceneSize: vec2<u32>
   // Tap 0: center (reused from nearest when kernelPixel == sourcePixel).
   var total = tsrSampleWeight(kernelFactor, -dKO, 0.005) * tsrHdrWeight4(center, exposure);
   var delta = vec3<f32>(0.0);
-  var low = center;
-  var high = center;
+  var low = tsrToH3(center);
+  var high = low;
   // Tap 1: horizontal neighbor toward O.
   let o1 = vec2<f32>(toward.x, 0.0);
   let s1 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o1), vec2<i32>(0), maxS), inputOrigin).rgb;
   let tw1 = tsrSampleWeight(kernelFactor, o1 - dKO, 0.005) * tsrHdrWeight4(s1, exposure);
-  low = min(low, s1); high = max(high, s1); delta += (s1 - center) * tw1; total += tw1;
+  let s1h = tsrToH3(s1); low = min(low, s1h); high = max(high, s1h); delta += (s1 - center) * tw1; total += tw1;
   // Tap 2: vertical neighbor toward O.
   let o2 = vec2<f32>(0.0, toward.y);
   let s2 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o2), vec2<i32>(0), maxS), inputOrigin).rgb;
   let tw2 = tsrSampleWeight(kernelFactor, o2 - dKO, 0.005) * tsrHdrWeight4(s2, exposure);
-  low = min(low, s2); high = max(high, s2); delta += (s2 - center) * tw2; total += tw2;
+  let s2h = tsrToH3(s2); low = min(low, s2h); high = max(high, s2h); delta += (s2 - center) * tw2; total += tw2;
   // Tap 3: first moved/opposite tap.
   let o3 = vec2<f32>(square.x * toward.x, saturate(square.x) * toward.y);
   let s3 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o3), vec2<i32>(0), maxS), inputOrigin).rgb;
   let tw3 = tsrSampleWeight(kernelFactor, o3 - dKO, 0.005) * tsrHdrWeight4(s3, exposure);
-  low = min(low, s3); high = max(high, s3); delta += (s3 - center) * tw3; total += tw3;
+  let s3h = tsrToH3(s3); low = min(low, s3h); high = max(high, s3h); delta += (s3 - center) * tw3; total += tw3;
   // Tap 4: second moved/opposite tap (skipped when duplicated onto corner).
   if (!duplicated) {
     let o4 = vec2<f32>(saturate(square.y) * toward.x, square.y * toward.y);
     let s4 = tsrCachedScene(clamp(sourcePixel + vec2<i32>(o4), vec2<i32>(0), maxS), inputOrigin).rgb;
     let tw4 = tsrSampleWeight(kernelFactor, o4 - dKO, 0.005) * tsrHdrWeight4(s4, exposure);
-    low = min(low, s4); high = max(high, s4); delta += (s4 - center) * tw4; total += tw4;
+    let s4h = tsrToH3(s4); low = min(low, s4h); high = max(high, s4h); delta += (s4 - center) * tw4; total += tw4;
   }
-  return TsrFilteredInput(center + delta / total, low, high);
+  return TsrFilteredInput(center + delta / total, vec3<f32>(low), vec3<f32>(high));
 }
 
 struct TsrReconstructionInput {
@@ -234,8 +237,13 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   else if (valid) { prevValidity = tsrHistoryValidity(previousMetadata, previousUv, sizeF); }
   // Spatial anti-aliasing (usf:1093-1107): O moves toward the edge side by the input pixel offset,
   // fully where history is off-screen or disoccluded and otherwise as history is rejected.
-  let aa = tsrLoadInputSpatial(inputPixel);
-  let aaOffset = tsrAaDecode(aa.xy);
+  var aaOffset = vec2<f32>(0.0);
+  var aaNoise = 0.0;
+  if (tsrDecisionSpatial(analysis.a)) {
+    let aa = tsrLoadInputSpatial(inputPixel);
+    aaOffset = tsrAaDecode(aa.xy);
+    aaNoise = aa.z;
+  }
   let aaLerp = select(1.0, saturate(1.0 - lfr*4.0), valid && !disoccluded);
   let sceneExtent = vec2<i32>(textureDimensions(scene));
   let outputPosition = currentUv*vec2<f32>(sceneExtent) + aaOffset*aaLerp;
@@ -256,9 +264,12 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   // refining; rejected or off-screen pixels keep a one-input-pixel kernel (usf:1160-1164).
   let kernelLerp = select(0.0, saturate(lfr*16.0 - 13.0)*refining, valid && !disoccluded);
   // Input noise softens the kernel where history is not accepted (usf:1158-1161).
-  let kernelCenter = select(tsrCachedScene(kernelPixel, inputOrigin).rgb, nearest.rgb, all(kernelPixel == sourcePixel));
+  var kernelCenter = nearest.rgb;
+  if (any(kernelPixel != sourcePixel)) {
+    kernelCenter = tsrCachedScene(kernelPixel, inputOrigin).rgb;
+  }
   let filtered = tsrFilteredInput(dKO, kernelPixel, textureDimensions(scene), inputOrigin,
-    mix(1.0 - 0.5*aa.z, inputToHistory, kernelLerp), exposure, kernelCenter);
+    mix(1.0 - 0.5*aaNoise, inputToHistory, kernelLerp), exposure, kernelCenter);
   let current = filtered.color;
   let currentWeight = tsrSampleWeight(mix(1.0, inputToHistory, kernelLerp), dKO, 0.0)*h;
   var prevWeight = min(select(coarseCurrent, currentWeight, currentWeight > 0.0)*tsrPrevWeightMultiplier(blendFactor), clampedPrev);

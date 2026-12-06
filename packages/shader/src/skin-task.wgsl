@@ -84,8 +84,32 @@ fn skinTaskJoint(descriptor: vec4<u32>, index: u32, previous: bool) -> mat4x4<f3
 }
 
 fn skinTaskBlend(descriptor: vec4<u32>, indices: vec4<u32>, weights: vec4<f32>, previous: bool) -> mat4x4<f32> {
-  return skinTaskJoint(descriptor, indices.x, previous) * weights.x +
-    skinTaskJoint(descriptor, indices.y, previous) * weights.y +
-    skinTaskJoint(descriptor, indices.z, previous) * weights.z +
-    skinTaskJoint(descriptor, indices.w, previous) * weights.w;
+  var blended = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+  if (weights.x > 0.0) { blended = blended + skinTaskJoint(descriptor, indices.x, previous) * weights.x; }
+  if (weights.y > 0.0) { blended = blended + skinTaskJoint(descriptor, indices.y, previous) * weights.y; }
+  if (weights.z > 0.0) { blended = blended + skinTaskJoint(descriptor, indices.z, previous) * weights.z; }
+  if (weights.w > 0.0) { blended = blended + skinTaskJoint(descriptor, indices.w, previous) * weights.w; }
+  return blended;
+}
+
+// Sequential position-only skin blend keeps one joint matrix live at a time and
+// skips zero-weight slots so depth/velocity passes avoid spilling blended 4x4s.
+fn skinTaskBlendPosition(
+  descriptor: vec4<u32>,
+  indices: vec4<u32>,
+  weights: vec4<f32>,
+  previous: bool,
+  position: vec3<f32>,
+  meshTranslation: vec3<f32>,
+) -> vec4<f32> {
+  let local = vec4<f32>(position, 1.0);
+  var blended = vec4<f32>(0.0);
+  if (weights.x > 0.0) { blended = blended + (skinTaskJoint(descriptor, indices.x, previous) * local) * weights.x; }
+  if (weights.y > 0.0) { blended = blended + (skinTaskJoint(descriptor, indices.y, previous) * local) * weights.y; }
+  if (weights.z > 0.0) { blended = blended + (skinTaskJoint(descriptor, indices.z, previous) * local) * weights.z; }
+  if (weights.w > 0.0) { blended = blended + (skinTaskJoint(descriptor, indices.w, previous) * local) * weights.w; }
+  if ((descriptor.w & 4u) != 0u) {
+    return vec4<f32>(blended.xyz + (1.0 - blended.w) * meshTranslation, 1.0);
+  }
+  return blended;
 }

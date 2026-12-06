@@ -73,7 +73,12 @@ export function appendViewLightingEntries(
     bgView(3, inputs.directional),
     bgSamp(4, inputs.shadowSampler),
   );
-  if (inputs.storage) entries.push(bgView(5, inputs.point), bgBuf(6, state.shadowParamsBuffer));
+  if (inputs.storage)
+    entries.push(
+      bgView(5, inputs.point),
+      bgBuf(6, state.shadowParamsBuffer),
+      bgSamp(26, state.surfaceMediumDepthSampler ?? state.defaultSampler),
+    );
   entries.push(
     bgBuf(
       7,
@@ -121,6 +126,7 @@ export function shadowViewBindingKeys(state: PipelineState) {
     state.shadowAtlasFallbackTextureView,
     state.shadowParamsBuffer,
     state.shadowCasterCascadeBuffer,
+    state.surfaceMediumDepthSampler ?? state.defaultSampler,
   );
   if (resources !== undefined)
     keys.push(

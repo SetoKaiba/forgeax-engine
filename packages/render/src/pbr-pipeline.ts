@@ -523,7 +523,11 @@ export function buildPbrViewBglEntries(caps: PbrCaps): GPUBindGroupLayoutEntry[]
     bglTex(3, STAGE_VF, 'depth', '2d-array'),
     bglSamp(4, STAGE_F, 'comparison'),
     ...(caps.storageBuffer
-      ? [bglTex(5, STAGE_F, 'depth', 'cube-array'), bglBuf(6, STAGE_F, 'uniform')]
+      ? [
+          bglTex(5, STAGE_F, 'depth', 'cube-array'),
+          bglBuf(6, STAGE_F, 'uniform'),
+          bglSamp(26, STAGE_F, 'non-filtering'),
+        ]
       : []),
     bglBuf(7, STAGE_VF, 'uniform'),
     bglTex(8, STAGE_F, 'depth', '2d-array'),

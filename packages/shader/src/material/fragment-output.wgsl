@@ -17,11 +17,18 @@ fn applyFragmentOutput(color : vec4<f32>, control : vec4<f32>) -> vec4<f32> {
   return vec4<f32>(rgb, color.a);
 }
 
+// Pipeline specialization: false on HDR floating-point passes where fullscreen
+// tone mapping owns display encoding; true when writing directly to a display surface.
+@id(64021) override standardDirectOutputTonemap : bool = true;
+
 // View-owned direct output: tone-map and display-encode straight-alpha fragment
 // color when Standard Forward writes directly to the display surface.
 // Carried in `view.ssrParams = (exposure, whitePoint, 0, -flags)` with `flags >= 16`
 // when directOutput is active (SSR is disabled, so w < -0.5 never collides with SSR).
 fn applyViewFragmentOutput(color : vec4<f32>, viewOutput : vec4<f32>) -> vec4<f32> {
+  if (!standardDirectOutputTonemap) {
+    return color;
+  }
   if (!(viewOutput.w < -0.5)) {
     return color;
   }
@@ -37,6 +44,9 @@ fn applyViewFragmentOutput(color : vec4<f32>, viewOutput : vec4<f32>) -> vec4<f3
 
 // View-owned direct output for premultiplied-alpha writers (such as sprites).
 fn applyViewPremultipliedOutput(color : vec4<f32>, viewOutput : vec4<f32>) -> vec4<f32> {
+  if (!standardDirectOutputTonemap) {
+    return color;
+  }
   if (!(viewOutput.w < -0.5)) {
     return color;
   }

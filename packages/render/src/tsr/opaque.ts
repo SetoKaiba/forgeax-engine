@@ -65,7 +65,8 @@ export function addTsrOpaqueGuide(
   scene: RenderPipelineTarget,
   autoExposureState?: GraphBuffer,
 ) {
-  if (topology.camera.antialias !== 'tsr') return ok(undefined);
+  if (topology.camera.antialias !== 'tsr' || topology.standardProfile?.tsrQuality === 'fast')
+    return ok(undefined);
   const target = createRenderPipelineTarget(graph, 'tsr-opaque-guide', {
     format: TSR_ANALYSIS_FORMATS.opaque,
     size: renderInternalSize(topology),

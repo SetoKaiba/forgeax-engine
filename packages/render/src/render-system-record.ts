@@ -10,11 +10,15 @@ import { reportPendingRenderFeatureErrors } from './features/error-reporting';
 import { EMPTY_GPU_DRAW_SELECTION, type GpuDrawSelection } from './gpu-driven/draw-selection';
 import { definedProps } from './gpu-resource';
 import { materialUsesLitSceneInputs } from './pbr-pipeline';
+import { pbrShaderFloat16Active } from './pbr-shader-f16';
 import { hasForwardShadowCoverage } from './pipeline/forward-shadow-admission';
 import { discardStandardOutputStates } from './pipeline/standard-output/resources';
 import { DEFAULT_STANDARD_PROFILE } from './pipeline/standard-profile';
 import { type RenderResourceScope, renderTime } from './publication/resource-scope';
-import { leanLightingFrame } from './record/directional-shadow-simple';
+import {
+  latchForwardLightingSpecialization,
+  leanLightingFrame,
+} from './record/directional-shadow-simple';
 import { createDrawObservation } from './record/draw-observation';
 import {
   type CubeCaptureFrameInput,
@@ -551,6 +555,19 @@ export function stageRecordQueue(
         view.lights,
         frame.environment?.source.kind,
         cloudShadowProjectionFor(frame.cloudLayer),
+      ),
+      standardLightingSpecialization: latchForwardLightingSpecialization(
+        owner.frameState,
+        view.lights,
+        leanLightingFrame(
+          view.lights,
+          frame.environment?.source.kind,
+          cloudShadowProjectionFor(frame.cloudLayer),
+        ),
+        pbrShaderFloat16Active(
+          owner.frameState.cameraStandardProfile ?? owner.internals.standardProfile,
+          owner.internals.device,
+        ),
       ),
     });
   return { gpuDriven, records, sorted, captures };

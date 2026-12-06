@@ -206,6 +206,7 @@ export function gpuDrivenPrepareRequest(
   directionalShadowSimple = false,
   leanLighting = false,
   directSurface?: GpuDrivenPrepareInput['directSurface'],
+  standardLightingSpecialization?: number,
 ): GpuDrivenPrepareInput {
   const { scene } = frameGpuDriven;
   const { firstArtifact, firstSkinArtifact, materialArtifacts, shadowMaterialArtifacts } =
@@ -260,6 +261,7 @@ export function gpuDrivenPrepareRequest(
       materialPipelinePreparationFactory: internals.prepareMaterialShaderPipelineEntry,
       directionalShadowSimple: directionalShadowSimple || undefined,
       leanLighting: leanLighting || undefined,
+      standardLightingSpecialization,
       profilePhase,
     }),
   };

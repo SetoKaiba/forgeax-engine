@@ -16,6 +16,11 @@
 // native point loads where available and a portable comparison fallback.
 
 #import forgeax_view::common::{view, shadowMap, shadowSampler, shadowCasterCascade, directionalShadowCasterBias}
+#ifdef DIRECTIONAL_PCSS_AVAILABLE
+#if STORAGE_BUFFER_AVAILABLE == true
+#import forgeax_view::common::{shadowDepthSampler}
+#endif
+#endif
 #import forgeax_pbr::brdf::{DirectLobes, thinSurfaceTransmission, directLobesRadiance, halfVectorTerms, directLightingAlpha, sunDiscSpecularTerms, d_ggx, v_smith, standardOpaqueSpecularWithDv}
 #ifdef ANISOTROPY_AVAILABLE
 #import forgeax_pbr::anisotropy::{AnisotropicLobe, anisotropicDVisibility}
@@ -31,6 +36,12 @@
 // covers the PCF1/3/5 profiles -> {1,9,25} taps; the profile carrier selects
 // the runtime radius while keeping the receiver variant-free.
 const MAX_PCF_HALF : u32 = 2u;
+#ifndef DIRECTIONAL_SHADOW_SIMPLE
+// Active directional shadow filter specialization.
+// 0 = dynamic (reads view.directionalShadowFilter.x and view.splitPlanes[0].w);
+// 1..8 = plane-bias profile 1..8; 17..24 = constant-bias profile (16 + profile).
+@id(64020) override standardDirectionalShadowFilter : u32 = 0u;
+#endif
 
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
 const PCSS_MEDIUM_RAW_TAPS : u32 = 8u;
@@ -227,14 +238,34 @@ fn _directionalPointCompare(center: vec2<f32>, layer: i32, origin: vec2<f32>, de
 }
 
 fn _directionalPlaneCompare(uv: vec2<f32>, layer: i32, originUv: vec2<f32>, depth: f32, gradient: vec2<f32>, extent: vec2<f32>) -> f32 {
-  if (view.splitPlanes[0].w > 0.5) { return shadow_sample_compare(shadowMap, shadowSampler, uv, layer, depth); }
+#ifndef DIRECTIONAL_SHADOW_SIMPLE
+  if ((standardDirectionalShadowFilter == 0u || (standardDirectionalShadowFilter & 16u) != 0u) && view.splitPlanes[0].w > 0.5) {
+    return shadow_sample_compare(shadowMap, shadowSampler, uv, layer, depth);
+  }
+#endif
   let size = vec2<f32>(textureDimensions(shadowMap));
   let position = uv * size - vec2<f32>(0.5);
   let base = floor(position);
+#ifdef DIRECTIONAL_PCSS_AVAILABLE
+#if STORAGE_BUFFER_AVAILABLE == true
+  // Quad-snapped non-comparison textureGather replaces four textureLoad calls per tap.
+  let maxTexel = select(floor(size * extent - vec2<f32>(1.0)), size - vec2<f32>(1.0), all(extent == vec2<f32>(1.0)));
+  let gatherBase = clamp(base, vec2<f32>(0.0), max(maxTexel - vec2<f32>(1.0), vec2<f32>(0.0)));
+  let phase = clamp(position - gatherBase, vec2<f32>(0.0), vec2<f32>(1.0));
+  let stored = textureGather(shadowMap, shadowDepthSampler, (gatherBase + vec2<f32>(1.0)) / size, layer).wzxy;
+  let lo = gatherBase;
+  let hi = min(gatherBase + vec2<f32>(1.0), maxTexel);
+  let x = vec4<f32>(lo.x, hi.x, lo.x, hi.x) + vec4<f32>(0.5);
+  let y = vec4<f32>(lo.y, lo.y, hi.y, hi.y) + vec4<f32>(0.5);
+  let plane = gradient.x * (x - vec4<f32>(originUv.x * size.x)) + gradient.y * (y - vec4<f32>(originUv.y * size.y));
+  let reference = max(vec4<f32>(0.0), vec4<f32>(depth) + max(vec4<f32>(0.0), plane));
+  let lit = select(vec4<f32>(0.0), vec4<f32>(1.0), reference > stored);
+  let weights = vec4<f32>((1.0 - phase.x) * (1.0 - phase.y), phase.x * (1.0 - phase.y), (1.0 - phase.x) * phase.y, phase.x * phase.y);
+  return dot(lit, weights);
+#else
   let phase = fract(position);
   let lo = clamp(base, vec2<f32>(0.0), size * extent - vec2<f32>(1.0));
   let hi = clamp(base + vec2<f32>(1.0), vec2<f32>(0.0), size * extent - vec2<f32>(1.0));
-#ifdef DIRECTIONAL_PCSS_AVAILABLE
   // Expand the four point reads once and compute the plane references together.
   // This preserves bilinear coverage without nested per-fragment tap loops.
   let stored = vec4<f32>(
@@ -249,7 +280,11 @@ fn _directionalPlaneCompare(uv: vec2<f32>, layer: i32, originUv: vec2<f32>, dept
   let lit = select(vec4<f32>(0.0), vec4<f32>(1.0), reference > stored);
   let weights = vec4<f32>((1.0 - phase.x) * (1.0 - phase.y), phase.x * (1.0 - phase.y), (1.0 - phase.x) * phase.y, phase.x * phase.y);
   return dot(lit, weights);
+#endif
 #else
+  let phase = fract(position);
+  let lo = clamp(base, vec2<f32>(0.0), size * extent - vec2<f32>(1.0));
+  let hi = clamp(base + vec2<f32>(1.0), vec2<f32>(0.0), size * extent - vec2<f32>(1.0));
   let a = _directionalPointCompare((lo + vec2<f32>(0.5)) / size, layer, originUv, depth, gradient);
   let b = _directionalPointCompare((vec2<f32>(hi.x, lo.y) + vec2<f32>(0.5)) / size, layer, originUv, depth, gradient);
   let c = _directionalPointCompare((vec2<f32>(lo.x, hi.y) + vec2<f32>(0.5)) / size, layer, originUv, depth, gradient);
@@ -362,16 +397,24 @@ fn sampleDirectionalShadowClip(
   // use the bounded three-stage receiver below without a material or variant
   // axis; the carrier y/z lanes provide angular radius and penumbra limit.
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
-  // Source-level specialization: the frame has exactly one cascade, no cascade
-  // blend and the Vogel PCF profile. Every other profile (PCSS, kernel,
-  // variance, soft) is absent from the compiled fragment; a runtime branch or a
-  // pipeline override that never fires still costs registers in Metal codegen.
+  // Source-level specialization: the frame uses the plane-bias Vogel PCF profile
+  // across 1..4 cascades. Every other filter profile (PCSS, sized PCF, soft,
+  // constant-bias) is absent from the compiled fragment.
   let simpleDepth = currentDepth + _directionalReceiverDepthBias(layer, normal, l);
   let simpleGradient = _directionalReceiverPlaneGradient(layer, normal, l);
   let simpleRadius = texel * vec2<f32>(1.0, 1.0 / aspect) * max(1.0 + view.splitPlanes[2].w, 0.0);
   return _directionalVogel(uv, shadowLayer, simpleDepth, simpleGradient, pixel, viewportScale, simpleRadius);
 #else
-  let filterProfile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 8u);
+  let filterProfile = select(
+    clamp(u32(round(view.directionalShadowFilter.x)), 1u, 8u),
+    standardDirectionalShadowFilter & 15u,
+    standardDirectionalShadowFilter != 0u,
+  );
+  let constantBias = select(
+    view.splitPlanes[0].w > 0.5,
+    (standardDirectionalShadowFilter & 16u) != 0u,
+    standardDirectionalShadowFilter != 0u,
+  );
   let adjustedDepth = currentDepth + _directionalReceiverDepthBias(layer, normal, l);
   let planeGradient = _directionalReceiverPlaneGradient(layer, normal, l);
   #ifdef DIRECTIONAL_PCSS_AVAILABLE
@@ -382,13 +425,13 @@ fn sampleDirectionalShadowClip(
   }
   #endif
   let kernel = select(select(3u, 5u, filterProfile == 3u), 1u, filterProfile == 1u);
-  if (filterProfile == 7u && view.splitPlanes[0].w < 0.5) {
+  if (filterProfile == 7u && !constantBias) {
     return sampleDirectionalSoftPcf(uv, shadowLayer, adjustedDepth, planeGradient, viewportScale);
   }
   if (filterProfile == 7u) {
     return sample_shadow_2d_soft(shadowMap, shadowSampler, uv, shadowLayer, texel, adjustedDepth, viewportScale);
   }
-  if (filterProfile == 6u && view.splitPlanes[0].w < 0.5) {
+  if (filterProfile == 6u && !constantBias) {
     return _directionalVogel(uv, shadowLayer, adjustedDepth, planeGradient, pixel, viewportScale, texel * vec2<f32>(1.0, 1.0 / aspect) * max(1.0 + view.splitPlanes[2].w, 0.0));
   }
   if (filterProfile == 6u) {
@@ -396,7 +439,7 @@ fn sampleDirectionalShadowClip(
       texel * vec2<f32>(1.0, 1.0 / aspect) * max(1.0 + view.splitPlanes[2].w, 0.0), adjustedDepth, planeGradient, pixel, viewportScale);
   }
   if (kernel == 1u) {
-    if (view.splitPlanes[0].w > 0.5) {
+    if (constantBias) {
       return sample_shadow_2d_nearest(shadowMap, shadowSampler, uv, shadowLayer, adjustedDepth, viewportScale);
     }
     let lit = _directionalPlaneCompare(clamp(uv, tileLo, tileHi), shadowLayer, uv, adjustedDepth, planeGradient, viewportScale);
@@ -631,15 +674,11 @@ fn cascadeTransmissionVisibility(worldPos : vec3f, layer : u32, layerBase : u32,
 fn directionalTransmissionVisibility(worldPos : vec3f, viewDepth : f32, layerBase : u32, opacity : f32) -> f32 {
   let count = u32(view.cascadeCount);
   if (count == 0u || viewDepth > view.splitPlanes[max(count, 1u) - 1u].x) { return 1.0; }
-#ifdef DIRECTIONAL_SHADOW_SIMPLE
-  return cascadeTransmissionVisibility(worldPos, 0u, layerBase, opacity);
-#else
   let layer = pickCascadeLayer(viewDepth, count);
   let current = cascadeTransmissionVisibility(worldPos, layer, layerBase, opacity);
   let blend = directionalCascadeBlend(layer, count, viewDepth);
   if (blend <= 0.0) { return current; }
   return mix(current, cascadeTransmissionVisibility(worldPos, layer + 1u, layerBase, opacity), blend);
-#endif
 }
 
 fn evalDirectionalShadowFactorAtPixel(
@@ -666,10 +705,6 @@ fn evalDirectionalShadowFactorAtPixel(
   if (viewDepth > view.splitPlanes[count - 1u].x) {
     return 1.0;
   }
-#ifdef DIRECTIONAL_SHADOW_SIMPLE
-  let simpleShadow = _sampleShadowForCascade(worldPos + normal * view.normalBias, 0u, normal, l, layerBase, pixel);
-  return mix(1.0, simpleShadow, 1.0 - view.splitPlanes[1].w);
-#else
   let layer = pickCascadeLayer(viewDepth, count);
   // normalBias is a world-space distance, independent of cascade depth span.
   let receiverPosition = worldPos + normal * view.normalBias;
@@ -688,7 +723,6 @@ fn evalDirectionalShadowFactorAtPixel(
     }
   }
   return mix(1.0, shadow, 1.0 - view.splitPlanes[1].w);
-#endif
 }
 
 // Volume receivers are samples in a medium, not surfaces. They therefore use

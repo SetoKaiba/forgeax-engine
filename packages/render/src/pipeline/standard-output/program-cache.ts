@@ -115,6 +115,7 @@ export function getOrCreateOutputProgram<T extends StandardOutputProgram>(option
   readonly target: RenderPipelineTarget;
   readonly vertex: string;
   readonly fragment: string;
+  readonly constants?: Readonly<Record<string, number>> | undefined;
   readonly stageLayout?: BindGroupLayout | undefined;
   readonly bglLabel?: string | undefined;
   readonly layoutLabel?: string | undefined;
@@ -156,6 +157,7 @@ export function getOrCreateOutputProgram<T extends StandardOutputProgram>(option
     options.vertex,
     options.fragment,
     options.includeSampleCount ? target.sampleCount : undefined,
+    options.constants,
   );
   const program = {
     inputs,
@@ -186,13 +188,19 @@ export const outputPipeline = (
   vertex: string,
   fragment: string,
   sampleCount?: number,
+  constants?: Readonly<Record<string, number>>,
 ) =>
   device
     .createRenderPipeline({
       label,
       layout,
       vertex: { module, entryPoint: vertex, buffers: [] },
-      fragment: { module, entryPoint: fragment, targets: [{ format }] },
+      fragment: {
+        module,
+        entryPoint: fragment,
+        targets: [{ format }],
+        ...(constants === undefined ? {} : { constants }),
+      },
       primitive: { topology: 'triangle-list' },
       ...(sampleCount === undefined ? {} : { multisample: { count: sampleCount } }),
     })

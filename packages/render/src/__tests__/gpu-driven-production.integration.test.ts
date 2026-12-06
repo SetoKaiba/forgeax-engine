@@ -2774,7 +2774,7 @@ describe('GPU-driven production projection', () => {
     };
     expect(gpu.hasWork()).toBe(true);
     expect(gpu.hasWork('single-layer-medium')).toBe(false);
-    expect(gpu.hasWork('opaque', 'fs_temporal')).toBe(false);
+    expect(gpu.hasWork('opaque', 'fs_temporal')).toBe(true);
     let activeFrameResources = frameResources;
     const color = graph
       .createTexture('gpu-driven-production-color', {
