@@ -4,6 +4,7 @@
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { syncMirroredWorldTime } from '@forgeax/engine-ecs/internal';
 import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
@@ -17,6 +18,7 @@ import {
   DirectionalLight,
   Fog,
   FogModeValue,
+  Instances,
   LIGHT_FUNCTION_UV_MODE_VALUE,
   LightFunction,
   Materials,
@@ -44,8 +46,12 @@ import {
 } from '@forgeax/engine-render';
 import {
   decodeRenderPublication,
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformReceiverStore,
   installPublicationPrograms,
   type RenderPublication,
+  type StagedInstanceTransforms,
+  stagePublishedInstanceTransforms,
 } from '@forgeax/engine-render/internal';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
@@ -337,6 +343,9 @@ function syncPublishedCamera(
 interface MirroredRow {
   readonly entity: EntityHandle;
   readonly worldMatrix: Float32Array;
+  instances?:
+    | NonNullable<RenderPublication['templates'][number]['snapshot']['instances']>
+    | undefined;
 }
 
 function buildLightFunctionComponentEntry(
@@ -577,6 +586,42 @@ function spawnPublishedRectAreaLights(
   }
 }
 
+function buildPublishedAtmosphereData(
+  a: Extract<
+    NonNullable<RenderPublicationMetadata['environment']>['source'],
+    { kind: 'atmosphere' }
+  >['atmosphere'],
+): Record<string, unknown> {
+  return {
+    backgroundOnly: a.backgroundOnly,
+    planetRadius: a.planetRadius,
+    atmosphereHeight: a.atmosphereHeight,
+    rayleighScattering: [...a.rayleighScattering],
+    rayleighScaleHeight: a.rayleighScaleHeight,
+    mieScattering: a.mieScattering,
+    mieAbsorption: a.mieAbsorption,
+    mieScaleHeight: a.mieScaleHeight,
+    mieAnisotropy: a.mieAnisotropy,
+    absorption: [...a.absorption],
+    absorptionPeakHeight: a.absorptionPeakHeight,
+    absorptionHalfWidth: a.absorptionHalfWidth,
+    groundAlbedo: [...a.groundAlbedo],
+    multipleScattering: a.multipleScattering,
+    sunAngularRadius: a.sunAngularRadius,
+    aerialPerspectiveStart: a.aerialPerspectiveStart,
+    aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale,
+    ...(a.aerialPerspectiveShadows === false ? { aerialPerspectiveShadows: false } : {}),
+    ...(a.aerialPerspectiveFarShadowOnly === true ? { aerialPerspectiveFarShadowOnly: true } : {}),
+    ...(typeof a.skyCaptureMinAngleDeg === 'number' && a.skyCaptureMinAngleDeg > 0
+      ? { skyCaptureMinAngleDeg: a.skyCaptureMinAngleDeg }
+      : {}),
+    ...(typeof a.skyCaptureMaxDeferSeconds === 'number' && a.skyCaptureMaxDeferSeconds > 0
+      ? { skyCaptureMaxDeferSeconds: a.skyCaptureMaxDeferSeconds }
+      : {}),
+    ...(a.cullSunShadowBelowHorizon === true ? { cullSunShadowBelowHorizon: true } : {}),
+  };
+}
+
 function spawnPublishedEnvironment(
   world: World,
   metadata: RenderPublicationMetadata,
@@ -602,28 +647,9 @@ function spawnPublishedEnvironment(
   }
   const envSrc = metadata.environment?.source;
   if (envSrc?.kind === 'atmosphere') {
-    const a = envSrc.atmosphere;
     const spawned = world.spawn({
       component: Atmosphere,
-      data: {
-        backgroundOnly: a.backgroundOnly,
-        planetRadius: a.planetRadius,
-        atmosphereHeight: a.atmosphereHeight,
-        rayleighScattering: [...a.rayleighScattering],
-        rayleighScaleHeight: a.rayleighScaleHeight,
-        mieScattering: a.mieScattering,
-        mieAbsorption: a.mieAbsorption,
-        mieScaleHeight: a.mieScaleHeight,
-        mieAnisotropy: a.mieAnisotropy,
-        absorption: [...a.absorption],
-        absorptionPeakHeight: a.absorptionPeakHeight,
-        absorptionHalfWidth: a.absorptionHalfWidth,
-        groundAlbedo: [...a.groundAlbedo],
-        multipleScattering: a.multipleScattering,
-        sunAngularRadius: a.sunAngularRadius,
-        aerialPerspectiveStart: a.aerialPerspectiveStart,
-        aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale,
-      } as never,
+      data: buildPublishedAtmosphereData(envSrc.atmosphere) as never,
     });
     if (spawned.ok) out.push(spawned.value);
   }
@@ -687,6 +713,7 @@ export class KernelCompatPublicationReceiver {
   private readonly guidToSourceHandle = new Map<string, number>();
   private readonly publishedMaterials = new Map<number, AssetHandle>();
   private readonly entities = new Map<number, MirroredRow>();
+  private readonly instanceTransformStore = new InstanceTransformReceiverStore();
 
   constructor(shaderRegistry?: AssetRegistry['shaderRegistry']) {
     this.assets = new AssetRegistry(shaderRegistry === undefined ? {} : { shaderRegistry });
@@ -772,7 +799,51 @@ export class KernelCompatPublicationReceiver {
     return this.assets.read(direct).ok ? direct : undefined;
   }
 
-  private syncEntityRow(entityKey: number, tpl: RenderPublication['templates'][number]): void {
+  private resolveRowInstances(
+    entityKey: number,
+    tpl: RenderPublication['templates'][number],
+    existing: MirroredRow | undefined,
+    stagedTransforms: StagedInstanceTransforms | undefined,
+  ): RenderPublication['templates'][number]['snapshot']['instances'] {
+    const inst = tpl.snapshot.instances;
+    if (inst === undefined) return undefined;
+    const expectedFloats = inst.instanceCount * INSTANCE_TRANSFORM_FLOATS;
+    if (inst.transforms.length === expectedFloats) return inst;
+    if (inst.transforms.length !== 0) return inst;
+    const reconstructed = this.instanceTransformStore.reconstructForUpsert(
+      inst.instanceCount,
+      stagedTransforms?.byEntity.get(entityKey),
+      stagedTransforms?.floats,
+      existing?.instances,
+    );
+    return reconstructed === undefined ? inst : { ...inst, transforms: reconstructed };
+  }
+
+  private syncRowInstancesComponent(
+    entity: EntityHandle,
+    instances: RenderPublication['templates'][number]['snapshot']['instances'],
+  ): void {
+    if (instances !== undefined && instances.transforms.length >= 16) {
+      if (this.world.hasComponent(entity, Instances)) {
+        this.world.set(entity, Instances, { transforms: instances.transforms } as never);
+      } else {
+        this.world.addComponent(entity, {
+          component: Instances,
+          data: { transforms: instances.transforms } as never,
+        });
+      }
+      return;
+    }
+    if (this.world.hasComponent(entity, Instances)) {
+      this.world.removeComponent(entity, Instances);
+    }
+  }
+
+  private syncEntityRow(
+    entityKey: number,
+    tpl: RenderPublication['templates'][number],
+    stagedTransforms: StagedInstanceTransforms | undefined,
+  ): void {
     const meshHandle = this.resolveMeshHandle(tpl.snapshot.assetHandle);
     const localMaterials: AssetHandle[] = [];
     for (const id of tpl.snapshot.materials) {
@@ -780,13 +851,16 @@ export class KernelCompatPublicationReceiver {
       if (m !== undefined) localMaterials.push(m);
     }
     const existing = this.entities.get(entityKey);
+    const resolvedInstances = this.resolveRowInstances(entityKey, tpl, existing, stagedTransforms);
     if (existing !== undefined && this.world.hasComponent(existing.entity, Transform)) {
+      existing.instances = resolvedInstances;
       if (meshHandle !== undefined) {
         this.world.set(existing.entity, MeshFilter, { assetHandle: meshHandle } as never);
       }
       if (localMaterials.length > 0) {
         this.world.set(existing.entity, MeshRenderer, { materials: localMaterials } as never);
       }
+      this.syncRowInstancesComponent(existing.entity, resolvedInstances);
       return;
     }
     if (meshHandle === undefined || localMaterials.length === 0) return;
@@ -800,17 +874,24 @@ export class KernelCompatPublicationReceiver {
         : []),
     );
     if (spawned.ok) {
+      this.syncRowInstancesComponent(spawned.value, resolvedInstances);
       this.entities.set(entityKey, {
         entity: spawned.value,
         worldMatrix: new Float32Array(IDENTITY_MAT4),
+        instances: resolvedInstances,
       });
     }
   }
 
   private syncEntities(packet: RenderPublication): void {
+    const stagedTransforms =
+      packet.instanceTransforms === undefined
+        ? undefined
+        : stagePublishedInstanceTransforms(packet.instanceTransforms);
     if (packet.baseline) {
       for (const rec of this.entities.values()) this.world.despawn(rec.entity);
       this.entities.clear();
+      this.instanceTransformStore.clear();
     }
     for (let i = 0; i < packet.removed.length; i++) {
       const key = packet.removed[i];
@@ -820,13 +901,36 @@ export class KernelCompatPublicationReceiver {
         this.world.despawn(rec.entity);
         this.entities.delete(key);
       }
+      this.instanceTransformStore.delete(key);
     }
+    const upsertedKeys = new Set<number>();
     for (let i = 0; i + 1 < packet.upserts.length; i += 2) {
       const entityKey = packet.upserts[i];
       const tplIndex = packet.upserts[i + 1];
       if (entityKey === undefined || tplIndex === undefined) continue;
       const tpl = packet.templates[tplIndex];
-      if (tpl !== undefined) this.syncEntityRow(entityKey, tpl);
+      if (tpl !== undefined) {
+        upsertedKeys.add(entityKey);
+        this.instanceTransformStore.delete(entityKey);
+        this.syncEntityRow(entityKey, tpl, stagedTransforms);
+      }
+    }
+    if (stagedTransforms !== undefined) {
+      for (const [entityKey, entry] of stagedTransforms.byEntity) {
+        if (upsertedKeys.has(entityKey)) continue;
+        const rec = this.entities.get(entityKey);
+        if (rec?.instances === undefined || rec.instances.instanceCount !== entry.totalCount) {
+          continue;
+        }
+        const nextInstances = this.instanceTransformStore.applyDelta(
+          entityKey,
+          rec.instances,
+          entry,
+          stagedTransforms.floats,
+        );
+        rec.instances = nextInstances;
+        this.syncRowInstancesComponent(rec.entity, nextInstances);
+      }
     }
     for (let i = 0; i < packet.transformEntities.length; i++) {
       const entityKey = packet.transformEntities[i];
@@ -874,6 +978,9 @@ export class KernelCompatPublicationReceiver {
     this.lastPacket = packet;
     this.syncAssets(packet);
     this.syncEntities(packet);
+    if (packet.time !== undefined) {
+      syncMirroredWorldTime(this.world, packet.time);
+    }
     if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
       setLightFunctionAtlasSettings(this.world, packet.metadata.lightFunctionAtlasSettings);
     }
@@ -894,6 +1001,7 @@ export class KernelCompatPublicationReceiver {
     this.guidToSourceHandle.clear();
     this.publishedMaterials.clear();
     this.entities.clear();
+    this.instanceTransformStore.clear();
     this.lightEntities = [];
     this.acceptedMetadata = undefined;
     this.lastIdentity = undefined;

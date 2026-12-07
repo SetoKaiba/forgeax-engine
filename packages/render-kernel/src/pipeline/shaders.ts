@@ -13,8 +13,10 @@ import {
   KERNEL_WGSL_IBL_ENERGY_COMP,
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
+  type KernelShadowFilterSpec,
   kernelDebugLinesShader,
   kernelFxaaShader,
+  kernelIblEnergyCompWgsl,
   kernelPbrBindings,
   kernelPbrDirectLighting,
   kernelPbrLighting,
@@ -24,6 +26,7 @@ import {
   skinnedVertexLayout,
   standardVertexLayout,
 } from './shared-shaders.js';
+import type { KernelTonemapMode } from './types.js';
 
 export {
   WGSL_KERNEL_CONTACT_SHADOW_MASK,
@@ -44,8 +47,60 @@ export const KERNEL_VERTEX_LAYOUT_SKINNED = skinnedVertexLayout();
 
 export const KERNEL_VERTEX_LAYOUT_DEBUG_LINES = debugLineVertexLayout();
 
-const PBR_LIGHTING = kernelPbrLighting('textureSampleCompareLevel');
-const DIRECT_LIGHTING = kernelPbrDirectLighting(true, true, true);
+export interface KernelSceneShaderCaps {
+  readonly allowClipOrLodFade: boolean;
+  readonly singleCascade: boolean;
+  readonly allowPunctualLights: boolean;
+  readonly allowLocalShadows: boolean;
+  readonly allowRectLights: boolean;
+  readonly allowSourceExtents: boolean;
+  readonly allowContactShadow: boolean;
+  readonly allowFog: boolean;
+  readonly shadowFilterMode: KernelShadowFilterSpec;
+  readonly shaderFloat16: boolean;
+}
+
+export const DEFAULT_FULL_SCENE_SHADER_CAPS: KernelSceneShaderCaps = {
+  allowClipOrLodFade: true,
+  singleCascade: false,
+  allowPunctualLights: true,
+  allowLocalShadows: true,
+  allowRectLights: true,
+  allowSourceExtents: true,
+  allowContactShadow: true,
+  allowFog: true,
+  shadowFilterMode: 'all',
+  shaderFloat16: false,
+};
+
+export interface KernelStandardPbrSpec {
+  readonly skinned: boolean;
+  readonly unlit: boolean;
+  readonly allowDiscard: boolean;
+  readonly allowPhysicalExt: boolean;
+  /** Bitmask of bound standard textures: bit0=albedo, bit1=normal, bit2=mr, bit3=occ, bit4=emissive. */
+  readonly texMask: number;
+}
+
+function resolveSceneShaderCaps(caps?: Partial<KernelSceneShaderCaps>): KernelSceneShaderCaps {
+  if (caps === undefined) return DEFAULT_FULL_SCENE_SHADER_CAPS;
+  return {
+    allowClipOrLodFade:
+      caps.allowClipOrLodFade ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowClipOrLodFade,
+    singleCascade: caps.singleCascade ?? DEFAULT_FULL_SCENE_SHADER_CAPS.singleCascade,
+    allowPunctualLights:
+      caps.allowPunctualLights ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowPunctualLights,
+    allowLocalShadows: caps.allowLocalShadows ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowLocalShadows,
+    allowRectLights: caps.allowRectLights ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowRectLights,
+    allowSourceExtents:
+      caps.allowSourceExtents ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowSourceExtents,
+    allowContactShadow:
+      caps.allowContactShadow ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowContactShadow,
+    allowFog: caps.allowFog ?? DEFAULT_FULL_SCENE_SHADER_CAPS.allowFog,
+    shadowFilterMode: caps.shadowFilterMode ?? DEFAULT_FULL_SCENE_SHADER_CAPS.shadowFilterMode,
+    shaderFloat16: caps.shaderFloat16 ?? DEFAULT_FULL_SCENE_SHADER_CAPS.shaderFloat16,
+  };
+}
 
 export interface Kernel4BglCustomVarying {
   readonly name: string;
@@ -93,6 +148,12 @@ export interface Kernel4BglCustomSurfaceOptions {
    * rather than the built-in ECS `lod_fade` / `light_channels` slots.
    */
   readonly customObjectParamsXY?: boolean;
+  /** When true, skips the 5 standard PBR `textureSample()` calls before `fsSurfaceWgsl` (safe when `fsSurfaceWgsl` replaces all surface properties). */
+  readonly skipStandardTextureSamples?: boolean;
+  /** When explicitly false, strips clearcoat/sheen/anisotropy/transmission from the composed PBR shader. */
+  readonly allowPhysicalExt?: boolean;
+  /** When explicitly false, allows omitting fragment `discard` blocks whenever clipping planes & LOD fade are inactive. */
+  readonly allowDiscard?: boolean;
 }
 
 function applyCustomGroup1Wgsl(
@@ -201,11 +262,29 @@ fn kernel_alpha_hash_threshold(pos: vec3<f32>) -> f32 {
   return clamp(t, 1.0e-6, 1.0);
 }`;
 
-function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): string {
-  let directLightingWgsl = DIRECT_LIGHTING;
+function composeDirectLightingWgsl(
+  caps: KernelSceneShaderCaps,
+  allowPhysicalExt: boolean,
+  custom?: Kernel4BglCustomSurfaceOptions,
+): string {
+  const hasSpecularHook =
+    custom?.fsSpecularOverrideWgsl !== undefined && custom.fsSpecularOverrideWgsl.length > 0;
   const hasFinishHook =
     custom?.fsFinishLightingWgsl !== undefined && custom.fsFinishLightingWgsl.length > 0;
-  if (custom?.fsSpecularOverrideWgsl !== undefined && custom.fsSpecularOverrideWgsl.length > 0) {
+  const effectivePhysicalExt = allowPhysicalExt || hasSpecularHook || hasFinishHook;
+  let directLightingWgsl = kernelPbrDirectLighting(
+    caps.allowLocalShadows && caps.allowPunctualLights,
+    true,
+    true,
+    {
+      allowPhysicalExt: effectivePhysicalExt,
+      allowPunctualLights: caps.allowPunctualLights,
+      allowRectLights: caps.allowRectLights,
+      allowSourceExtents: caps.allowSourceExtents && caps.allowPunctualLights,
+      allowContactShadow: caps.allowContactShadow,
+    },
+  );
+  if (hasSpecularHook) {
     directLightingWgsl = directLightingWgsl
       .replace('  let f0_dielectric =', '  var f0_dielectric =')
       .replace('  let spec_f90 =', '  var spec_f90 =')
@@ -214,7 +293,7 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
       .replace('  let sheen_rough =', '  var sheen_rough =')
       .replace('  let sheen_color =', '  var sheen_color =')
       .replace('  let anisotropy =', '  var anisotropy =')
-      .replace('  let dir_shadow =', `${custom.fsSpecularOverrideWgsl}\n  let dir_shadow =`);
+      .replace('  let light_count =', `${custom.fsSpecularOverrideWgsl}\n  let light_count =`);
   }
   if (hasFinishHook) {
     directLightingWgsl = directLightingWgsl
@@ -237,7 +316,11 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
   ) {
     const anchor = hasFinishHook
       ? '      if (sheen > 0.0) {\n        sheen_direct = sheen_direct + eval_direct_sheen(n, v, l, ndotv, sheen, sheen_color, sheen_rough) * radiance;\n      }'
-      : '      direct = direct + eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, roughness, metallic, ndotv, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b) * radiance;';
+      : effectivePhysicalExt
+        ? '      direct = direct + eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, roughness, metallic, ndotv, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b) * radiance;'
+        : caps.allowSourceExtents && caps.allowPunctualLights
+          ? '      direct = direct + eval_pbr_brdf_ext(n, v, l, spec_l, spec_energy, base, f0, roughness, metallic, ndotv) * radiance;'
+          : '      direct = direct + eval_pbr_brdf(n, v, l, base, f0, roughness, metallic, ndotv) * radiance;';
     directLightingWgsl = directLightingWgsl.replace(
       anchor,
       `${anchor}\n${custom.fsDirectLightingDeltaWgsl}`,
@@ -246,90 +329,114 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
   return directLightingWgsl;
 }
 
-function standardPbrShader(skinned: boolean, custom?: Kernel4BglCustomSurfaceOptions): string {
-  const bindings = applyCustomGroup1Wgsl(
-    kernelPbrBindings(skinned, custom?.extraVec4Count),
-    custom,
-  );
-  const helpers =
-    custom?.helperWgsl !== undefined && custom.helperWgsl.length > 0
-      ? `${custom.helperWgsl}\n`
-      : '';
-  const vsWgsl = buildStandardVertexWgsl(skinned, custom);
-  const surfaceHook = custom !== undefined ? `\n${custom.fsSurfaceWgsl}\n` : '';
-  const hasFinishHook =
-    custom?.fsFinishLightingWgsl !== undefined && custom.fsFinishLightingWgsl.length > 0;
-  const directLightingWgsl = composeDirectLightingWgsl(custom);
-  const hasIndirectHook =
-    custom?.fsIndirectLightingWgsl !== undefined && custom.fsIndirectLightingWgsl.length > 0;
-  const isUnlitOnly = custom?.unlit === true;
-  const unlitCond = isUnlitOnly ? 'true' : '(mat_flags & 8u) != 0u';
-  const useMatEnv = custom?.useMaterialEnvCube === true;
-  const envTexIdent = useMatEnv ? 't_mat_env_cube' : 't_env_cube';
-  const envMetaExpr = useMatEnv ? 'u_mat.extra[0]' : 'u_view.env_meta';
-  const pbrPreamble = isUnlitOnly ? '' : `${PBR_LIGHTING}\n`;
-  const iblCompPreamble = isUnlitOnly ? '' : `${KERNEL_WGSL_IBL_ENERGY_COMP}\n`;
-  return /* wgsl */ `
-const PI: f32 = 3.14159265359;
+interface StandardPbrResolvedFlags {
+  readonly caps: KernelSceneShaderCaps;
+  readonly hasSpecularHook: boolean;
+  readonly hasFinishHook: boolean;
+  readonly hasIndirectHook: boolean;
+  readonly isUnlitOnly: boolean;
+  readonly isLitOnly: boolean;
+  readonly allowPhysicalExt: boolean;
+  readonly allowDiscard: boolean;
+  readonly skipStdTex: boolean;
+  readonly texMask: number;
+  readonly useF16: boolean;
+}
 
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${bindings}
-@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
-@group(2) @binding(6) var s_env_cube: sampler;
-@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
+function resolveStandardPbrFlags(
+  custom: Kernel4BglCustomSurfaceOptions | undefined,
+  specOverride: Partial<KernelStandardPbrSpec> | undefined,
+  sceneCapsIn: Partial<KernelSceneShaderCaps> | undefined,
+): StandardPbrResolvedFlags {
+  const caps = resolveSceneShaderCaps(sceneCapsIn);
+  const hasSpecularHook = (custom?.fsSpecularOverrideWgsl?.length ?? 0) > 0;
+  const hasFinishHook = (custom?.fsFinishLightingWgsl?.length ?? 0) > 0;
+  const hasIndirectHook = (custom?.fsIndirectLightingWgsl?.length ?? 0) > 0;
+  const isUnlitOnly = custom?.unlit === true || specOverride?.unlit === true;
+  const isLitOnly = custom === undefined && specOverride?.unlit === false;
+  const basePhysical =
+    custom !== undefined
+      ? custom.allowPhysicalExt !== false
+      : (specOverride?.allowPhysicalExt ?? true);
+  const allowPhysicalExt = !isUnlitOnly && (hasSpecularHook || hasFinishHook || basePhysical);
+  const baseDiscard =
+    custom !== undefined ? custom.allowDiscard !== false : (specOverride?.allowDiscard ?? true);
+  const allowDiscard = caps.allowClipOrLodFade || baseDiscard;
+  const skipStdTex = custom?.skipStandardTextureSamples === true;
+  const texMask = skipStdTex ? 0 : (specOverride?.texMask ?? 31);
+  return {
+    caps,
+    hasSpecularHook,
+    hasFinishHook,
+    hasIndirectHook,
+    isUnlitOnly,
+    isLitOnly,
+    allowPhysicalExt,
+    allowDiscard,
+    skipStdTex,
+    texMask,
+    useF16: caps.shaderFloat16 && !isUnlitOnly,
+  };
+}
 
-${helpers}${vsWgsl}
-
-${pbrPreamble}${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}
-
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-
-${KERNEL_WGSL_PERTURB_NORMAL_ARB}
-
-${iblCompPreamble}${KERNEL_WGSL_ALPHA_HASH}
-
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let tex = textureSample(t_albedo, s_albedo, sample_uv);
-  let n_sample_raw = textureSample(t_normal, s_albedo, mat_uv).xyz;
-  let mr_tex = textureSample(t_metallic_roughness, s_albedo, mat_uv);
-  let occ_tex = textureSample(t_occlusion, s_albedo, mat_uv).r;
-  let emissive_tex = textureSample(t_emissive, s_albedo, mat_uv).rgb;
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(tex.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
-  var alpha_cutoff = u_mat.pbr_params.z;
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
-  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
-  var n = geom_n;
-  if ((mat_flags & 4u) != 0u) {
+function buildStandardPbrSampleBlocks(
+  texMask: number,
+  skipStdTex: boolean,
+  hasCustom: boolean,
+): {
+  readonly hasNormalTex: boolean;
+  readonly uvDerivLines: string;
+  readonly sampleLines: string;
+  readonly normalDecodeBlock: string;
+  readonly normalSpreadBlock: string;
+} {
+  const hasAlbedoTex = (texMask & 1) !== 0;
+  const hasNormalTex = (texMask & 2) !== 0;
+  const hasMrTex = (texMask & 4) !== 0;
+  const hasOccTex = (texMask & 8) !== 0;
+  const hasEmissiveTex = (texMask & 16) !== 0;
+  const uvDerivLines =
+    hasNormalTex || hasCustom ? '  let duv_dx = dpdx(mat_uv);\n  let duv_dy = dpdy(mat_uv);' : '';
+  const sampleLines = [
+    hasAlbedoTex
+      ? '  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);\n  let tex = textureSample(t_albedo, s_albedo, sample_uv);'
+      : '  let tex = vec4<f32>(1.0);',
+    hasNormalTex ? '  let n_sample_raw = textureSample(t_normal, s_albedo, mat_uv).xyz;' : '',
+    hasMrTex
+      ? '  let mr_tex = textureSample(t_metallic_roughness, s_albedo, mat_uv);'
+      : '  let mr_tex = vec4<f32>(1.0);',
+    hasOccTex
+      ? '  let occ_tex = textureSample(t_occlusion, s_albedo, mat_uv).r;'
+      : '  let occ_tex = 1.0;',
+    hasEmissiveTex
+      ? '  let emissive_tex = textureSample(t_emissive, s_albedo, mat_uv).rgb;'
+      : '  let emissive_tex = vec3<f32>(1.0);',
+  ].join('\n');
+  const normalDecodeBlock = hasNormalTex
+    ? `  if ((mat_flags & 4u) != 0u) {
     n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy);
-  }
-  let geom_spread_v = max(abs(dpdx(geom_n)), abs(dpdy(geom_n)));
+  }`
+    : '';
+  const normalSpreadBlock = skipStdTex
+    ? '  var roughness = clamp(u_mat.pbr_params.x, 0.045, 1.0);'
+    : hasNormalTex
+      ? `  let geom_spread_v = max(abs(dpdx(geom_n)), abs(dpdy(geom_n)));
   let shad_spread_v = max(abs(dpdx(n)), abs(dpdy(n)));
   let normal_spread = max(
     max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z),
     max(max(shad_spread_v.x, shad_spread_v.y), shad_spread_v.z),
   );
-  var roughness = clamp(min(u_mat.pbr_params.x * mr_tex.g + 0.5 * normal_spread, 1.0), 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  var emissive = u_mat.emissive_occ.rgb * emissive_tex;${surfaceHook}
-  let alpha_fw = fwidth(alpha);
-  let alpha_hash_t = kernel_alpha_hash_threshold(in.local_pos);
+  var roughness = clamp(min(u_mat.pbr_params.x * mr_tex.g + 0.5 * normal_spread, 1.0), 0.045, 1.0);`
+      : `  let geom_spread_v = max(abs(dpdx(geom_n)), abs(dpdy(geom_n)));
+  let normal_spread = max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z);
+  var roughness = clamp(min(u_mat.pbr_params.x * mr_tex.g + 0.5 * normal_spread, 1.0), 0.045, 1.0);`;
+  return { hasNormalTex, uvDerivLines, sampleLines, normalDecodeBlock, normalSpreadBlock };
+}
+
+function buildStandardPbrDiscardBlock(allowDiscard: boolean, allowClipOrLodFade: boolean): string {
+  if (!allowDiscard) return '  let is_a2c = (mat_flags & 512u) != 0u;';
+  const clipLodBlock = allowClipOrLodFade
+    ? `
   if (in.lod_fade != 0.0) {
     let lod_noise = fract(52.9829189 * fract(dot(floor(in.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
     if (in.lod_fade > 0.0 && lod_noise < in.lod_fade) { discard; }
@@ -354,7 +461,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
       let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
       n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
     }
-  }
+  }`
+    : '';
+  return `  let alpha_fw = fwidth(alpha);
+  let alpha_hash_t = kernel_alpha_hash_threshold(in.local_pos);${clipLodBlock}
   let is_a2c = (mat_flags & 512u) != 0u;
   if ((mat_flags & 2u) != 0u) {
     if (is_a2c) {
@@ -368,49 +478,21 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   }
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
-  }
-  let is_transparent = (mat_flags & 1u) != 0u;
-  let is_no_blending = (mat_flags & 2048u) != 0u;
-  if (!is_transparent && !is_a2c && !is_no_blending) {
-    alpha = 1.0;
-  }
-  let is_premul = (mat_flags & 1024u) != 0u;
-  let skip_fog = (mat_flags & 64u) != 0u;${
-    isUnlitOnly
-      ? `
-  let unlit_raw = base * u_view.camera_pos_exposure.w;
-  let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
-  let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
-  return vec4<f32>(unlit_out, alpha);
+  }`;
 }
-`
-      : `
-  if (${unlitCond}) {
-    let unlit_raw = base * u_view.camera_pos_exposure.w;
-    let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
-    let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
-    return vec4<f32>(unlit_out, alpha);
-  }
 
-${directLightingWgsl}
-
-  let base_diff = base * (1.0 - transmission);
-  let hemi_dir = u_view.fog_params2.yzw;
-  let hemi_len = length(hemi_dir);
-  let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
-  let hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
-  let has_env = ${envMetaExpr}.x > 0.0;
-  let sky_i = max(u_view.sky_color_intensity.w, 0.0);
-  var ambient = base_diff * (1.0 - metallic) * hemi * sky_i * ao;
-  var env_irr_out = hemi * sky_i;${
-    hasIndirectHook
-      ? '\n  var indirect_diffuse = ambient;\n  var indirect_specular = vec3<f32>(0.0);'
-      : ''
+function buildStandardPbrPhysicalBlocks(allowPhysicalExt: boolean, envTexIdent: string) {
+  if (!allowPhysicalExt) {
+    return {
+      anisoIblBlock: '    let ibl_n = n;',
+      clearcoatEnvBlock: '',
+      clearcoatSolidBlock: '',
+      sheenIndirectBlock: '',
+      transmissionBlock: '',
+    };
   }
-  if (has_env) {
-    let ibl_scale = ${envMetaExpr}.x * max(u_mat.normal_extra.z, 0.0);
-    let r2 = roughness * roughness;
-    var ibl_n = n;
+  return {
+    anisoIblBlock: `    var ibl_n = n;
     if (anisotropy > 0.001) {
       let aniso_tangent = cross(aniso_b, v);
       let bent_raw = cross(aniso_tangent, aniso_b);
@@ -418,20 +500,78 @@ ${directLightingWgsl}
       let bent_n = select(n, bent_raw / bent_len, bent_len > 1e-5);
       let bend_factor = anisotropy * clamp(1.0 - pow(1.0 - roughness, 4.0), 0.0, 1.0);
       ibl_n = normalize(mix(n, bent_n, bend_factor));
-    }
-    // UE GetOffSpecularPeakReflectionDir (Frostbite / UE4-5)
-    let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
-    let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
-    let r_dir = normalize(mix(ibl_n, reflect(-v, ibl_n), off_lerp));
-    let is_pmrem = ${envMetaExpr}.z > 0.5;
-    let spec_max_mip = select(${envMetaExpr}.y, max(${envMetaExpr}.y - 1.0, 0.0), is_pmrem);
-    // UE ComputeReflectionCaptureMipFromRoughness quadratic curve (inverse of env-pmrem.ts mipToRoughness)
-    let spec_mip = clamp(roughness * (1.7 - 0.7 * roughness) * spec_max_mip, 0.0, spec_max_mip);
-    let env_rad = textureSampleLevel(${envTexIdent}, s_env_cube, r_dir, spec_mip).rgb * ibl_scale;
-    let env_irr = textureSampleLevel(${envTexIdent}, s_env_cube, n, ${envMetaExpr}.y).rgb * ibl_scale;
-    env_irr_out = env_irr;
-${
-  hasIndirectHook
+    }`,
+    clearcoatEnvBlock: `
+    if (clearcoat > 0.0) {
+      let u_nv = clamp(1.0 - ndotv, 0.0, 1.0);
+      let u_nv2 = u_nv * u_nv;
+      let f_cc_v = 0.04 + 0.96 * (u_nv2 * u_nv2 * u_nv);
+      let cc_mip = clamp(cc_rough * (1.7 - 0.7 * cc_rough) * spec_max_mip, 0.0, spec_max_mip);
+      let env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, reflect(-v, n), cc_mip).rgb * ibl_scale;
+      ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * ao;
+    }`,
+    clearcoatSolidBlock: `
+    if (clearcoat > 0.0) {
+      let u_nv = clamp(1.0 - ndotv, 0.0, 1.0);
+      let u_nv2 = u_nv * u_nv;
+      let f_cc_v = 0.04 + 0.96 * (u_nv2 * u_nv2 * u_nv);
+      let cc_r_dir = reflect(-v, n);
+      let solid_cc = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(cc_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
+      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_cc * (clearcoat * f_cc_v) * ao;
+    }`,
+    sheenIndirectBlock: `  var sheen_indirect = vec3<f32>(0.0);
+  if (sheen > 0.0) {
+    let sheen_albedo = ibl_sheen_brdf(ndotv, sheen_rough);
+    let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+    let sheen_energy_comp = clamp(1.0 - sheen * sheen_max * sheen_albedo, 0.0, 1.0);
+    ambient = ambient * sheen_energy_comp;
+    let sheen_irr = hemi * sky_i + select(vec3<f32>(0.0), env_irr_out, has_env);
+    sheen_indirect = sheen_irr * sheen_color * sheen * sheen_albedo * ao;
+  }`,
+    transmissionBlock: `
+  if (transmission > 0.0) {
+    let bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop)), vec2<f32>(1.0, 1.0));
+    let bg_uv = clamp(in.pos.xy / bg_dim, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    let bg_sample = textureSampleLevel(t_scene_backdrop, s_env_cube, bg_uv, 0.0);
+    let trans_dfg = env_approximate_dfg(roughness, ndotv);
+    let f_trans = f0 * trans_dfg.x + vec3<f32>(spec_f90) * trans_dfg.y;
+    let transmitted = (vec3<f32>(1.0) - f_trans) * base * bg_sample.rgb;
+    lit_raw = lit_raw + transmitted * transmission;
+    let trans_factor = (base.r + base.g + base.b) / 3.0;
+    let backdrop_a = 1.0 - (1.0 - bg_sample.a) * trans_factor;
+    alpha = clamp(alpha * mix(1.0, backdrop_a, transmission), 0.0, 1.0);
+  }`,
+  };
+}
+
+function buildStandardPbrLightingTail(
+  flags: StandardPbrResolvedFlags,
+  custom: Kernel4BglCustomSurfaceOptions | undefined,
+  envTexIdent: string,
+  envMetaExpr: string,
+  fogApply: (inVar: string, outVar: string) => string,
+): string {
+  if (flags.isUnlitOnly) {
+    return `
+  let unlit_raw = base * u_view.camera_pos_exposure.w;
+${fogApply('unlit_raw', 'unlit_hdr')}
+  let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
+  return vec4<f32>(unlit_out, alpha);
+}
+`;
+  }
+  const directLightingWgsl = composeDirectLightingWgsl(flags.caps, flags.allowPhysicalExt, custom);
+  const phys = buildStandardPbrPhysicalBlocks(flags.allowPhysicalExt, envTexIdent);
+  const unlitBranch = flags.isLitOnly
+    ? ''
+    : `
+  if ((mat_flags & 8u) != 0u) {
+    let unlit_raw = base * u_view.camera_pos_exposure.w;
+${fogApply('unlit_raw', 'unlit_hdr')}
+    let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
+    return vec4<f32>(unlit_out, alpha);
+  }`;
+  const envIndirectBody = flags.hasIndirectHook
     ? `    let _dfg = env_approximate_dfg(roughness, ndotv);
     let _ems = clamp(1.0 - _dfg.x - _dfg.y, 0.0, 1.0);
     let _single_d = f0_dielectric * _dfg.x + vec3<f32>(_dfg.y * spec_f90);
@@ -446,26 +586,10 @@ ${
     indirect_specular = env_rad * _single * _spec_ao + env_irr * _multi * ao;
     let _kd = max(vec3<f32>(1.0) - _single_d - _multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
     indirect_diffuse = indirect_diffuse + base_diff * _kd * env_irr * ao;
-${custom.fsIndirectLightingWgsl}
+${custom?.fsIndirectLightingWgsl ?? ''}
     ambient = indirect_diffuse + indirect_specular;`
-    : `    ambient = ambient + eval_ibl_multiscatter(base_diff, f0_dielectric, spec_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);`
-}
-    if (clearcoat > 0.0) {
-      let f_cc_v = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      let cc_mip = clamp(cc_rough * (1.7 - 0.7 * cc_rough) * spec_max_mip, 0.0, spec_max_mip);
-      let env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, reflect(-v, n), cc_mip).rgb * ibl_scale;
-      ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * ao;
-    }
-  } else {
-    let solid_scale = sky_i;
-    let solid_irr = hemi * solid_scale;
-    let solid_r2 = roughness * roughness;
-    let solid_off_smooth = clamp(1.0 - solid_r2, 0.0, 1.0);
-    let solid_off_lerp = solid_off_smooth * (sqrt(solid_off_smooth) + solid_r2);
-    let solid_r_dir = normalize(mix(n, reflect(-v, n), solid_off_lerp));
-    let solid_rad = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(solid_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
-${
-  hasIndirectHook
+    : `    ambient = ambient + eval_ibl_multiscatter(base_diff, f0_dielectric, spec_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);`;
+  const solidIndirectBody = flags.hasIndirectHook
     ? `    if (solid_scale > 0.0) {
       let _r2 = roughness * roughness;
       let _dfg = env_approximate_dfg(roughness, ndotv);
@@ -483,53 +607,180 @@ ${
       let _kd = max(vec3<f32>(1.0) - _single_d - _multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
       indirect_diffuse = base_diff * _kd * solid_irr * ao;
     }
-    ${custom.fsIndirectLightingWgsl}
+    ${custom?.fsIndirectLightingWgsl ?? ''}
     ambient = indirect_diffuse + indirect_specular;`
     : `    if (solid_scale > 0.0) {
       ambient = eval_ibl_multiscatter(base_diff, f0_dielectric, spec_f90, roughness, metallic, ndotv, ao, solid_rad, solid_irr, 1.0);
-    }`
-}
-    if (clearcoat > 0.0) {
-      let f_cc_v = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      let cc_r_dir = reflect(-v, n);
-      let solid_cc = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(cc_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
-      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_cc * (clearcoat * f_cc_v) * ao;
-    }
-  }
-  var sheen_indirect = vec3<f32>(0.0);
-  if (sheen > 0.0) {
-    let sheen_albedo = ibl_sheen_brdf(ndotv, sheen_rough);
-    let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
-    let sheen_energy_comp = clamp(1.0 - sheen * sheen_max * sheen_albedo, 0.0, 1.0);
-    ambient = ambient * sheen_energy_comp;
-    let sheen_irr = hemi * sky_i + select(vec3<f32>(0.0), env_irr_out, has_env);
-    sheen_indirect = sheen_irr * sheen_color * sheen * sheen_albedo * ao;
-  }
-${
-  hasFinishHook
+    }`;
+  const finishBlock = flags.hasFinishHook
     ? `  var outgoing_lit = ambient + direct;
-${custom.fsFinishLightingWgsl}
+${custom?.fsFinishLightingWgsl ?? ''}
   var lit_raw = (outgoing_lit + sheen_direct + sheen_indirect + emissive) * u_view.camera_pos_exposure.w;`
-    : `  var lit_raw = (ambient + sheen_indirect + direct + emissive) * u_view.camera_pos_exposure.w;`
-}
-  if (transmission > 0.0) {
-    let bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop)), vec2<f32>(1.0, 1.0));
-    let bg_uv = clamp(in.pos.xy / bg_dim, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let bg_sample = textureSampleLevel(t_scene_backdrop, s_env_cube, bg_uv, 0.0);
-    let trans_dfg = env_approximate_dfg(roughness, ndotv);
-    let f_trans = f0 * trans_dfg.x + vec3<f32>(spec_f90) * trans_dfg.y;
-    let transmitted = (vec3<f32>(1.0) - f_trans) * base * bg_sample.rgb;
-    lit_raw = lit_raw + transmitted * transmission;
-    let trans_factor = (base.r + base.g + base.b) / 3.0;
-    let backdrop_a = 1.0 - (1.0 - bg_sample.a) * trans_factor;
-    alpha = clamp(alpha * mix(1.0, backdrop_a, transmission), 0.0, 1.0);
+    : flags.allowPhysicalExt
+      ? '  var lit_raw = (ambient + sheen_indirect + direct + emissive) * u_view.camera_pos_exposure.w;'
+      : '  let lit_raw = (ambient + direct + emissive) * u_view.camera_pos_exposure.w;';
+  return `${unlitBranch}
+
+${directLightingWgsl}
+
+  let base_diff = ${flags.allowPhysicalExt ? 'base * (1.0 - transmission)' : 'base'};
+  let hemi_dir = u_view.fog_params2.yzw;
+  let hemi_len = length(hemi_dir);
+  let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
+  let hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
+  let has_env = ${envMetaExpr}.x > 0.0;
+  let sky_i = max(u_view.sky_color_intensity.w, 0.0);
+  var ambient = base_diff * (1.0 - metallic) * hemi * sky_i * ao;
+  var env_irr_out = hemi * sky_i;${
+    flags.hasIndirectHook
+      ? '\n  var indirect_diffuse = ambient;\n  var indirect_specular = vec3<f32>(0.0);'
+      : ''
   }
-  let hdr = select(apply_view_fog(lit_raw, in.world_pos), lit_raw, skip_fog);
+  if (has_env) {
+    let ibl_scale = ${envMetaExpr}.x * max(u_mat.normal_extra.z, 0.0);
+    let r2 = roughness * roughness;
+${phys.anisoIblBlock}
+    // UE GetOffSpecularPeakReflectionDir (Frostbite / UE4-5)
+    let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
+    let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
+    let r_dir = normalize(mix(ibl_n, reflect(-v, ibl_n), off_lerp));
+    let is_pmrem = ${envMetaExpr}.z > 0.5;
+    let spec_max_mip = select(${envMetaExpr}.y, max(${envMetaExpr}.y - 1.0, 0.0), is_pmrem);
+    // UE ComputeReflectionCaptureMipFromRoughness quadratic curve (inverse of env-pmrem.ts mipToRoughness)
+    let spec_mip = clamp(roughness * (1.7 - 0.7 * roughness) * spec_max_mip, 0.0, spec_max_mip);
+    let env_rad = textureSampleLevel(${envTexIdent}, s_env_cube, r_dir, spec_mip).rgb * ibl_scale;
+    let env_irr = textureSampleLevel(${envTexIdent}, s_env_cube, n, ${envMetaExpr}.y).rgb * ibl_scale;
+    env_irr_out = env_irr;
+${envIndirectBody}${phys.clearcoatEnvBlock}
+  } else {
+    let solid_scale = sky_i;
+    let solid_irr = hemi * solid_scale;
+    let solid_r2 = roughness * roughness;
+    let solid_off_smooth = clamp(1.0 - solid_r2, 0.0, 1.0);
+    let solid_off_lerp = solid_off_smooth * (sqrt(solid_off_smooth) + solid_r2);
+    let solid_r_dir = normalize(mix(n, reflect(-v, n), solid_off_lerp));
+    let solid_rad = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(solid_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
+${solidIndirectBody}${phys.clearcoatSolidBlock}
+  }
+${phys.sheenIndirectBlock}
+${finishBlock}${phys.transmissionBlock}
+${fogApply('lit_raw', 'hdr')}
   let lit_out = select(hdr, hdr * alpha, is_premul);
   return vec4<f32>(lit_out, alpha);
 }
-`
-  }`;
+`;
+}
+
+function standardPbrShader(
+  skinned: boolean,
+  custom?: Kernel4BglCustomSurfaceOptions,
+  specOverride?: Partial<KernelStandardPbrSpec>,
+  sceneCapsIn?: Partial<KernelSceneShaderCaps>,
+): string {
+  const flags = resolveStandardPbrFlags(custom, specOverride, sceneCapsIn);
+  const { caps, isUnlitOnly, allowPhysicalExt, allowDiscard, skipStdTex, texMask, useF16 } = flags;
+  const bindings = applyCustomGroup1Wgsl(
+    kernelPbrBindings(skinned, custom?.extraVec4Count),
+    custom,
+  );
+  const helpers =
+    custom?.helperWgsl !== undefined && custom.helperWgsl.length > 0
+      ? `${custom.helperWgsl}\n`
+      : '';
+  const vsWgsl = buildStandardVertexWgsl(skinned, custom);
+  const surfaceHook = custom !== undefined ? `\n${custom.fsSurfaceWgsl}\n` : '';
+  const useMatEnv = custom?.useMaterialEnvCube === true;
+  const envTexIdent = useMatEnv ? 't_mat_env_cube' : 't_env_cube';
+  const envMetaExpr = useMatEnv ? 'u_mat.extra[0]' : 'u_view.env_meta';
+  const pbrPreamble = isUnlitOnly
+    ? ''
+    : `${kernelPbrLighting('textureSampleCompareLevel', {
+        shadowFilterMode: caps.shadowFilterMode,
+        singleCascade: caps.singleCascade,
+        allowLocalShadows: caps.allowLocalShadows && caps.allowPunctualLights,
+        allowPhysicalExt,
+        allowRectLights: caps.allowRectLights,
+        allowSourceExtents: caps.allowSourceExtents && caps.allowPunctualLights,
+        useF16,
+      })}\n`;
+  const iblCompPreamble = isUnlitOnly ? '' : `${kernelIblEnergyCompWgsl(useF16)}\n`;
+  const fogHelper = caps.allowFog
+    ? `${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}\n`
+    : '';
+  const alphaHashHelper = allowDiscard ? `${KERNEL_WGSL_ALPHA_HASH}\n` : '';
+  const samples = buildStandardPbrSampleBlocks(texMask, skipStdTex, custom !== undefined);
+  const normalPerturbHelper =
+    samples.hasNormalTex || custom !== undefined ? `${KERNEL_WGSL_PERTURB_NORMAL_ARB}\n` : '';
+  const enableHeader = useF16 ? 'enable f16;\n' : '';
+  const discardBlock = buildStandardPbrDiscardBlock(allowDiscard, caps.allowClipOrLodFade);
+  const fogApply = (inVar: string, outVar: string) =>
+    caps.allowFog
+      ? `  var ${outVar} = ${inVar};\n  if (!skip_fog) {\n    ${outVar} = apply_view_fog(${inVar}, in.world_pos);\n  }`
+      : `  let ${outVar} = ${inVar};`;
+  const lightingTail = buildStandardPbrLightingTail(
+    flags,
+    custom,
+    envTexIdent,
+    envMetaExpr,
+    fogApply,
+  );
+
+  return /* wgsl */ `${enableHeader}
+const PI: f32 = 3.14159265359;
+
+${KERNEL_STANDARD_VIEW_UNIFORM}
+${bindings}
+@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
+@group(2) @binding(6) var s_env_cube: sampler;
+@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
+@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
+
+${helpers}${vsWgsl}
+
+${pbrPreamble}${fogHelper}
+${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
+
+${normalPerturbHelper}${iblCompPreamble}${alphaHashHelper}
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+  let mat_uv = transform_mat_uv(in.uv);
+  let dpos_dx = dpdx(in.world_pos);
+  let dpos_dy = dpdy(in.world_pos);
+${samples.uvDerivLines}
+  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
+${samples.sampleLines}
+  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
+  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
+  var alpha = clamp(tex.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  var alpha_cutoff = u_mat.pbr_params.z;
+  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
+  let flat_cross = cross(dpos_dy, dpos_dx);
+  let flat_len = length(flat_cross);
+  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
+  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
+  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
+  var n = geom_n;
+${samples.normalDecodeBlock}
+${samples.normalSpreadBlock}
+  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
+  var specular_intensity = max(u_mat.physical2.z, 0.0);
+  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  var emissive = u_mat.emissive_occ.rgb * emissive_tex;${surfaceHook}
+${discardBlock}
+  let is_transparent = (mat_flags & 1u) != 0u;
+  let is_no_blending = (mat_flags & 2048u) != 0u;
+  if (!is_transparent && !is_a2c && !is_no_blending) {
+    alpha = 1.0;
+  }
+  let is_premul = (mat_flags & 1024u) != 0u;
+  let skip_fog = (mat_flags & 64u) != 0u;${lightingTail}`;
+}
+
+export function buildKernel4BglStandardPbrWgsl(
+  spec: KernelStandardPbrSpec,
+  sceneCaps?: Partial<KernelSceneShaderCaps>,
+): string {
+  return standardPbrShader(spec.skinned, undefined, spec, sceneCaps);
 }
 
 export const WGSL_KERNEL_4BGL_PBR = standardPbrShader(false);
@@ -644,8 +895,11 @@ export const WGSL_KERNEL_4BGL_GBUFFER_SKINNED = gbufferShader(true);
  * Composes a custom 4-BGL surface WGSL program sharing the exact View/Scene/Instance bindings,
  * 48-light Cook-Torrance GGX lighting, shadow PCF, HDR IBL, and fog of `WGSL_KERNEL_4BGL_PBR`.
  */
-export function buildKernel4BglCustomSurfaceWgsl(options: Kernel4BglCustomSurfaceOptions): string {
-  return standardPbrShader(options.skinned, options);
+export function buildKernel4BglCustomSurfaceWgsl(
+  options: Kernel4BglCustomSurfaceOptions,
+  sceneCaps?: Partial<KernelSceneShaderCaps>,
+): string {
+  return standardPbrShader(options.skinned, options, undefined, sceneCaps);
 }
 
 /**
@@ -757,11 +1011,11 @@ fn fb_load_bone(idx: u32) -> mat4x4<f32> {
     let wsum = weights.x + weights.y + weights.z + weights.w;
     if (wsum > 1e-5) {
       let base_j = slot_raw - 1u;
-      let blended =
-        fb_load_bone(base_j + u32(max(joints.x, 0.0) + 0.5)) * weights.x +
-        fb_load_bone(base_j + u32(max(joints.y, 0.0) + 0.5)) * weights.y +
-        fb_load_bone(base_j + u32(max(joints.z, 0.0) + 0.5)) * weights.z +
-        fb_load_bone(base_j + u32(max(joints.w, 0.0) + 0.5)) * weights.w;
+      var blended = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+      if (weights.x > 0.0) { blended = blended + fb_load_bone(base_j + u32(max(joints.x, 0.0) + 0.5)) * weights.x; }
+      if (weights.y > 0.0) { blended = blended + fb_load_bone(base_j + u32(max(joints.y, 0.0) + 0.5)) * weights.y; }
+      if (weights.z > 0.0) { blended = blended + fb_load_bone(base_j + u32(max(joints.z, 0.0) + 0.5)) * weights.z; }
+      if (weights.w > 0.0) { blended = blended + fb_load_bone(base_j + u32(max(joints.w, 0.0) + 0.5)) * weights.w; }
       if (u_draw.uv_xform1.w > 0.5) {
         model_mat = u_draw.world * blended;
       } else {
@@ -874,6 +1128,9 @@ fn fb_sample_dir_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>) -> f32 {
   let sh_ndc = sh_clip.xyz / max(sh_clip.w, 1e-5);
   let uv = vec2<f32>(sh_ndc.x * 0.5 + 0.5, 0.5 - sh_ndc.y * 0.5);
   let in_bounds = uv.x >= 0.002 && uv.x <= 0.998 && uv.y >= 0.002 && uv.y <= 0.998 && sh_ndc.z >= 0.0 && sh_ndc.z <= 1.0;
+  if (!in_bounds) {
+    return 1.0;
+  }
   let texel = u_scene.shadow_meta.xy;
   let suv = clamp(uv, texel, vec2<f32>(1.0) - texel);
   let ref_d = clamp(sh_ndc.z - u_scene.shadow_meta.z, 0.0, 1.0);
@@ -888,7 +1145,7 @@ fn fb_sample_dir_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>) -> f32 {
       textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv + oy, texel, vec2<f32>(1.0) - texel), ref_d) +
       textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv - oy, texel, vec2<f32>(1.0) - texel), ref_d)) * 0.2;
   }
-  return select(1.0, lit, in_bounds);
+  return lit;
 }
 
 @fragment
@@ -918,7 +1175,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   let skip_fog = (mat_flags & 64u) != 0u;
   if ((mat_flags & 8u) != 0u) {
     let unlit_raw = base * u_scene.camera_pos_exposure.w;
-    let unlit_hdr = select(fb_apply_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
+    var unlit_hdr = unlit_raw;
+    if (!skip_fog) {
+      unlit_hdr = fb_apply_fog(unlit_raw, in.world_pos);
+    }
     return vec4<f32>(unlit_hdr, alpha);
   }
 
@@ -951,11 +1211,6 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   let f0 = mix(vec3<f32>(0.04), base, metallic);
 
   let recv_shadow = u_draw.normal_extra.w > 0.5;
-  let fb_dir_shadow = select(
-    1.0,
-    fb_sample_dir_shadow(in.world_pos, geom_n),
-    recv_shadow && u_scene.shadow_params.x > 0.5,
-  );
   let is_transparent = (mat_flags & 1u) != 0u;
   var fb_contact_vis = 1.0;
   if (recv_shadow && !is_transparent && u_scene.shadow_params.w > 0.5) {
@@ -980,8 +1235,11 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
       l_dir = select(vec3<f32>(0.0, 1.0, 0.0), -lt.direction_intensity.xyz / ld_len, ld_len > 1e-5);
       if (!primary_dir_done) {
         primary_dir_done = true;
-        if (u_scene.shadow_params.x > 0.5 && recv_shadow) {
-          atten = atten * mix(1.0, fb_dir_shadow, clamp(u_scene.shadow_params.y, 0.0, 1.0));
+        if (u_scene.shadow_params.x > 0.5 && recv_shadow && dot(n, l_dir) > 0.0 && lt.direction_intensity.w > 0.0) {
+          let sh_int = clamp(u_scene.shadow_params.y, 0.0, 1.0);
+          if (sh_int > 0.0) {
+            atten = atten * mix(1.0, fb_sample_dir_shadow(in.world_pos, geom_n), sh_int);
+          }
         }
         atten = atten * fb_contact_vis;
       }
@@ -1027,7 +1285,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   let ambient = eval_ibl_multiscatter(base, vec3<f32>(0.04), 1.0, roughness, metallic, ndotv, ao, hemi_refl * sky_i, hemi * sky_i, 1.0);
 
   let lit_raw = (ambient + direct + emissive) * u_scene.camera_pos_exposure.w;
-  let hdr = select(fb_apply_fog(lit_raw, in.world_pos), lit_raw, skip_fog);
+  var hdr = lit_raw;
+  if (!skip_fog) {
+    hdr = fb_apply_fog(lit_raw, in.world_pos);
+  }
   return vec4<f32>(hdr, alpha);
 }
 `;
@@ -1120,164 +1381,235 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(sum * (strength * (1.0 / 3.0)), 1.0);
 }
 `;
-function kernelTonemapOutputShader(withColorLut: boolean): string {
-  const lutBinding = withColorLut ? '\n@group(0) @binding(5) var t_lut: texture_3d<f32>;' : '';
-  const lutBlock = withColorLut
-    ? `
-  if (u_out.barrel_meta.y > 0.0001 && u_out.barrel_meta.z >= 2.0) {
-    let srgb_in = linear_to_srgb(clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let n = u_out.barrel_meta.z;
-    let uvw = (srgb_in * (n - 1.0) + vec3<f32>(0.5)) / n;
-    let lut_srgb = textureSampleLevel(t_lut, s_hdr, uvw, 0.0).rgb;
-    let lut_lin = srgb_to_linear(lut_srgb);
-    ldr = mix(ldr, lut_lin, clamp(u_out.barrel_meta.y, 0.0, 1.0));
-  }`
-    : '';
-  return /* wgsl */ `
-struct OutputUniform {
-  // x=mode (0=aces, 1=agx, 2=reinhard, 3=neutral, 4=none, 5=cineon, 6=reinhard-extended, 7=ue-filmic), y=vignette_intensity, z=vignette_softness, w=post_exposure
+export function kernelBloomExtractComputeShader(useF16 = false): string {
+  const enableHeader = useF16 ? 'enable f16;\n' : '';
+  const body = useF16
+    ? `  let texel = vec3<f16>(clamp(textureSampleLevel(t_src, s_src, uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0)));
+  let thresh = f16(clamp(u_bloom.params.x, -65504.0, 65504.0));
+  if (thresh < 0.0h) {
+    textureStore(t_dst, vec2<i32>(gid.xy), vec4<f32>(vec3<f32>(texel), 1.0));
+    return;
+  }
+  let lum = dot(texel, vec3<f16>(0.2126h, 0.7152h, 0.0722h));
+  let sw = f16(clamp(u_bloom.params.w, 0.0, 65504.0));
+  var alpha = select(0.0h, 1.0h, lum > thresh);
+  if (sw > 0.0h) {
+    alpha = smoothstep(thresh, thresh + sw, lum);
+  }
+  textureStore(t_dst, vec2<i32>(gid.xy), vec4<f32>(vec3<f32>(texel * alpha), 1.0));`
+    : `  let texel = max(textureSampleLevel(t_src, s_src, uv, 0.0).rgb, vec3<f32>(0.0));
+  let thresh = u_bloom.params.x;
+  if (thresh < 0.0) {
+    textureStore(t_dst, vec2<i32>(gid.xy), vec4<f32>(texel, 1.0));
+    return;
+  }
+  let lum = min(dot(texel, vec3<f32>(0.2126, 0.7152, 0.0722)), 65504.0);
+  let sw = u_bloom.params.w;
+  var alpha = select(0.0, 1.0, lum > thresh);
+  if (sw > 0.0) {
+    alpha = smoothstep(thresh, thresh + sw, lum);
+  }
+  textureStore(t_dst, vec2<i32>(gid.xy), vec4<f32>(texel * alpha, 1.0));`;
+  return /* wgsl */ `${enableHeader}
+struct BloomUniform {
   params: vec4<f32>,
-  // xyz=whiteBalance row 0, w=vignette_radius
-  wb_r: vec4<f32>,
-  // xyz=whiteBalance row 1, w=saturation (default 1.0)
-  wb_g: vec4<f32>,
-  // xyz=whiteBalance row 2, w=contrast (default 0.0)
-  wb_b: vec4<f32>,
-  // rgb=vignette_color, w=grain_intensity
-  vignette_color: vec4<f32>,
-  // x=grain_size, y=elapsed_seconds, z=output_gamut (0=srgb, 1=display-p3), w=reserved
-  grain_meta: vec4<f32>,
-  // rgb=shadow_tint offset, w=reserved
-  shadow_tint: vec4<f32>,
-  // x=barrel_strength, y=center_x, z=center_y, w=inv_radius_sq
-  barrel_params: vec4<f32>,
-  // x=aspect, y=lut_strength, z=lut_size, w=reserved
-  barrel_meta: vec4<f32>,
 };
-// Column-major linear Rec.709/sRGB -> linear Display-P3 gamut matrix (CSS Color 4 / D65).
-const LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 = mat3x3<f32>(
-  vec3<f32>(0.8224621, 0.0331941, 0.0170827),
-  vec3<f32>(0.1775380, 0.9668058, 0.0723974),
-  vec3<f32>(0.0000000, 0.0000000, 0.9105199),
-);
-@group(0) @binding(0) var t_hdr: texture_2d<f32>;
-@group(0) @binding(1) var s_hdr: sampler;
-@group(0) @binding(2) var<uniform> u_out: OutputUniform;${lutBinding}
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+@group(0) @binding(2) var<uniform> u_bloom: BloomUniform;
+@group(0) @binding(3) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = textureDimensions(t_dst);
+  if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
+${body}
+}
+`;
+}
+
+function buildUnrolledBloomBlurBody(pairCount: number, uvExpr: string, useF16: boolean): string {
+  const clampedPairs = Math.max(1, Math.min(12, pairCount | 0));
+  const lines: string[] = [];
+  if (useF16) {
+    lines.push(
+      `  var acc = vec3<f16>(clamp(textureSampleLevel(t_src, s_src, ${uvExpr}, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) * f16(u_blur.step_meta.z);`,
+    );
+    for (let idx = 0; idx < clampedPairs; idx++) {
+      const vecIdx = idx >> 1;
+      const isSecond = (idx & 1) === 1;
+      const offComp = isSecond ? 'z' : 'x';
+      const wComp = isSecond ? 'w' : 'y';
+      lines.push(
+        `  { let d = step * u_blur.pairs[${vecIdx}].${offComp}; acc = acc + (vec3<f16>(clamp(textureSampleLevel(t_src, s_src, ${uvExpr} + d, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) + vec3<f16>(clamp(textureSampleLevel(t_src, s_src, ${uvExpr} - d, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0)))) * f16(u_blur.pairs[${vecIdx}].${wComp}); }`,
+      );
+    }
+  } else {
+    lines.push(
+      `  var acc = textureSampleLevel(t_src, s_src, ${uvExpr}, 0.0).rgb * u_blur.step_meta.z;`,
+    );
+    for (let idx = 0; idx < clampedPairs; idx++) {
+      const vecIdx = idx >> 1;
+      const isSecond = (idx & 1) === 1;
+      const offComp = isSecond ? 'z' : 'x';
+      const wComp = isSecond ? 'w' : 'y';
+      lines.push(
+        `  { let d = step * u_blur.pairs[${vecIdx}].${offComp}; acc = acc + (textureSampleLevel(t_src, s_src, ${uvExpr} + d, 0.0).rgb + textureSampleLevel(t_src, s_src, ${uvExpr} - d, 0.0).rgb) * u_blur.pairs[${vecIdx}].${wComp}; }`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+export function kernelBloomBlurRasterShader(pairCount: number, useF16 = false): string {
+  const enableHeader = useF16 ? 'enable f16;\n' : '';
+  return /* wgsl */ `${enableHeader}
+struct BloomBlurUniform {
+  step_meta: vec4<f32>,
+  pairs: array<vec4<f32>, 6>,
+};
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+@group(0) @binding(2) var<uniform> u_blur: BloomBlurUniform;
 ${KERNEL_FULLSCREEN_TRIANGLE}
-fn rrt_and_odt_fit(v: vec3<f32>) -> vec3<f32> {
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let step = u_blur.step_meta.xy;
+${buildUnrolledBloomBlurBody(pairCount, 'in.uv', useF16)}
+  return vec4<f32>(${useF16 ? 'vec3<f32>(acc)' : 'acc'}, 1.0);
+}
+`;
+}
+
+export function kernelBloomBlurComputeShader(pairCount: number, useF16 = false): string {
+  const enableHeader = useF16 ? 'enable f16;\n' : '';
+  return /* wgsl */ `${enableHeader}
+struct BloomBlurUniform {
+  step_meta: vec4<f32>,
+  pairs: array<vec4<f32>, 6>,
+};
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+@group(0) @binding(2) var<uniform> u_blur: BloomBlurUniform;
+@group(0) @binding(3) var t_dst: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = textureDimensions(t_dst);
+  if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(dims);
+  let step = u_blur.step_meta.xy;
+${buildUnrolledBloomBlurBody(pairCount, 'uv', useF16)}
+  textureStore(t_dst, vec2<i32>(gid.xy), vec4<f32>(${useF16 ? 'vec3<f32>(acc)' : 'acc'}, 1.0));
+}
+`;
+}
+
+export interface KernelTonemapShaderSpec {
+  readonly mode?: KernelTonemapMode | 'all' | undefined;
+  readonly hasBarrel?: boolean | undefined;
+  readonly hasVignette?: boolean | undefined;
+  readonly hasGrade?: boolean | undefined;
+  readonly hasGrain?: boolean | undefined;
+  readonly outputP3?: boolean | undefined;
+  readonly withColorLut?: boolean | undefined;
+  readonly foldedBloom?: boolean | undefined;
+  readonly useF16?: boolean | undefined;
+  readonly linearLdr?: boolean | undefined;
+}
+
+const TM_ACES_WGSL = /* wgsl */ `fn rrt_and_odt_fit(v: vec3<f32>) -> vec3<f32> {
   let a = v * (v + 0.0245786) - 0.000090537;
   let b = v * (0.983729 * v + 0.4329510) + 0.238081;
   return a / b;
 }
 fn tm_aces(x: vec3<f32>) -> vec3<f32> {
-  // Exact Three.js r187 ACESFilmicToneMapping (Stephen Hill AP1 RRT+ODT with 1/0.6 viewing scale)
-  let aces_in = mat3x3<f32>(
+  const aces_in = mat3x3<f32>(
     vec3<f32>(0.59719, 0.07600, 0.02840),
     vec3<f32>(0.35458, 0.90834, 0.13383),
     vec3<f32>(0.04823, 0.01566, 0.83777),
   );
-  let aces_out = mat3x3<f32>(
+  const aces_out = mat3x3<f32>(
     vec3<f32>( 1.60475, -0.10208, -0.00327),
     vec3<f32>(-0.53108,  1.10813, -0.07276),
     vec3<f32>(-0.07367, -0.00605,  1.07602),
   );
-  let c = aces_out * rrt_and_odt_fit(aces_in * (x / 0.6));
+  let c = aces_out * rrt_and_odt_fit(aces_in * (x * (1.0 / 0.6)));
   return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-fn linear_to_srgb_ch(c: f32) -> f32 {
-  let v = clamp(c, 0.0, 1.0);
-  return select(1.055 * pow(v, 1.0 / 2.4) - 0.055, v * 12.92, v <= 0.0031308);
-}
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-  return vec3<f32>(linear_to_srgb_ch(c.r), linear_to_srgb_ch(c.g), linear_to_srgb_ch(c.b));
-}
-fn srgb_to_linear_ch(c: f32) -> f32 {
-  let v = clamp(c, 0.0, 1.0);
-  return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
-}
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-  return vec3<f32>(srgb_to_linear_ch(c.r), srgb_to_linear_ch(c.g), srgb_to_linear_ch(c.b));
-}
-fn apply_barrel_uv(uv: vec2<f32>) -> vec2<f32> {
-  let strength = u_out.barrel_params.x;
-  if (abs(strength) < 1e-6) {
-    return uv;
-  }
-  let cx = u_out.barrel_params.y;
-  let cy = u_out.barrel_params.z;
-  let inv_r2 = u_out.barrel_params.w;
-  let aspect = u_out.barrel_meta.x;
-  let px = 2.0 * aspect * (uv.x - cx);
-  let py = 2.0 * (uv.y - cy);
-  let scale = (1.0 - strength) / max(1.0 - strength * (px * px + py * py) * inv_r2, 1e-5);
-  return clamp(
-    vec2<f32>(cx + (uv.x - cx) * scale, cy + (uv.y - cy) * scale),
-    vec2<f32>(0.0),
-    vec2<f32>(1.0),
+}`;
+
+const TM_AGX_WGSL = /* wgsl */ `fn tm_agx(x: vec3<f32>) -> vec3<f32> {
+  // Pre-multiplied agx_inset * linear_srgb_to_rec2020 (Khronos / Blender 4.0 / Three.js r187 AgX).
+  const agx_srgb_to_inset = mat3x3<f32>(
+    vec3<f32>(0.5448120801, 0.1404193454, 0.0888171375),
+    vec3<f32>(0.3737974436, 0.7541077834, 0.1788597554),
+    vec3<f32>(0.0813809642, 0.1053967471, 0.7323154272),
   );
-}
-fn tm_agx(x: vec3<f32>) -> vec3<f32> {
-  // Standard Khronos / Blender 4.0 / Three.js r187 Rec.2020 AgX returning linear sRGB.
-  let linear_srgb_to_rec2020 = mat3x3<f32>(
-    vec3<f32>(0.6274, 0.0691, 0.0164),
-    vec3<f32>(0.3293, 0.9195, 0.0880),
-    vec3<f32>(0.0433, 0.0113, 0.8956),
-  );
-  let linear_rec2020_to_srgb = mat3x3<f32>(
+  const linear_rec2020_to_srgb = mat3x3<f32>(
     vec3<f32>( 1.6605, -0.1246, -0.0182),
     vec3<f32>(-0.5876,  1.1329, -0.1006),
     vec3<f32>(-0.0728, -0.0083,  1.1187),
   );
-  let agx_inset = mat3x3<f32>(
-    vec3<f32>(0.856627153315983,  0.137318972929847,  0.11189821299995),
-    vec3<f32>(0.0951212405381588, 0.761241990602591,  0.0767994186031903),
-    vec3<f32>(0.0482516061458583, 0.101439036467562,  0.811302368396859),
-  );
-  let agx_outset = mat3x3<f32>(
+  const agx_outset = mat3x3<f32>(
     vec3<f32>( 1.1271005818144368,  -0.1413297634984383,  -0.14132976349843826),
     vec3<f32>(-0.11060664309660323,  1.157823702216272,   -0.11060664309660294),
     vec3<f32>(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405),
   );
-  var v = agx_inset * (linear_srgb_to_rec2020 * x);
-  v = max(v, vec3<f32>(1e-10));
-  v = clamp((log2(v) + 12.47393) / (4.026069 + 12.47393), vec3<f32>(0.0), vec3<f32>(1.0));
+  var v = max(agx_srgb_to_inset * x, vec3<f32>(1e-10));
+  v = clamp((log2(v) + 12.47393) * (1.0 / (4.026069 + 12.47393)), vec3<f32>(0.0), vec3<f32>(1.0));
   let v2 = v * v;
   let v4 = v2 * v2;
   let poly = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
   let outset = pow(max(agx_outset * poly, vec3<f32>(0.0)), vec3<f32>(2.2));
   return clamp(linear_rec2020_to_srgb * outset, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-fn tm_reinhard(x: vec3<f32>) -> vec3<f32> {
+}`;
+
+const TM_REINHARD_WGSL = /* wgsl */ `fn tm_reinhard(x: vec3<f32>) -> vec3<f32> {
   return x / (vec3<f32>(1.0) + x);
-}
-fn tm_reinhard_extended(x: vec3<f32>) -> vec3<f32> {
+}`;
+
+const TM_REINHARD_EXT_WGSL = /* wgsl */ `fn tm_reinhard_extended(x: vec3<f32>) -> vec3<f32> {
   let luma = dot(x, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let luma_prime = (luma * (1.0 + luma / 16.0)) / (1.0 + luma);
+  let luma_prime = (luma * (1.0 + luma * 0.0625)) / (1.0 + luma);
   let scale = luma_prime / max(luma, 1e-5);
   return clamp(x * scale, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-fn tm_neutral(x: vec3<f32>) -> vec3<f32> {
-  // Exact Khronos PBR Neutral (Three.js r184) including the Fresnel toe offset.
-  let start_c = 0.8 - 0.04;
+}`;
+
+const TM_NEUTRAL_WGSL = /* wgsl */ `fn tm_neutral(x: vec3<f32>) -> vec3<f32> {
+  let start_c = 0.76;
   let x_min = min(x.r, min(x.g, x.b));
   let offset = select(0.04, x_min - 6.25 * x_min * x_min, x_min < 0.08);
   let adjusted = x - vec3<f32>(offset);
   let peak = max(adjusted.r, max(adjusted.g, adjusted.b));
   if (peak < start_c) { return max(adjusted, vec3<f32>(0.0)); }
-  let d = 1.0 - start_c;
-  let new_peak = 1.0 - d * d / (peak + d - start_c);
+  let d = 0.24;
+  let new_peak = 1.0 - (d * d) / (peak + d - start_c);
   var c = adjusted * (new_peak / max(peak, 1e-5));
   let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
   return mix(c, vec3<f32>(new_peak), g);
-}
-const UE_FILM_SLOPE: f32 = 0.88;
-const UE_FILM_TOE: f32 = 0.55;
-const UE_FILM_SHOULDER: f32 = 0.26;
+}`;
+
+const TM_CINEON_WGSL = /* wgsl */ `fn tm_cineon(x: vec3<f32>) -> vec3<f32> {
+  let t = max(vec3<f32>(0.0), x - vec3<f32>(0.004));
+  let c = (t * (6.2 * t + vec3<f32>(0.5))) / (t * (6.2 * t + vec3<f32>(1.7)) + vec3<f32>(0.06));
+  return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}`;
+
+const TM_UE_FILMIC_WGSL = /* wgsl */ `const UE_FILM_SLOPE: f32 = 0.88;
 const UE_FILM_BLACK_CLIP: f32 = 0.0;
 const UE_FILM_WHITE_CLIP: f32 = 0.04;
 const UE_BLUE_CORRECTION: f32 = 0.6;
 const UE_EXPAND_GAMUT: f32 = 1.0;
 const UE_AP1_RGB2Y: vec3<f32> = vec3<f32>(0.2722287168, 0.6740817658, 0.0536895174);
+const UE_TOE_SCALE: f32 = 0.45;
+const UE_SHOULDER_SCALE: f32 = 0.78;
+const UE_TOE_MATCH: f32 = -0.390277232100509;
+const UE_STRAIGHT_MATCH: f32 = 0.9016408684641454;
+const UE_SHOULDER_MATCH: f32 = -0.6061863230095998;
+const UE_TOE_K: f32 = -3.9111111111111114;
+const UE_SHOULDER_K: f32 = 2.2564102564102564;
+const UE_INV_MATCH_SPAN: f32 = 1.0 / (UE_TOE_MATCH - UE_SHOULDER_MATCH);
 fn ue_mul3(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(dot(r0, c), dot(r1, c), dot(r2, c));
 }
@@ -1333,7 +1665,7 @@ fn ue_aces_sat(c: vec3<f32>) -> f32 {
 }
 fn ue_aces_yc(c: vec3<f32>) -> f32 {
   let chroma = sqrt(max(c.b * (c.b - c.g) + c.g * (c.g - c.r) + c.r * (c.r - c.b), 0.0));
-  return (c.r + c.g + c.b + 1.75 * chroma) / 3.0;
+  return (c.r + c.g + c.b + 1.75 * chroma) * (1.0 / 3.0);
 }
 fn ue_aces_sigmoid(x: f32) -> f32 {
   let t = max(1.0 - abs(0.5 * x), 0.0);
@@ -1346,34 +1678,35 @@ fn ue_aces_glow_gain(yc: f32, gain: f32, mid: f32) -> f32 {
 }
 fn ue_aces_hue(c: vec3<f32>) -> f32 {
   if (c.r == c.g && c.g == c.b) { return 0.0; }
-  let h = degrees(atan2(sqrt(3.0) * (c.g - c.b), 2.0 * c.r - c.g - c.b));
+  let h = degrees(atan2(1.7320508076 * (c.g - c.b), 2.0 * c.r - c.g - c.b));
   return select(h, h + 360.0, h < 0.0);
 }
 fn ue_film_tone_map(color_ap1: vec3<f32>) -> vec3<f32> {
   var ap0 = ue_ap0_from_ap1(color_ap1);
   let sat = ue_aces_sat(ap0);
-  let s = ue_aces_sigmoid((sat - 0.4) / 0.2);
+  let s = ue_aces_sigmoid((sat - 0.4) * 5.0);
   ap0 *= 1.0 + ue_aces_glow_gain(ue_aces_yc(ap0), 0.05 * s, 0.08);
   var centered_hue = ue_aces_hue(ap0);
   if (centered_hue > 180.0) { centered_hue -= 360.0; }
-  let hw = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * centered_hue / 135.0));
-  ap0.r += hw * hw * sat * (0.03 - ap0.r) * (1.0 - 0.82);
+  let hw = smoothstep(0.0, 1.0, 1.0 - abs(centered_hue * (2.0 / 135.0)));
+  ap0.r += hw * hw * sat * (0.03 - ap0.r) * 0.18;
   var working = max(ue_ap1_from_ap0(ap0), vec3<f32>(0.0));
   working = mix(vec3<f32>(dot(working, UE_AP1_RGB2Y)), working, 0.96);
-  let toe_scale = 1.0 + UE_FILM_BLACK_CLIP - UE_FILM_TOE;
-  let shoulder_scale = 1.0 + UE_FILM_WHITE_CLIP - UE_FILM_SHOULDER;
-  let bt = (0.18 + UE_FILM_BLACK_CLIP) / toe_scale - 1.0;
-  let toe_match = log2(0.18) * 0.30102999566 - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toe_scale / UE_FILM_SLOPE);
-  let straight_match = (1.0 - UE_FILM_TOE) / UE_FILM_SLOPE - toe_match;
-  let shoulder_match = UE_FILM_SHOULDER / UE_FILM_SLOPE - straight_match;
   let log_col = log2(max(working, vec3<f32>(1e-10))) * 0.30102999566;
-  let straight_col = UE_FILM_SLOPE * (log_col + vec3<f32>(straight_match));
-  var toe_col = vec3<f32>(-UE_FILM_BLACK_CLIP) + (2.0 * toe_scale) / (vec3<f32>(1.0) + exp((-2.0 * UE_FILM_SLOPE / toe_scale) * (log_col - vec3<f32>(toe_match))));
-  var shoulder_col = vec3<f32>(1.0 + UE_FILM_WHITE_CLIP) - (2.0 * shoulder_scale) / (vec3<f32>(1.0) + exp((2.0 * UE_FILM_SLOPE / shoulder_scale) * (log_col - vec3<f32>(shoulder_match))));
-  toe_col = select(straight_col, toe_col, log_col < vec3<f32>(toe_match));
-  shoulder_col = select(straight_col, shoulder_col, log_col > vec3<f32>(shoulder_match));
-  var t = clamp((log_col - vec3<f32>(toe_match)) / (shoulder_match - toe_match), vec3<f32>(0.0), vec3<f32>(1.0));
-  if (shoulder_match < toe_match) { t = vec3<f32>(1.0) - t; }
+  let straight_col = UE_FILM_SLOPE * (log_col + vec3<f32>(UE_STRAIGHT_MATCH));
+  let need_toe = log_col < vec3<f32>(UE_TOE_MATCH);
+  let need_shoulder = log_col > vec3<f32>(UE_SHOULDER_MATCH);
+  var toe_col = straight_col;
+  if (any(need_toe)) {
+    let raw_toe = vec3<f32>(-UE_FILM_BLACK_CLIP) + (2.0 * UE_TOE_SCALE) / (vec3<f32>(1.0) + exp(UE_TOE_K * (log_col - vec3<f32>(UE_TOE_MATCH))));
+    toe_col = select(straight_col, raw_toe, need_toe);
+  }
+  var shoulder_col = straight_col;
+  if (any(need_shoulder)) {
+    let raw_sh = vec3<f32>(1.0 + UE_FILM_WHITE_CLIP) - (2.0 * UE_SHOULDER_SCALE) / (vec3<f32>(1.0) + exp(UE_SHOULDER_K * (log_col - vec3<f32>(UE_SHOULDER_MATCH))));
+    shoulder_col = select(straight_col, raw_sh, need_shoulder);
+  }
+  var t = clamp((log_col - vec3<f32>(UE_SHOULDER_MATCH)) * UE_INV_MATCH_SPAN, vec3<f32>(0.0), vec3<f32>(1.0));
   t = (vec3<f32>(3.0) - 2.0 * t) * t * t;
   var tone = mix(toe_col, shoulder_col, t);
   tone = mix(vec3<f32>(dot(tone, UE_AP1_RGB2Y)), tone, 0.93);
@@ -1397,33 +1730,51 @@ fn tm_ue_filmic(color: vec3<f32>) -> vec3<f32> {
   );
   ap1 = mix(ap1, unblue, UE_BLUE_CORRECTION);
   return clamp(ue_srgb_from_ap1(ap1), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-fn tm_cineon(x: vec3<f32>) -> vec3<f32> {
-  // Exact Three.js r184 OptimizedCineonToneMapping returning linear RGB.
-  let t = max(vec3<f32>(0.0), x - vec3<f32>(0.004));
-  let c = (t * (6.2 * t + vec3<f32>(0.5))) / (t * (6.2 * t + vec3<f32>(1.7)) + vec3<f32>(0.06));
-  return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
-}
-fn out_hash12(p_in: vec2<f32>) -> f32 {
-  var p = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
-  p = p + vec3<f32>(dot(p, p.yzx + vec3<f32>(33.33)));
-  return fract((p.x + p.y) * p.z);
-}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let sample_uv = apply_barrel_uv(in.uv);
-  let hdr = textureSample(t_hdr, s_hdr, sample_uv);
-  let alpha = clamp(hdr.a, 0.0, 1.0);
-  let straight_alpha = u_out.barrel_meta.w > 0.5;
-  let rgb = select(hdr.rgb / max(alpha, 1e-6), hdr.rgb, straight_alpha);
-  let exposed_signed = rgb * u_out.params.w;
-  let wb_signed = vec3<f32>(
-    dot(u_out.wb_r.xyz, exposed_signed),
-    dot(u_out.wb_g.xyz, exposed_signed),
-    dot(u_out.wb_b.xyz, exposed_signed),
-  );
-  let raw = max(wb_signed, vec3<f32>(0.0));
-  let mode = u32(u_out.params.x + 0.5);
+}`;
+
+const TONEMAP_MODE_HELPERS: Readonly<Record<KernelTonemapMode, string>> = {
+  aces: TM_ACES_WGSL,
+  agx: TM_AGX_WGSL,
+  reinhard: TM_REINHARD_WGSL,
+  'reinhard-extended': TM_REINHARD_EXT_WGSL,
+  neutral: TM_NEUTRAL_WGSL,
+  cineon: TM_CINEON_WGSL,
+  'ue-filmic': TM_UE_FILMIC_WGSL,
+  none: '',
+};
+
+const TONEMAP_MODE_DISPATCH: Readonly<Record<KernelTonemapMode, string>> = {
+  aces: '  var ldr = tm_aces(raw);',
+  agx: '  var ldr = tm_agx(raw);',
+  reinhard: '  var ldr = tm_reinhard(raw);',
+  'reinhard-extended': '  var ldr = tm_reinhard_extended(raw);',
+  neutral: '  var ldr = tm_neutral(raw);',
+  cineon: '  var ldr = tm_cineon(raw);',
+  'ue-filmic': '  var ldr = tm_ue_filmic(raw);',
+  none: '  var ldr = wb_signed;',
+};
+
+function buildTonemapModeWgsl(mode: KernelTonemapMode | 'all'): {
+  readonly helpers: string;
+  readonly dispatch: string;
+} {
+  if (mode !== 'all') {
+    return {
+      helpers: TONEMAP_MODE_HELPERS[mode] ?? '',
+      dispatch: TONEMAP_MODE_DISPATCH[mode] ?? '  var ldr = wb_signed;',
+    };
+  }
+  return {
+    helpers: [
+      TM_ACES_WGSL,
+      TM_AGX_WGSL,
+      TM_REINHARD_WGSL,
+      TM_REINHARD_EXT_WGSL,
+      TM_NEUTRAL_WGSL,
+      TM_CINEON_WGSL,
+      TM_UE_FILMIC_WGSL,
+    ].join('\n'),
+    dispatch: `  let mode = u32(u_out.params.x + 0.5);
   var ldr = raw;
   if (mode == 0u) {
     ldr = tm_aces(raw);
@@ -1441,19 +1792,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     ldr = tm_ue_filmic(raw);
   } else {
     ldr = wb_signed;
-  }${lutBlock}
-  if (u_out.params.y > 0.001) {
-    let centered = in.uv * 2.0 - vec2<f32>(1.0);
-    let dist = length(centered);
-    let radius = u_out.wb_r.w;
-    let softness = max(u_out.params.z, 0.001);
-    let vig_t = smoothstep(radius, radius + softness, dist) * clamp(u_out.params.y, 0.0, 1.0);
-    ldr = mix(ldr, u_out.vignette_color.rgb, vig_t);
+  }`,
+  };
+}
+
+function buildTonemapSampleHdrBlock(foldedBloom: boolean, useF16: boolean): string {
+  if (!foldedBloom) return '  let hdr = textureSample(t_hdr, s_hdr, sample_uv);';
+  if (useF16) {
+    return `  let hdr_sample = textureSample(t_hdr, s_hdr, sample_uv);
+  let b_r = f16(clamp(u_bloom.params.z, 0.0, 1.0));
+  let b_s = f16(clamp(u_bloom.params.y * (1.0 / 3.0), 0.0, 65504.0));
+  let b_sum =
+    mix(1.0h, 0.2h, b_r) * vec3<f16>(clamp(textureSampleLevel(t_bloom_mip0, s_hdr, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) +
+    mix(0.8h, 0.4h, b_r) * vec3<f16>(clamp(textureSampleLevel(t_bloom_mip1, s_hdr, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) +
+    mix(0.6h, 0.6h, b_r) * vec3<f16>(clamp(textureSampleLevel(t_bloom_mip2, s_hdr, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) +
+    mix(0.4h, 0.8h, b_r) * vec3<f16>(clamp(textureSampleLevel(t_bloom_mip3, s_hdr, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))) +
+    mix(0.2h, 1.0h, b_r) * vec3<f16>(clamp(textureSampleLevel(t_bloom_mip4, s_hdr, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0)));
+  let hdr = vec4<f32>(hdr_sample.rgb + vec3<f32>(b_sum * b_s), 1.0);`;
   }
-  let output_p3 = u_out.grain_meta.z > 0.5;
+  return `  let hdr_sample = textureSample(t_hdr, s_hdr, sample_uv);
+  let b_r = u_bloom.params.z;
+  let b_sum =
+    mix(1.0, 0.2, b_r) * textureSampleLevel(t_bloom_mip0, s_hdr, sample_uv, 0.0).rgb +
+    mix(0.8, 0.4, b_r) * textureSampleLevel(t_bloom_mip1, s_hdr, sample_uv, 0.0).rgb +
+    mix(0.6, 0.6, b_r) * textureSampleLevel(t_bloom_mip2, s_hdr, sample_uv, 0.0).rgb +
+    mix(0.4, 0.8, b_r) * textureSampleLevel(t_bloom_mip3, s_hdr, sample_uv, 0.0).rgb +
+    mix(0.2, 1.0, b_r) * textureSampleLevel(t_bloom_mip4, s_hdr, sample_uv, 0.0).rgb;
+  let hdr = vec4<f32>(hdr_sample.rgb + b_sum * (u_bloom.params.y * (1.0 / 3.0)), 1.0);`;
+}
+
+function buildTonemapOutputTail(
+  linearLdr: boolean,
+  outputP3: boolean,
+  hasGrade: boolean,
+  hasGrain: boolean,
+): string {
+  if (linearLdr) {
+    return `  let ldr_clamped = clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0));
+  let ldr_rgb = select(ldr_clamped * alpha, ldr_clamped, straight_alpha);
+  return vec4<f32>(ldr_rgb, alpha);`;
+  }
+  const p3Block = outputP3
+    ? `  let output_p3 = u_out.grain_meta.z > 0.5;
   var display_linear = select(ldr, LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 * ldr, output_p3);
-  display_linear = clamp(display_linear, vec3<f32>(0.0), vec3<f32>(1.0));
-  var encoded = linear_to_srgb(display_linear);
+  display_linear = clamp(display_linear, vec3<f32>(0.0), vec3<f32>(1.0));`
+    : '  let display_linear = clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0));';
+  const gradeBlock = hasGrade
+    ? `
   let has_grade =
     any(u_out.shadow_tint.rgb != vec3<f32>(0.0)) ||
     abs(u_out.wb_g.w - 1.0) > 0.001 ||
@@ -1467,7 +1852,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       encoded = mix(c, c * c * (vec3<f32>(3.0) - 2.0 * c), u_out.wb_b.w);
     }
     encoded = clamp(encoded, vec3<f32>(0.0), vec3<f32>(1.0));
-  }
+  }`
+    : '';
+  const grainBlock = hasGrain
+    ? `
   let grain_i = u_out.vignette_color.w;
   if (grain_i > 0.0001) {
     let px = floor((in.pos.xy - vec2<f32>(0.5)) / max(u_out.grain_meta.x, 1.0)) + vec2<f32>(0.5);
@@ -1476,32 +1864,182 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let luma = dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
     let weight = mix(1.0, 0.30, smoothstep(0.25, 0.9, luma)) * (0.35 + 0.65 * smoothstep(0.0, 0.08, luma));
     encoded = clamp(encoded + vec3<f32>(grain * grain_i * weight), vec3<f32>(0.0), vec3<f32>(1.0));
-  }
+  }`
+    : '';
+  return `${p3Block}
+  var encoded = linear_to_srgb(display_linear);${gradeBlock}${grainBlock}
   let out_rgb = select(encoded * alpha, encoded, straight_alpha);
-  return vec4<f32>(out_rgb, alpha);
+  return vec4<f32>(out_rgb, alpha);`;
+}
+
+function buildTonemapSrgbHelpers(useF16: boolean): string {
+  if (useF16) {
+    return `fn linear_to_srgb(color: vec3<f32>) -> vec3<f32> {
+  let c = vec3<f16>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let low = c * 12.92h;
+  let high = 1.055h * pow(max(c, vec3<f16>(1e-4h)), vec3<f16>(0.41666667h)) - 0.055h;
+  return vec3<f32>(select(high, low, c <= vec3<f16>(0.0031308h)));
+}
+fn srgb_to_linear(color: vec3<f32>) -> vec3<f32> {
+  let c = vec3<f16>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let high = pow((c + 0.055h) / 1.055h, vec3<f16>(2.4h));
+  let low = c / 12.92h;
+  return vec3<f32>(select(high, low, c <= vec3<f16>(0.04045h)));
+}`;
+  }
+  return `fn linear_to_srgb_ch(c: f32) -> f32 {
+  let v = clamp(c, 0.0, 1.0);
+  return select(1.055 * pow(v, 1.0 / 2.4) - 0.055, v * 12.92, v <= 0.0031308);
+}
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(linear_to_srgb_ch(c.r), linear_to_srgb_ch(c.g), linear_to_srgb_ch(c.b));
+}
+fn srgb_to_linear_ch(c: f32) -> f32 {
+  let v = clamp(c, 0.0, 1.0);
+  return select(pow((v + 0.055) / 1.055, 2.4), v / 12.92, v <= 0.04045);
+}
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(srgb_to_linear_ch(c.r), srgb_to_linear_ch(c.g), srgb_to_linear_ch(c.b));
+}`;
+}
+
+export function buildKernelTonemapShader(spec: KernelTonemapShaderSpec = {}): string {
+  const mode = spec.mode ?? 'all';
+  const linearLdr = spec.linearLdr === true;
+  const hasBarrel = !linearLdr && spec.hasBarrel !== false;
+  const hasVignette = spec.hasVignette !== false;
+  const hasGrade = !linearLdr && spec.hasGrade !== false;
+  const hasGrain = !linearLdr && spec.hasGrain !== false;
+  const outputP3 = !linearLdr && spec.outputP3 !== false;
+  const withColorLut = spec.withColorLut === true;
+  const foldedBloom = spec.foldedBloom === true;
+  const useF16 = spec.useF16 === true;
+
+  const enableHeader = useF16 ? 'enable f16;\n' : '';
+  const lutBinding = withColorLut ? '\n@group(0) @binding(5) var t_lut: texture_3d<f32>;' : '';
+  const bloomBindings = foldedBloom
+    ? `
+struct BloomFoldUniform {
+  params: vec4<f32>,
+};
+@group(0) @binding(6) var<uniform> u_bloom: BloomFoldUniform;
+@group(0) @binding(7) var t_bloom_mip0: texture_2d<f32>;
+@group(0) @binding(8) var t_bloom_mip1: texture_2d<f32>;
+@group(0) @binding(9) var t_bloom_mip2: texture_2d<f32>;
+@group(0) @binding(10) var t_bloom_mip3: texture_2d<f32>;
+@group(0) @binding(11) var t_bloom_mip4: texture_2d<f32>;`
+    : '';
+  const barrelHelper = hasBarrel
+    ? `fn apply_barrel_uv(uv: vec2<f32>) -> vec2<f32> {
+  let strength = u_out.barrel_params.x;
+  if (abs(strength) < 1e-6) {
+    return uv;
+  }
+  let cx = u_out.barrel_params.y;
+  let cy = u_out.barrel_params.z;
+  let inv_r2 = u_out.barrel_params.w;
+  let aspect = u_out.barrel_meta.x;
+  let px = 2.0 * aspect * (uv.x - cx);
+  let py = 2.0 * (uv.y - cy);
+  let scale = (1.0 - strength) / max(1.0 - strength * (px * px + py * py) * inv_r2, 1e-5);
+  return clamp(
+    vec2<f32>(cx + (uv.x - cx) * scale, cy + (uv.y - cy) * scale),
+    vec2<f32>(0.0),
+    vec2<f32>(1.0),
+  );
+}`
+    : '';
+  const grainHelper = hasGrain
+    ? `fn out_hash12(p_in: vec2<f32>) -> f32 {
+  var p = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
+  p = p + vec3<f32>(dot(p, p.yzx + vec3<f32>(33.33)));
+  return fract((p.x + p.y) * p.z);
+}`
+    : '';
+  const p3Matrix = outputP3
+    ? `
+const LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 = mat3x3<f32>(
+  vec3<f32>(0.8224621, 0.0331941, 0.0170827),
+  vec3<f32>(0.1775380, 0.9668058, 0.0723974),
+  vec3<f32>(0.0000000, 0.0000000, 0.9105199),
+);`
+    : '';
+  const lutBlock = withColorLut
+    ? `
+  if (u_out.barrel_meta.y > 0.0001 && u_out.barrel_meta.z >= 2.0) {
+    let srgb_in = linear_to_srgb(clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let n = u_out.barrel_meta.z;
+    let uvw = (srgb_in * (n - 1.0) + vec3<f32>(0.5)) / n;
+    let lut_srgb = textureSampleLevel(t_lut, s_hdr, uvw, 0.0).rgb;
+    let lut_lin = srgb_to_linear(lut_srgb);
+    ldr = mix(ldr, lut_lin, clamp(u_out.barrel_meta.y, 0.0, 1.0));
+  }`
+    : '';
+  const vignetteBlock = hasVignette
+    ? `
+  if (u_out.params.y > 0.001) {
+    let centered = in.uv * 2.0 - vec2<f32>(1.0);
+    let dist = length(centered);
+    let radius = u_out.wb_r.w;
+    let softness = max(u_out.params.z, 0.001);
+    let vig_t = smoothstep(radius, radius + softness, dist) * clamp(u_out.params.y, 0.0, 1.0);
+    ldr = mix(ldr, u_out.vignette_color.rgb, vig_t);
+  }`
+    : '';
+  const tmMode = buildTonemapModeWgsl(mode);
+  const tailBlock = buildTonemapOutputTail(linearLdr, outputP3, hasGrade, hasGrain);
+
+  return /* wgsl */ `${enableHeader}
+struct OutputUniform {
+  params: vec4<f32>,
+  wb_r: vec4<f32>,
+  wb_g: vec4<f32>,
+  wb_b: vec4<f32>,
+  vignette_color: vec4<f32>,
+  grain_meta: vec4<f32>,
+  shadow_tint: vec4<f32>,
+  barrel_params: vec4<f32>,
+  barrel_meta: vec4<f32>,
+};${p3Matrix}
+@group(0) @binding(0) var t_hdr: texture_2d<f32>;
+@group(0) @binding(1) var s_hdr: sampler;
+@group(0) @binding(2) var<uniform> u_out: OutputUniform;${lutBinding}${bloomBindings}
+${KERNEL_FULLSCREEN_TRIANGLE}
+${buildTonemapSrgbHelpers(useF16)}
+${barrelHelper}
+${tmMode.helpers}
+${grainHelper}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let sample_uv = ${hasBarrel ? 'apply_barrel_uv(in.uv)' : 'in.uv'};
+${buildTonemapSampleHdrBlock(foldedBloom, useF16)}
+  let alpha = clamp(hdr.a, 0.0, 1.0);
+  let straight_alpha = u_out.barrel_meta.w > 0.5;
+  let rgb = select(hdr.rgb / max(alpha, 1e-6), hdr.rgb, straight_alpha);
+  let exposed_signed = rgb * u_out.params.w;
+  let wb_signed = vec3<f32>(
+    dot(u_out.wb_r.xyz, exposed_signed),
+    dot(u_out.wb_g.xyz, exposed_signed),
+    dot(u_out.wb_b.xyz, exposed_signed),
+  );
+  let raw = max(wb_signed, vec3<f32>(0.0));
+${tmMode.dispatch}${lutBlock}${vignetteBlock}
+${tailBlock}
 }
 `;
 }
 
-function kernelTonemapLinearLdrShader(base: string): string {
-  return base
-    .replace('  let sample_uv = apply_barrel_uv(in.uv);', '  let sample_uv = in.uv;')
-    .replace(
-      / {2}let output_p3 = u_out\.grain_meta\.z > 0\.5;[\s\S]*?return vec4<f32>\(out_rgb, alpha\);/,
-      '  let ldr_clamped = clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0));\n  let ldr_rgb = select(ldr_clamped * alpha, ldr_clamped, straight_alpha);\n  return vec4<f32>(ldr_rgb, alpha);',
-    );
-}
-
 /** Multi-curve Output Transform supporting ACES, AgX, Reinhard, Neutral, and None + optional Vignette. */
-export const WGSL_KERNEL_TONEMAP_OUTPUT = kernelTonemapOutputShader(false);
-export const WGSL_KERNEL_TONEMAP_OUTPUT_LUT = kernelTonemapOutputShader(true);
-
-export const WGSL_KERNEL_TONEMAP_LINEAR_LDR = kernelTonemapLinearLdrShader(
-  WGSL_KERNEL_TONEMAP_OUTPUT,
-);
-export const WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT = kernelTonemapLinearLdrShader(
-  WGSL_KERNEL_TONEMAP_OUTPUT_LUT,
-);
+export const WGSL_KERNEL_TONEMAP_OUTPUT = buildKernelTonemapShader({ withColorLut: false });
+export const WGSL_KERNEL_TONEMAP_OUTPUT_LUT = buildKernelTonemapShader({ withColorLut: true });
+export const WGSL_KERNEL_TONEMAP_LINEAR_LDR = buildKernelTonemapShader({
+  withColorLut: false,
+  linearLdr: true,
+});
+export const WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT = buildKernelTonemapShader({
+  withColorLut: true,
+  linearLdr: true,
+});
 
 export const WGSL_KERNEL_FXAA = kernelFxaaShader(true);
 

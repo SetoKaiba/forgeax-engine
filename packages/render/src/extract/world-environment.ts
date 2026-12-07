@@ -116,6 +116,9 @@ const environmentCandidatesOfQuery = createEnvironmentQuery({
   read: [Atmosphere],
   optional: [GlobalTransform],
 });
+const extractAtmosphereShadowQuery = createEnvironmentQuery({ read: [Atmosphere] });
+
+const ATMOSPHERE_NIGHT_SHADOW_EXTINCTION_SIN = Math.sin((-3 * Math.PI) / 180);
 
 type WorldInternalView = ReturnType<typeof createWorldInternalView>;
 type RgbTuple = readonly [number, number, number];
@@ -270,7 +273,12 @@ function extractWorldLighting(
     lightTextureSlices,
   );
 
-  const directionalShadow = directionalShadowSource(sun, directionalShadowError);
+  const atmosphereMinElevationSin = extractAtmosphereMinElevationSin(world);
+  const directionalShadow = directionalShadowSource(
+    sun,
+    directionalShadowError,
+    atmosphereMinElevationSin,
+  );
   const pointShadowSnapshots = extractPointShadows(world, worldInternal, cache);
   const castsShadow = sun.castShadow === true;
 
@@ -1330,19 +1338,56 @@ function directionalCsmConfigOf(
   });
 }
 
+/** Minimum ground-reference solar elevation sine when the active Atmosphere opts into below-horizon shadow culling. */
+function extractAtmosphereMinElevationSin(world: World): number | undefined {
+  for (const span of extractAtmosphereShadowQuery(world).unwrap().spans().unwrap()) {
+    if (span.entities.length === 0) continue;
+    const columns = span.get(Atmosphere);
+    if (columns.cullSunShadowBelowHorizon[0] !== 1) return undefined;
+    const minDegrees = columns.transmittanceMinLightElevationDegrees[0] ?? -90;
+    return Math.sin((minDegrees * Math.PI) / 180);
+  }
+  return undefined;
+}
+
+function directionalShadowExtinguished(
+  directional: DirectionalLightSnapshot,
+  atmosphereMinElevationSin: number | undefined,
+): boolean {
+  // DirectionalLight.color is already pre-multiplied by intensity during extraction.
+  const effectiveIrradiance = Math.max(
+    directional.color[0] ?? 0,
+    directional.color[1] ?? 0,
+    directional.color[2] ?? 0,
+  );
+  if (!(directional.intensity > 0) || !(effectiveIrradiance > 0)) {
+    return true;
+  }
+  if (atmosphereMinElevationSin === undefined) return false;
+  const dir = directional.direction;
+  const length = Math.hypot(dir[0] ?? 0, dir[1] ?? 0, dir[2] ?? 0);
+  if (length <= 1e-6) return false;
+  // DirectionalLight.direction is outgoing (light travel); -dir.y / length is sin(sun elevation).
+  const sunElevationSin = Math.max(-(dir[1] ?? 0) / length, atmosphereMinElevationSin);
+  return sunElevationSin < ATMOSPHERE_NIGHT_SHADOW_EXTINCTION_SIN;
+}
+
 /**
  * The shadow configuration and direction a view fits its cascades from,
- * gated on the sun-lane owner's castShadow (default false) and a valid config.
+ * gated on the sun-lane owner's castShadow (default false), valid config,
+ * positive irradiance, and optional below-horizon extinction under Atmosphere.
  */
 function directionalShadowSource(
   sun: DirectionalExtraction,
   shadowError: LightValidationError | undefined,
+  atmosphereMinElevationSin: number | undefined,
 ) {
   const { directional, shadowFields: sf } = sun;
   if (directional === undefined || sun.castShadow !== true || shadowError !== undefined) {
     return undefined;
   }
   if (sf === undefined) return undefined;
+  if (directionalShadowExtinguished(directional, atmosphereMinElevationSin)) return undefined;
   return {
     directionalCsmConfig: directionalCsmConfigOf(sf),
     directionalCsmDirection: directional.direction,

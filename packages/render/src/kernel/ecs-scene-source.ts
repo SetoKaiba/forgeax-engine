@@ -57,6 +57,7 @@ import { EcsPointsSync } from './ecs-points-sync';
 import { EcsSkinSync } from './ecs-skin-sync';
 import { EcsTerrainSync } from './ecs-terrain-sync';
 import { EcsWaterSync } from './ecs-water-sync';
+import { isWorldTransformsPrePropagated } from './pre-propagated-worlds';
 
 export interface EcsSceneSourceSkinBinding {
   readonly skinKey?: KernelResourceKey | undefined;
@@ -90,6 +91,8 @@ export interface EcsSceneSourceSyncStats {
   readonly removed: number;
   readonly trackedEntities: number;
   readonly fullScan: boolean;
+  readonly trackedMaterials?: number | undefined;
+  readonly dirtyMaterials?: number | undefined;
 }
 
 type RenderableQuery = Query<
@@ -193,6 +196,15 @@ interface TrackedInstanceRange {
   readonly baseId: number;
   readonly count: number;
   readonly subCount: number;
+  readonly spriteInstanced: boolean;
+  readonly meshKey: KernelResourceKey;
+  readonly materialKeys: readonly KernelResourceKey[];
+  readonly submeshIndices: readonly number[];
+  readonly castShadow: boolean;
+  readonly receiveShadow: boolean;
+  readonly frustumCulled: boolean;
+  readonly layerMask: number;
+  readonly lightingChannels: number;
 }
 
 /**
@@ -236,11 +248,13 @@ export class EcsSceneSource {
   private nextInstanceSyntheticId = 0x1000_0000;
   private defaultMaterialRegistered = false;
   private readonly upsertedThisFrame = new Set<EntityHandle>();
+  private readonly reboundThisFrame = new Set<EntityHandle>();
   private readonly upsertScratch: KernelStandardRenderObjectInput[] = [];
   private readonly removedScratch: number[] = [];
   private dirtyIds = new Int32Array(256);
   private dirtyMatrices = new Float32Array(256 * 16);
   private dirtyCount = 0;
+  private readonly worldMatScratch = new Float32Array(16);
   private syncStats: EcsSceneSourceSyncStats = {
     upserts: 0,
     dirtyTransforms: 0,
@@ -415,13 +429,15 @@ export class EcsSceneSource {
     world: World,
     options?: EcsSceneSourceSyncOptions,
   ): Result<KernelSceneSourceSyncMeta, KernelError> {
-    if (this.autoPropagateTransforms) {
+    if (this.autoPropagateTransforms && !isWorldTransformsPrePropagated(world)) {
       propagateTransforms(world);
     }
     this.upsertScratch.length = 0;
     this.removedScratch.length = 0;
     this.upsertedThisFrame.clear();
+    this.reboundThisFrame.clear();
     this.dirtyCount = 0;
+    this.assetSync.beginFrame();
 
     const fullScan = this.ensureQueriesForWorld(world);
     const queries = this.compiled;
@@ -452,27 +468,12 @@ export class EcsSceneSource {
     ) {
       queries.all.forEach((row) => {
         if (newlySkinned?.has(row.entity) === true || morphChanged?.has(row.entity) === true) {
-          this.visitUpsertRow(world, row);
+          this.visitUpsertRow(world, row, true);
         }
       });
     }
     if (this.autoSyncAssets) {
-      const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world);
-      const replacedMatKeys = this.assetSync.consumeReplacedMaterialKeys();
-      if (
-        (replacedMeshKeys !== undefined && replacedMeshKeys.size > 0) ||
-        (replacedMatKeys !== undefined && replacedMatKeys.size > 0)
-      ) {
-        queries.all.forEach((row) => {
-          const meshMatch = replacedMeshKeys?.has(Number(row.get(MeshFilter).assetHandle)) === true;
-          const matMatch =
-            replacedMatKeys !== undefined &&
-            row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
-          if (meshMatch || matMatch) {
-            this.visitUpsertRow(world, row);
-          }
-        });
-      }
+      this.syncReplacedAssets(world, queries);
       this.syncDerivedGeometry(world, options?.elapsedSeconds ?? 0);
       this.lodSync.syncFrame(world, this.assetSync, this.upsertScratch, this.removedScratch);
     }
@@ -488,6 +489,7 @@ export class EcsSceneSource {
       deltaSeconds: options?.deltaSeconds,
     });
     if (res.ok) {
+      const matStats = this.assetSync.getMaterialSyncStats();
       this.syncStats = {
         upserts: this.upsertScratch.length,
         dirtyTransforms: this.dirtyCount,
@@ -497,6 +499,8 @@ export class EcsSceneSource {
           this.trackedInstanceRanges.size +
           this.lodSync.trackedCount,
         fullScan,
+        trackedMaterials: matStats.trackedMaterials,
+        dirtyMaterials: matStats.dirtyMaterials,
       };
     }
     return res;
@@ -529,6 +533,7 @@ export class EcsSceneSource {
     this.activeVisibility = undefined;
     this.activeExcludedEntities = undefined;
     this.upsertedThisFrame.clear();
+    this.reboundThisFrame.clear();
     this.upsertScratch.length = 0;
     this.removedScratch.length = 0;
     this.dirtyCount = 0;
@@ -789,6 +794,7 @@ export class EcsSceneSource {
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    forceRebind: boolean,
   ): boolean {
     const instTransforms =
       instances !== undefined && instances.transforms.length >= 16
@@ -813,6 +819,7 @@ export class EcsSceneSource {
         layerMask,
         lightingChannels,
       );
+      this.reboundThisFrame.add(entity);
       return true;
     }
     this.lodSync.removeEntity(entity, this.removedScratch);
@@ -830,14 +837,22 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        forceRebind,
       );
       return true;
     }
     return false;
   }
 
-  private admitStandardUpsert(world: World, entity: EntityHandle, meshKey: number): boolean {
-    if (this.upsertedThisFrame.has(entity)) return false;
+  private admitStandardUpsert(
+    world: World,
+    entity: EntityHandle,
+    meshKey: number,
+    forceRebind: boolean,
+  ): boolean {
+    if (forceRebind ? this.reboundThisFrame.has(entity) : this.upsertedThisFrame.has(entity)) {
+      return false;
+    }
     if (world.hasComponent(entity, Points) || meshKey === 0) {
       this.removeTrackedEntity(entity);
       this.upsertedThisFrame.add(entity);
@@ -853,22 +868,45 @@ export class EcsSceneSource {
     return true;
   }
 
+  private syncReplacedAssets(world: World, queries: CompiledWorldQueries): void {
+    const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world);
+    const replacedMatKeys = this.assetSync.consumeReplacedMaterialKeys();
+    const hasMesh = replacedMeshKeys !== undefined && replacedMeshKeys.size > 0;
+    const hasMat = replacedMatKeys !== undefined && replacedMatKeys.size > 0;
+    if (!hasMesh && !hasMat) return;
+    queries.all.forEach((row) => {
+      const meshMatch = hasMesh && replacedMeshKeys.has(Number(row.get(MeshFilter).assetHandle));
+      const matMatch =
+        hasMat && row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
+      if (meshMatch || matMatch) {
+        this.visitUpsertRow(world, row, true);
+      }
+    });
+  }
+
+  private clearStaleInstanceRange(entity: EntityHandle): void {
+    const staleRange = this.trackedInstanceRanges.get(entity);
+    if (staleRange === undefined) return;
+    for (let i = 0; i < staleRange.count; i++) {
+      this.removedScratch.push(staleRange.baseId + i);
+    }
+    this.trackedInstanceRanges.delete(entity);
+  }
+
   private visitUpsertRow(
     world: World,
     row: Parameters<Parameters<RenderableQuery['forEach']>[0]>[0],
+    forceRebind = false,
   ): void {
     const entity = row.entity;
     const filter = row.get(MeshFilter);
     const meshKey = Number(filter.assetHandle);
-    if (!this.admitStandardUpsert(world, entity, meshKey)) return;
+    if (!this.admitStandardUpsert(world, entity, meshKey, forceRebind)) return;
     const renderer = row.get(MeshRenderer);
     const matHandles = renderer.materials;
-    if (this.autoSyncAssets) {
-      this.assetSync.ensureMesh(world, filter.assetHandle);
-    }
+    const effectiveRebind =
+      forceRebind || (this.autoSyncAssets && this.assetSync.ensureMesh(world, filter.assetHandle));
     const shadowPart = row.get(ShadowParticipation);
-    const worldMatrix = new Float32Array(16);
-    writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), worldMatrix, 0);
     const castShadow = shadowPart === undefined ? true : shadowPart.cast !== false;
     const receiveShadow = shadowPart === undefined ? true : shadowPart.receive !== false;
     const layerMask = renderer.renderLayers >>> 0 || 1;
@@ -880,19 +918,19 @@ export class EcsSceneSource {
         ? { skinKey: entity, skinInLocalSpace: false }
         : undefined);
     const spriteInst = row.get(SpriteInstances);
-    const layerComp = row.get(Layer);
-    const layerValue = layerComp === undefined ? 0 : layerComp.value;
+    const layerValue = row.get(Layer)?.value ?? 0;
     if (
       spriteInst !== undefined &&
       spriteInst.transforms.length >= 16 &&
       spriteInst.regions.length >= 4
     ) {
+      writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.worldMatScratch, 0);
       this.emitSpriteInstancedUpserts(
         world,
         entity,
         meshKey,
         matHandles,
-        worldMatrix,
+        this.worldMatScratch,
         spriteInst.transforms,
         spriteInst.regions,
         layerValue,
@@ -901,9 +939,14 @@ export class EcsSceneSource {
         lightingChannels,
       );
       this.upsertedThisFrame.add(entity);
+      this.reboundThisFrame.add(entity);
       return;
     }
     const effectiveMeshKey = this.morphSync.getMorphedMeshKey(entity) ?? meshKey;
+    const instances = row.get(Instances);
+    const isInstanced = instances !== undefined && instances.transforms.length >= 16;
+    const poseMat = isInstanced ? this.worldMatScratch : new Float32Array(16);
+    writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), poseMat, 0);
     if (
       this.tryEmitLodOrInstanced(
         world,
@@ -911,27 +954,22 @@ export class EcsSceneSource {
         meshKey,
         effectiveMeshKey,
         matHandles,
-        worldMatrix,
-        row.get(Instances),
+        poseMat,
+        instances,
         skin !== undefined,
         castShadow,
         receiveShadow,
         renderer.frustumCulled !== false,
         layerMask,
         lightingChannels,
+        effectiveRebind,
       )
     ) {
       this.upsertedThisFrame.add(entity);
       return;
     }
-    // Entity switched from instanced back to regular: clear old synthetic IDs.
-    const staleRange = this.trackedInstanceRanges.get(entity);
-    if (staleRange !== undefined) {
-      for (let i = 0; i < staleRange.count; i++) {
-        this.removedScratch.push(staleRange.baseId + i);
-      }
-      this.trackedInstanceRanges.delete(entity);
-    }
+    const worldMatrix = isInstanced ? new Float32Array(poseMat) : poseMat;
+    this.clearStaleInstanceRange(entity);
     const regionOverride = row.get(SpriteRegionOverride)?.region;
     this.emitRegularUpserts(
       world,
@@ -950,6 +988,7 @@ export class EcsSceneSource {
       lightingChannels,
     );
     this.upsertedThisFrame.add(entity);
+    this.reboundThisFrame.add(entity);
   }
 
   private resolveSubmeshMaterials(
@@ -1190,7 +1229,17 @@ export class EcsSceneSource {
       baseId,
       count: instanceCount,
       subCount: 1,
+      spriteInstanced: true,
+      meshKey,
+      materialKeys: [primary.matKey],
+      submeshIndices: [primary.subIdx],
+      castShadow: false,
+      receiveShadow: false,
+      frustumCulled,
+      layerMask,
+      lightingChannels,
     });
+    this.reboundThisFrame.add(entity);
   }
 
   private ensureDefaultMaterial(): void {
@@ -1203,6 +1252,85 @@ export class EcsSceneSource {
       unlit: true,
     });
     if (res.ok) this.defaultMaterialRegistered = true;
+  }
+
+  private canUpdateInstancedInPlace(
+    prev: TrackedInstanceRange,
+    instanceCount: number,
+    renderMeshKey: KernelResourceKey,
+    validMats: readonly {
+      readonly subIdx: number;
+      readonly matKey: KernelResourceKey;
+      readonly rawMatKey: number;
+    }[],
+    castShadow: boolean,
+    receiveShadow: boolean,
+    frustumCulled: boolean,
+    layerMask: number,
+    lightingChannels: number,
+  ): boolean {
+    if (
+      prev.spriteInstanced ||
+      prev.subCount !== validMats.length ||
+      prev.count !== instanceCount * validMats.length ||
+      prev.meshKey !== renderMeshKey ||
+      prev.castShadow !== castShadow ||
+      prev.receiveShadow !== receiveShadow ||
+      prev.frustumCulled !== frustumCulled ||
+      prev.layerMask !== layerMask ||
+      prev.lightingChannels !== lightingChannels
+    ) {
+      return false;
+    }
+    for (let m = 0; m < validMats.length; m++) {
+      const entry = validMats[m];
+      if (
+        entry === undefined ||
+        prev.materialKeys[m] !== entry.matKey ||
+        prev.submeshIndices[m] !== entry.subIdx ||
+        (entry.rawMatKey > 0 && this.assetSync.isMaterialReplaced(entry.rawMatKey))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private writeInstancedDirtyTransforms(
+    range: TrackedInstanceRange,
+    entityWorld: Float32Array,
+    transforms: Float32Array,
+  ): void {
+    const instanceCount = Math.floor(range.count / range.subCount);
+    if (instanceCount <= 0 || transforms.length < instanceCount * 16) return;
+    this.ensureDirtyCapacity(this.dirtyCount + range.count);
+    const identityEntity = isIdentityMat4(entityWorld);
+    if (identityEntity && range.subCount === 1) {
+      this.dirtyMatrices.set(transforms.subarray(0, range.count * 16), this.dirtyCount * 16);
+      const baseDirty = this.dirtyCount;
+      const baseId = range.baseId;
+      for (let i = 0; i < range.count; i++) {
+        this.dirtyIds[baseDirty + i] = baseId + i;
+      }
+      this.dirtyCount += range.count;
+      return;
+    }
+    for (let i = 0; i < instanceCount; i++) {
+      const baseSlot = this.dirtyCount + i * range.subCount;
+      const baseOffset = baseSlot * 16;
+      if (identityEntity) {
+        this.dirtyMatrices.set(transforms.subarray(i * 16, i * 16 + 16), baseOffset);
+      } else {
+        multiplyMat4Into(entityWorld, transforms, i * 16, this.dirtyMatrices, baseOffset);
+      }
+      this.dirtyIds[baseSlot] = range.baseId + i * range.subCount;
+      for (let s = 1; s < range.subCount; s++) {
+        const dst = (baseSlot + s) * 16;
+        this.dirtyMatrices.copyWithin(dst, baseOffset, baseOffset + 16);
+        this.dirtyIds[baseSlot + s] = range.baseId + i * range.subCount + s;
+      }
+    }
+    this.dirtyCount += range.count;
   }
 
   private emitInstancedUpserts(
@@ -1218,12 +1346,38 @@ export class EcsSceneSource {
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    forceRebind = false,
   ): void {
-    this.removeTrackedEntity(entity);
     const instanceCount = Math.floor(transforms.length / 16);
-    if (instanceCount <= 0) return;
+    if (instanceCount <= 0) {
+      this.removeTrackedEntity(entity);
+      return;
+    }
     const validMats = this.resolveSubmeshMaterials(world, entity, meshKey, matHandles);
-    if (validMats.length === 0) return;
+    if (validMats.length === 0) {
+      this.removeTrackedEntity(entity);
+      return;
+    }
+    const prevRange = this.trackedInstanceRanges.get(entity);
+    if (
+      !forceRebind &&
+      prevRange !== undefined &&
+      this.canUpdateInstancedInPlace(
+        prevRange,
+        instanceCount,
+        renderMeshKey,
+        validMats,
+        castShadow,
+        receiveShadow,
+        frustumCulled,
+        layerMask,
+        lightingChannels,
+      )
+    ) {
+      this.writeInstancedDirtyTransforms(prevRange, entityWorld, transforms);
+      return;
+    }
+    this.removeTrackedEntity(entity);
     const totalObjects = instanceCount * validMats.length;
     const baseId = this.nextInstanceSyntheticId;
     this.nextInstanceSyntheticId += totalObjects;
@@ -1262,7 +1416,17 @@ export class EcsSceneSource {
       baseId,
       count: totalObjects,
       subCount: validMats.length,
+      spriteInstanced: false,
+      meshKey: renderMeshKey,
+      materialKeys: validMats.map((entry) => entry.matKey),
+      submeshIndices: validMats.map((entry) => entry.subIdx),
+      castShadow,
+      receiveShadow,
+      frustumCulled,
+      layerMask,
+      lightingChannels,
     });
+    this.reboundThisFrame.add(entity);
   }
 
   private ensureDirtyCapacity(needed: number): void {
@@ -1296,30 +1460,13 @@ export class EcsSceneSource {
     const instRange = this.trackedInstanceRanges.get(entity);
     if (instRange !== undefined) {
       const instances = row.get(Instances);
-      if (instances !== undefined && instances.transforms.length >= 16) {
-        const entityWorld = new Float32Array(16);
-        writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), entityWorld, 0);
-        this.ensureDirtyCapacity(this.dirtyCount + instRange.count);
-        const instanceCount = Math.floor(instRange.count / instRange.subCount);
-        for (let i = 0; i < instanceCount; i++) {
-          const baseOffset = (this.dirtyCount + i * instRange.subCount) * 16;
-          multiplyMat4Into(
-            entityWorld,
-            instances.transforms,
-            i * 16,
-            this.dirtyMatrices,
-            baseOffset,
-          );
-          this.dirtyIds[this.dirtyCount + i * instRange.subCount] =
-            instRange.baseId + i * instRange.subCount;
-          for (let s = 1; s < instRange.subCount; s++) {
-            const dst = (this.dirtyCount + i * instRange.subCount + s) * 16;
-            this.dirtyMatrices.copyWithin(dst, baseOffset, baseOffset + 16);
-            this.dirtyIds[this.dirtyCount + i * instRange.subCount + s] =
-              instRange.baseId + i * instRange.subCount + s;
-          }
-        }
-        this.dirtyCount += instRange.count;
+      if (
+        !instRange.spriteInstanced &&
+        instances !== undefined &&
+        instances.transforms.length >= 16
+      ) {
+        writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.worldMatScratch, 0);
+        this.writeInstancedDirtyTransforms(instRange, this.worldMatScratch, instances.transforms);
         this.upsertedThisFrame.add(entity);
       }
       return;

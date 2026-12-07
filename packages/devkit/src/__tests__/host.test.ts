@@ -114,6 +114,77 @@ function assertTextureMipSkipOverrides(source: string, buildValue: number | unde
     ).toBe(expected);
 }
 
+/** Validates ?forgeax-resolution-scale= parsing, bounds errors, and qualityLimits wiring. */
+function assertResolutionScaleOverrides(source: string): void {
+  const start = source.indexOf('const resolutionScaleValue =');
+  const end = source.indexOf('const configuration = withEngineSettings(');
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const parseBlock = source.slice(start, end);
+  const configBlock = source.slice(end, source.indexOf('\n});', end) + 4);
+  const evalConfig = (queryString: string, textureMipSkip?: number) =>
+    runInNewContext(`${parseBlock}\n${configBlock}\n({ resolutionScale, configuration })`, {
+      EngineConfigurationError,
+      withEngineSettings,
+      query: new URLSearchParams(queryString),
+      window: { devicePixelRatio: 2 },
+      animation: undefined,
+      dynamicGeometryMeshBudgetBytes: undefined,
+      textureMipSkip,
+      renderBackend: undefined,
+      renderPipelineCapacity: undefined,
+      executionWorkers: {},
+    }) as {
+      readonly resolutionScale: number | undefined;
+      readonly configuration: {
+        readonly settings: {
+          readonly rendering?: {
+            readonly qualityLimits?: {
+              readonly textureMipSkip?: number;
+              readonly resolutionScale?: number;
+            };
+          };
+        };
+      };
+    };
+
+  expect(evalConfig('')).toMatchObject({ resolutionScale: undefined });
+  for (const [queryString, expected] of [
+    ['forgeax-resolution-scale=0.25', 0.25],
+    ['forgeax-resolution-scale=0.75', 0.75],
+    ['forgeax-resolution-scale=1', 1],
+  ] as const) {
+    const out = evalConfig(queryString);
+    expect(out.resolutionScale).toBe(expected);
+    const startup = resolveEngineStartup(structuredClone(out.configuration), {
+      platform: 'unknown',
+    }).unwrap();
+    expect(startup.rendering.profile.quality?.resolutionScale).toBe(expected);
+    expect(projectEngineStartup(startup).standardProfile?.quality?.resolutionScale).toBe(expected);
+  }
+  const combined = evalConfig('forgeax-texture-mip-skip=1&forgeax-resolution-scale=0.75', 1);
+  expect(combined.configuration.settings.rendering?.qualityLimits).toMatchObject({
+    textureMipSkip: 1,
+    resolutionScale: 0.75,
+  });
+  for (const invalid of [
+    'forgeax-resolution-scale=',
+    'forgeax-resolution-scale=0.1',
+    'forgeax-resolution-scale=1.5',
+    'forgeax-resolution-scale=abc',
+    'forgeax-resolution-scale=NaN',
+  ]) {
+    let caught: unknown;
+    try {
+      evalConfig(invalid);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(EngineConfigurationError);
+    expect((caught as EngineConfigurationError).code).toBe('configuration-invalid');
+  }
+}
+
 function hasPluginNamed(plugins: readonly unknown[] | undefined, name: string): boolean {
   return (plugins ?? []).some(
     (plugin) =>
@@ -345,6 +416,7 @@ describe('standalone host', () => {
             expect(source).not.toContain('configurePackIndex(');
             assertDynamicGeometryMeshBudgetOverrides(source, budget);
             assertTextureMipSkipOverrides(source, 2);
+            assertResolutionScaleOverrides(source);
             // The project default selects cooperative draws; the query still overrides it.
             const taskYield = source.match(/^const renderTaskYield = .*;$/m)?.[0];
             expect(taskYield).toBeDefined();

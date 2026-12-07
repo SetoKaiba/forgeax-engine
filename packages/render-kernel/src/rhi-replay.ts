@@ -199,6 +199,8 @@ export class RhiPhysicalExecutor {
   private readonly frameExternalMatBgs = new Map<number, BindGroup>();
   private readonly scene4Bgl: RhiScene4BglState | undefined;
   private sceneLightFunctionWgsl: string | undefined;
+  private pendingSceneLightFunctionWgsl: string | undefined;
+  private sceneLightFunctionsActivated = false;
   private readonly sceneLightFunctionFrameGroups = new Map<number, BindGroup>();
   private readonly sceneLightFunctionOffsets: number[] = [];
   private frameUniformBuffer: Buffer | undefined;
@@ -523,6 +525,79 @@ export class RhiPhysicalExecutor {
     return this.scene4Bgl !== undefined;
   }
 
+  get supportsCompute(): boolean {
+    return (
+      this.device.caps.compute === true &&
+      this.device.caps.storageTexture === true &&
+      this.device.caps.rgba16floatStorage !== false &&
+      this.device.caps.backendKind !== 'wgpu-webgl2'
+    );
+  }
+
+  get supportsShaderF16(): boolean {
+    return this.device.features?.has('shader-f16') === true;
+  }
+
+  private compileRegisteredShaderModule(
+    id: number,
+    shaderDesc: { readonly label: string; readonly code: string },
+  ): Result<ShaderModule, KernelError> {
+    let modRes: Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
+    if (this.createShaderModuleImmediateFn !== undefined) {
+      modRes = this.createShaderModuleImmediateFn(this.device, shaderDesc);
+    } else {
+      const duck = this.device as RhiDevice & {
+        createShaderModule?: (d: {
+          label?: string | undefined;
+          code: string;
+        }) => Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
+      };
+      if (typeof duck.createShaderModule !== 'function') {
+        return kernelErr(
+          'kernel-shader-compile-failed',
+          'RhiPhysicalExecutor',
+          'createShaderModuleImmediate backend factory',
+          'pass createShaderModuleImmediate (e.g. from @forgeax/engine-rhi-webgpu, @forgeax/engine-rhi-null, or attachRecorder)',
+          id,
+        );
+      }
+      modRes = duck.createShaderModule(shaderDesc);
+    }
+    if (!modRes.ok) {
+      return kernelErr(
+        'kernel-shader-compile-failed',
+        'RhiPhysicalExecutor',
+        'valid WGSL module',
+        modRes.error.hint,
+        id,
+      );
+    }
+    return ok(modRes.value);
+  }
+
+  private activateSceneLightFunctions(): void {
+    const projectionWgsl = this.pendingSceneLightFunctionWgsl;
+    if (this.sceneLightFunctionsActivated || projectionWgsl === undefined) return;
+    this.sceneLightFunctionsActivated = true;
+    this.sceneLightFunctionWgsl = projectionWgsl;
+    for (const [id, rec] of this.shaders) {
+      if (!rec.desc.code.includes(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL)) continue;
+      const shaderDesc = {
+        label: rec.desc.label ?? `kernel.shader.${id}`,
+        code: rec.desc.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => projectionWgsl),
+      };
+      const modRes = this.compileRegisteredShaderModule(id, shaderDesc);
+      if (!modRes.ok) continue;
+      rec.module = modRes.value;
+      delete rec.directPipeline;
+      delete rec.fullscreenPipeline;
+      delete rec.fullscreenPipelineMsaa;
+      delete rec.computePipeline;
+      delete rec.computePipelinesBySlots;
+      this.evictShaderPsoCaches(rec);
+    }
+  }
+
   createSceneLightFunctions(): KernelSceneLightFunctions | undefined {
     const scene = this.scene4Bgl;
     const createShaderModule = this.createShaderModuleImmediateFn;
@@ -537,7 +612,7 @@ export class RhiPhysicalExecutor {
       device: this.device,
       createShaderModule,
       setProjectionSource: (wgsl) => {
-        this.sceneLightFunctionWgsl = `${wgsl}
+        const composed = `${wgsl}
 @group(2) @binding(8) var t_light_function_atlas: texture_2d<f32>;
 @group(2) @binding(9) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
 struct SceneLightModifier {
@@ -601,9 +676,20 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   let range_factor = clamp(1.0 - range_term * range_term, 0.0, 1.0);
   return color * ies * cookie * range_factor * range_factor;
 }`;
+        this.pendingSceneLightFunctionWgsl = composed;
+        if (this.sceneLightFunctionsActivated) {
+          this.sceneLightFunctionsActivated = false;
+          this.activateSceneLightFunctions();
+        }
       },
-      setBindings: (bindings) => scene.setLightFunctionAtlas(bindings),
-      setModifiers: (bindings) => scene.setLightModifiers(bindings),
+      setBindings: (bindings) => {
+        if (bindings !== undefined) this.activateSceneLightFunctions();
+        scene.setLightFunctionAtlas(bindings);
+      },
+      setModifiers: (bindings) => {
+        if (bindings !== undefined) this.activateSceneLightFunctions();
+        scene.setLightModifiers(bindings);
+      },
       bindGroupForFrame: (id, group) => {
         this.sceneLightFunctionFrameGroups.set(id, group);
       },
@@ -1399,36 +1485,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
           ? desc.code
           : desc.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => projectionWgsl),
     };
-    let modRes: Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
-    if (this.createShaderModuleImmediateFn !== undefined) {
-      modRes = this.createShaderModuleImmediateFn(this.device, shaderDesc);
-    } else {
-      const duck = this.device as RhiDevice & {
-        createShaderModule?: (d: {
-          label?: string | undefined;
-          code: string;
-        }) => Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
-      };
-      if (typeof duck.createShaderModule !== 'function') {
-        return kernelErr(
-          'kernel-shader-compile-failed',
-          'RhiPhysicalExecutor',
-          'createShaderModuleImmediate backend factory',
-          'pass createShaderModuleImmediate (e.g. from @forgeax/engine-rhi-webgpu, @forgeax/engine-rhi-null, or attachRecorder)',
-          id,
-        );
-      }
-      modRes = duck.createShaderModule(shaderDesc);
-    }
-    if (!modRes.ok) {
-      return kernelErr(
-        'kernel-shader-compile-failed',
-        'RhiPhysicalExecutor',
-        'valid WGSL module',
-        modRes.error.hint,
-        id,
-      );
-    }
+    const modRes = this.compileRegisteredShaderModule(id, shaderDesc);
+    if (!modRes.ok) return modRes;
     const rec: RhiShaderRecord = { module: modRes.value, desc };
     this.shaders.set(id, rec);
     this.shadersByLow24.set(id & 0x00ff_ffff, rec);

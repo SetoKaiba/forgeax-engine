@@ -136,6 +136,9 @@ export interface RenderPublication extends RenderPublicationIdentity {
   /** Current source page, or empty/absent after explicit withdrawal. */
   readonly surfaceDynamicInputs?: readonly import('../surface/frame-source').PublishedSurfaceDynamicInput[];
   readonly drawParameters?: import('./draw-parameters').PublishedDrawParameters | undefined;
+  readonly instanceTransforms?:
+    | import('./instance-transforms').PublishedInstanceTransforms
+    | undefined;
   readonly programs: readonly (
     | {
         readonly key: string;

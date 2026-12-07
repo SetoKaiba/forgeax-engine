@@ -283,12 +283,13 @@ export function syncPublishedEntityAuxComponents(
   entity: EntityHandle,
   snapshot: PublishedEntitySnapshot,
   resolveSkin: SkinBindingResolver,
+  resolvedInstances?: PublishedEntitySnapshot['instances'],
 ): void {
   const visState =
     snapshot.authorVisible === false ? VisibilityStateValue.hidden : VisibilityStateValue.visible;
   syncOptionalComponent(world, entity, Visibility, { state: visState });
 
-  const inst = snapshot.instances;
+  const inst = resolvedInstances ?? snapshot.instances;
   syncOptionalComponent(
     world,
     entity,

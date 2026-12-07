@@ -21,7 +21,7 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine-render';
 import { encodeRenderPublication, type RenderPublication } from '@forgeax/engine-render/internal';
-import { GlobalTransform } from '@forgeax/engine-scene';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-skinning';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -541,7 +541,7 @@ describe('worker-published-kernel-bridge full entity & material sync', () => {
     assets.dispose();
   });
 
-  it('deduplicates assets.replace to 1x per patched material via source-handle aliasing', async () => {
+  it('deduplicates assets.replace to 1x per patched material and updates GlobalTransform directly without decomposeWorldMat4', async () => {
     const assets = new AssetRegistry();
     const { baseRenderer, getWorld } = createStubBaseRenderer();
     const identity = { source: 'entity-sync-test', epoch: 1 };
@@ -638,6 +638,7 @@ describe('worker-published-kernel-bridge full entity & material sync', () => {
       readonly values?: { readonly baseColor?: readonly number[] };
     };
     expect(updated.values?.baseColor).toEqual([0.1, 0.9, 0.2, 1]);
+    // Moving back from non-identity (7,3,-2) to identity (0,0,0) reflects cleanly on GlobalTransform!
     expect(world.get(entity, GlobalTransform).unwrap().world[12]).toBeCloseTo(0);
 
     await renderer.dispose();
@@ -815,6 +816,88 @@ describe('worker-published-kernel-bridge full entity & material sync', () => {
     };
     expect(e1PatchedMat.values?.baseColor).toEqual([0.3, 0.7, 0.9, 1]);
     expect(e1PatchedMat.values?.emissive).toEqual([0, 0, 0]);
+
+    await renderer.dispose();
+    assets.dispose();
+  });
+
+  it('keeps camera GlobalTransform authoritative when cam.world is undefined and when transitioning to identity', async () => {
+    const assets = new AssetRegistry();
+    const { baseRenderer, getWorld } = createStubBaseRenderer();
+    const identity = { source: 'entity-sync-test', epoch: 1 };
+    const { renderer } = createKernelPublishedRendererAdapter({ baseRenderer, assets, identity });
+
+    // Frame 1: cam.world is undefined, position is [4, 5, 6].
+    const frame1 = makePacket({
+      revision: 1,
+      base: 0,
+      baseline: true,
+      metadata: {
+        ...makePacket({}).metadata,
+        cameras: [
+          {
+            projection: 'perspective',
+            fov: 60,
+            aspect: 1,
+            near: 0.1,
+            far: 100,
+            position: [4, 5, 6],
+            viewProj: new Float32Array(16),
+            clearColor: [0, 0, 0, 1],
+          },
+        ],
+      } as never,
+    });
+    expect(
+      renderer.draw({ publication: encodeRenderPublication(frame1), displayFrameId: 1 }).ok,
+    ).toBe(true);
+
+    const world = getWorld();
+    expect(world).toBeDefined();
+    if (world === undefined) return;
+    const camEntity = [...world.query({ read: [Camera] }).unwrap()][0]?.entity;
+    expect(camEntity).toBeDefined();
+    if (camEntity === undefined) return;
+    const gt1 = world.get(camEntity, GlobalTransform).unwrap().world;
+    expect(gt1[12]).toBeCloseTo(4);
+    expect(gt1[13]).toBeCloseTo(5);
+    expect(gt1[14]).toBeCloseTo(6);
+
+    // Frame 2: cam.world becomes IDENTITY_MAT4 (camera at origin). Transform must NOT leak stale [4,5,6]!
+    const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const frame2 = makePacket({
+      revision: 2,
+      base: 1,
+      baseline: false,
+      metadata: {
+        ...makePacket({}).metadata,
+        cameras: [
+          {
+            projection: 'perspective',
+            fov: 60,
+            aspect: 1,
+            near: 0.1,
+            far: 100,
+            position: [0, 0, 0],
+            world: identityMat,
+            viewProj: new Float32Array(16),
+            clearColor: [0, 0, 0, 1],
+          },
+        ],
+      } as never,
+    });
+    expect(
+      renderer.draw({ publication: encodeRenderPublication(frame2), displayFrameId: 2 }).ok,
+    ).toBe(true);
+
+    const gt2 = world.get(camEntity, GlobalTransform).unwrap().world;
+    const tr2 = world.get(camEntity, Transform).unwrap().pos;
+    expect(gt2[12]).toBeCloseTo(0);
+    expect(gt2[13]).toBeCloseTo(0);
+    expect(gt2[14]).toBeCloseTo(0);
+    expect(tr2[0]).toBeCloseTo(0);
+    expect(tr2[1]).toBeCloseTo(0);
+    expect(tr2[2]).toBeCloseTo(0);
 
     await renderer.dispose();
     assets.dispose();

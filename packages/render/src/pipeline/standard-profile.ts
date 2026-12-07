@@ -257,6 +257,10 @@ export interface StandardAtmosphereProfile {
   readonly traceSampleCountScale?: number;
   readonly sampleCountMaxPerSlice?: number;
   readonly skyAtmosphereAffectsHeightFog?: boolean;
+  /** Opt in to variable sky-view LUT raymarch steps (4..32). Defaults to false (fixed 64 steps). */
+  readonly skyViewVariableSteps?: boolean;
+  /** Opt in to quantizing sky-view LUT observer position in meters (0 disables). Defaults to 0. */
+  readonly skyViewPositionQuantizationM?: number;
 }
 
 export interface StandardProfile {
@@ -301,6 +305,12 @@ export interface StandardProfile {
   readonly forwardShadowSpotFilter?: 'gather';
   /** Subsurface kernel samples: low=13, high=25 per axis; defaults to high. */
   readonly subsurfaceQuality?: 'low' | 'high';
+  /** Clock written to SurfaceInput.frameTime: 'sample' (default, host sample clock) or 'world-elapsed' (ECS Time.elapsed). */
+  readonly surfaceFrameTimeClock?: 'sample' | 'world-elapsed';
+  /** Opt in to conditional WGSL `enable f16;` math when the device supports `shader-f16`. Defaults to false. */
+  readonly shaderFloat16?: boolean;
+  /** Temporal Super Resolution quality mode: 'standard' (default) or 'fast'. */
+  readonly tsrQuality?: 'standard' | 'fast';
   /** Rigid deferred surface identity/geometry attachment for transport and inspection. */
   readonly visibleSurface?: boolean;
   readonly diffuseGi?: StandardDiffuseGi;

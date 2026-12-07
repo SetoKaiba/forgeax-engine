@@ -142,6 +142,7 @@ import type { ViewportOutputInspection, ViewportOutputMode } from '../viewport-o
 import { type KernelDisplayCameraView, KernelDisplayCameraViews } from './display-camera-views';
 import {
   type EcsAutowireHostAdapter,
+  type EcsAutowireProfileOptIns,
   EcsAutowireSync,
   type EcsLumenAutowireConfig,
 } from './ecs-autowire-sync';
@@ -209,6 +210,8 @@ const GPU_TO_KERNEL_TEXTURE_FORMAT: Readonly<Record<string, TextureFormatCode>> 
   'depth24plus-stencil8': TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
   depth32float: TEXTURE_FORMAT_DEPTH32_FLOAT,
 };
+
+export type KernelRenderHostProfileOptIns = EcsAutowireProfileOptIns;
 
 export interface KernelRenderHostOptions extends KernelStandardRendererOptions {
   readonly sceneSourceNamespace?: string | undefined;
@@ -352,6 +355,11 @@ export class KernelRenderHost {
   private readonly ownedFeatureDisposers = new Map<string, () => void>();
   private historyPool: TemporalHistoryPool | undefined;
   private debugDrawHandle: DebugDrawKernelFeatureHandle | undefined;
+  private gtaoHandle: GtaoKernelFeatureHandle | undefined;
+  private taaHandle: TaaKernelFeatureHandle | undefined;
+  private ssrHandle: SsrKernelFeatureHandle | undefined;
+  private atmosphereHandle: AtmosphereSkyKernelFeatureHandle | undefined;
+  private profileOptIns: KernelRenderHostProfileOptIns = {};
   private tsrHandle: TsrKernelFeatureHandle | undefined;
   private autoExposureHandle: AutoExposureKernelFeatureHandle | undefined;
   private terrainReceiptOwner: ReturnType<typeof createTerrainReceiptOwner> | undefined;
@@ -775,19 +783,81 @@ export class KernelRenderHost {
     );
   }
 
+  /** Applies opt-in precision and quality overrides from `RenderProfile`. */
+  setProfileOptIns(optIns: KernelRenderHostProfileOptIns): void {
+    const effectiveF16 = optIns.shaderFloat16 === true && this.renderer.supportsShaderF16;
+    const normalized: KernelRenderHostProfileOptIns = {
+      ...optIns,
+      shaderFloat16: effectiveF16,
+    };
+    this.profileOptIns = normalized;
+    this.renderer.setShaderFloat16(effectiveF16);
+    this.autowireSync.setProfileOptIns(normalized, this.autowireAdapter);
+    if (this.taaHandle !== undefined) {
+      this.taaHandle.setFastMode?.(normalized.tsrFastMode === true);
+      this.taaHandle.setShaderFloat16?.(effectiveF16);
+    }
+    if (this.atmosphereHandle !== undefined && typeof this.atmosphereHandle.update === 'function') {
+      this.atmosphereHandle.update({
+        aerialPerspectiveQuality: normalized.atmosphere?.aerialPerspectiveQuality,
+        skyViewVariableSteps: normalized.atmosphere?.skyViewVariableSteps,
+        skyViewPositionQuantizationM: normalized.atmosphere?.skyViewPositionQuantizationM,
+        shaderFloat16: effectiveF16,
+      });
+    }
+    if (this.gtaoHandle !== undefined && normalized.gtaoResolutionScale !== undefined) {
+      if (this.gtaoHandle.setScale?.(normalized.gtaoResolutionScale) === true) {
+        const entry = this.renderer
+          .listFeatures()
+          .find((f) => f.name === this.gtaoHandle?.feature.name);
+        if (entry !== undefined) {
+          this.renderer.setFeatureEnabled(entry.name, entry.enabled);
+        }
+      }
+    }
+    if (this.ssrHandle !== undefined && normalized.ssrResolutionScale !== undefined) {
+      if (this.ssrHandle.setScale?.(normalized.ssrResolutionScale) === true) {
+        const entry = this.renderer
+          .listFeatures()
+          .find((f) => f.name === this.ssrHandle?.feature.name);
+        if (entry !== undefined) {
+          this.renderer.setFeatureEnabled(entry.name, entry.enabled);
+        }
+      }
+    }
+  }
+
   enableAtmosphereSky(
     options?: AtmosphereSkyKernelFeatureOptions,
   ): Result<AtmosphereSkyKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(
-      createAtmosphereSkyKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+    const effectiveF16 =
+      (options?.shaderFloat16 ?? this.profileOptIns.shaderFloat16) === true &&
+      this.renderer.supportsShaderF16;
+    const res = this.registerOwnedFeature(
+      createAtmosphereSkyKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        aerialPerspectiveQuality: this.profileOptIns.atmosphere?.aerialPerspectiveQuality,
+        skyViewVariableSteps: this.profileOptIns.atmosphere?.skyViewVariableSteps,
+        skyViewPositionQuantizationM: this.profileOptIns.atmosphere?.skyViewPositionQuantizationM,
+        ...options,
+        shaderFloat16: effectiveF16,
+      }),
     );
+    if (res.ok) this.atmosphereHandle = res.value;
+    return res;
   }
 
   enableSsr(options?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(
-      createSsrKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+    const res = this.registerOwnedFeature(
+      createSsrKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        scale: this.profileOptIns.ssrResolutionScale,
+        ...options,
+      }),
       true,
     );
+    if (res.ok) this.ssrHandle = res.value;
+    return res;
   }
 
   enablePlanarReflection(
@@ -883,13 +953,20 @@ export class KernelRenderHost {
   }
 
   enableTaa(options?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(
+    const effectiveF16 =
+      (options?.shaderFloat16 ?? this.profileOptIns.shaderFloat16) === true &&
+      this.renderer.supportsShaderF16;
+    const res = this.registerOwnedFeature(
       createTaaKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: options?.historyPool ?? this.ensureHistoryPool(),
+        fastMode: this.profileOptIns.tsrFastMode === true,
         ...options,
+        shaderFloat16: effectiveF16,
       }),
     );
+    if (res.ok) this.taaHandle = res.value;
+    return res;
   }
 
   enableSmaa(options?: SmaaKernelFeatureOptions): Result<SmaaKernelFeatureHandle, KernelError> {
@@ -897,14 +974,17 @@ export class KernelRenderHost {
   }
 
   enableGtao(options?: GtaoKernelFeatureOptions): Result<GtaoKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(
+    const res = this.registerOwnedFeature(
       createGtaoKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: options?.historyPool ?? this.ensureHistoryPool(),
+        scale: this.profileOptIns.gtaoResolutionScale,
         ...options,
       }),
       true,
     );
+    if (res.ok) this.gtaoHandle = res.value;
+    return res;
   }
 
   /**
@@ -1018,6 +1098,18 @@ export class KernelRenderHost {
       this.ownedFeatureDisposers.delete(name);
       if (this.debugDrawHandle?.feature.name === name) {
         this.debugDrawHandle = undefined;
+      }
+      if (this.gtaoHandle?.feature.name === name) {
+        this.gtaoHandle = undefined;
+      }
+      if (this.taaHandle?.feature.name === name) {
+        this.taaHandle = undefined;
+      }
+      if (this.ssrHandle?.feature.name === name) {
+        this.ssrHandle = undefined;
+      }
+      if (this.atmosphereHandle?.feature.name === name) {
+        this.atmosphereHandle = undefined;
       }
       if (this.tsrHandle?.feature.name === name) {
         this.tsrHandle = undefined;
@@ -1200,7 +1292,13 @@ export class KernelRenderHost {
         fog: view.fog,
       });
     }
-    const envBinding = this.envSync.sync(world, this.assets, this, atmoState);
+    const envBinding = this.envSync.sync(
+      world,
+      this.assets,
+      this,
+      atmoState,
+      options.elapsedSeconds,
+    );
     const oitExcluded = this.autoSyncEcsFeatures ? collectOitClaimedEntities(world) : undefined;
     const syncRes = this.ecsSource.sync(world, {
       deltaSeconds: options.deltaSeconds,
@@ -1602,6 +1700,10 @@ export class KernelRenderHost {
     }
     this.ownedFeatureDisposers.clear();
     this.debugDrawHandle = undefined;
+    this.gtaoHandle = undefined;
+    this.taaHandle = undefined;
+    this.ssrHandle = undefined;
+    this.atmosphereHandle = undefined;
     this.tsrHandle = undefined;
     this.autoExposureHandle = undefined;
     if (this.cachedColorLut !== undefined) {

@@ -207,6 +207,7 @@ export function buildStandardTopologyKey(
     readonly outputFormat: GPUTextureFormat;
     readonly headless: boolean;
     readonly supportsScene4Bgl: boolean;
+    readonly supportsCompute?: boolean | undefined;
     readonly hasShadowLight: boolean;
     readonly shadowAtlasDim: number;
     readonly shadowAtlasHeight: number;
@@ -234,7 +235,7 @@ export function buildStandardTopologyKey(
     !base.directTargetOutput && base.supportsScene4Bgl && input.mrtGBuffer === true;
   const renderScale =
     !base.directTargetOutput && input.renderScale !== undefined && input.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
+      ? Math.max(0.25, Math.min(1, Math.round(input.renderScale * 100) / 100))
       : undefined;
   const lensTopo = resolveLensPostTopology(input, base.directTargetOutput);
   const topology: KernelStandardGraphTopology = {
@@ -268,6 +269,7 @@ export function buildStandardTopologyKey(
     Number(base.hasTransmission),
     Number(base.hasContactShadow),
     Number(topology.supportsScene4Bgl),
+    Number(topology.supportsCompute === true),
     topology.hasShadowLight
       ? `${topology.shadowAtlasDim}x${topology.shadowAtlasHeight ?? topology.shadowAtlasDim}`
       : 0,

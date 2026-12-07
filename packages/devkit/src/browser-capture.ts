@@ -11,6 +11,7 @@ import {
   type BrowserContextOptions,
   type ConsoleMessage,
   chromium,
+  type Download,
   type Frame,
   type LaunchOptions,
   type Page,
@@ -161,9 +162,9 @@ export interface BrowserCaptureRunReport {
     readonly height: number;
     readonly deviceScaleFactor: number;
     readonly colorProfile: 'srgb';
-    readonly colorScheme: 'light';
-    readonly locale: 'en-US';
-    readonly timezone: 'UTC';
+    readonly colorScheme: 'light' | 'native';
+    readonly locale: string;
+    readonly timezone: string;
   };
   readonly browser: { readonly version: string; readonly executable: string };
   readonly display: string | null;
@@ -226,6 +227,20 @@ export interface BrowserCaptureOpenOptions
    * Default: a fresh `.forgeax/generated/serve-*` root.
    */
   readonly generatedRoot?: string;
+  /**
+   * Omit `locale`, `timezoneId` and `colorScheme` context overrides when `nativeWindow`
+   * is active so main-thread and Worker locales inherit the host OS. Default `false`.
+   */
+  readonly inheritHostLocale?: boolean;
+  /** Launch Chromium with `--start-maximized` when `nativeWindow` is active. Default `false`. */
+  readonly startMaximized?: boolean;
+  /** Persistent directory for accepted browser downloads when `nativeWindow` is active. */
+  readonly downloadsPath?: string;
+  /**
+   * Do not let Playwright swallow host quit signals (`handleSIGINT`/`SIGTERM`/`SIGHUP: false`)
+   * when `nativeWindow` is active. Default `false`.
+   */
+  readonly stopOnWindowClose?: boolean;
 }
 
 export const MAX_BROWSER_CAPTURE_TIMEOUT_MS = 120_000;
@@ -468,10 +483,15 @@ export function browserLaunchArgs(
   backend: CaptureBackend,
   profile: BrowserLaunchProfile,
   nativeWindow: boolean,
+  startMaximized = false,
 ): string[] {
   const common = [
     '--force-color-profile=srgb',
-    ...(nativeWindow ? [] : ['--force-device-scale-factor=1']),
+    ...(nativeWindow
+      ? startMaximized
+        ? ['--start-maximized']
+        : []
+      : ['--force-device-scale-factor=1']),
   ];
   if (profile === 'development') {
     common.unshift(
@@ -506,6 +526,7 @@ export async function resolveChromiumLaunchOptions(options: {
   readonly profile?: BrowserLaunchProfile;
   readonly headless: boolean;
   readonly nativeWindow?: boolean;
+  readonly startMaximized?: boolean;
   readonly requestedBrowser?: string;
   readonly useChannelEnv?: boolean;
   readonly extraArgs?: readonly string[];
@@ -524,6 +545,7 @@ export async function resolveChromiumLaunchOptions(options: {
         options.backend,
         options.profile ?? 'development',
         options.nativeWindow ?? false,
+        options.startMaximized === true,
       ),
       ...(options.extraArgs ?? []),
     ],
@@ -1163,6 +1185,59 @@ async function launchCaptureChromium(launch: LaunchOptions): Promise<Browser> {
   }
 }
 
+/** Resolve an explicitly configured downloads directory for `nativeWindow` mode. */
+export function resolveNativeDownloadsPath(
+  projectRoot: string,
+  configured?: string,
+): string | undefined {
+  const trimmed = configured?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? resolve(projectRoot, trimmed) : undefined;
+}
+
+/**
+ * Context options for browser capture: deterministic sessions fix colorScheme,
+ * locale and timezone by default (matching headless/CI). Only when both
+ * `nativeWindow` and `inheritHostLocale` are enabled are those overrides omitted
+ * so main-thread and Worker locales inherit the host OS.
+ */
+export function captureContextOptions(
+  nativeWindow: boolean,
+  width: number,
+  height: number,
+  inheritHostLocale = false,
+): BrowserContextOptions {
+  if (nativeWindow && inheritHostLocale) return { viewport: null };
+  return {
+    ...(nativeWindow
+      ? { viewport: null }
+      : { viewport: { width, height }, screen: { width, height }, deviceScaleFactor: 1 }),
+    colorScheme: 'light',
+    locale: 'en-US',
+    timezoneId: 'UTC',
+  };
+}
+
+/** Apply opt-in `nativeWindow` launch overrides (`downloadsPath`, signal pass-through). */
+export function nativeWindowLaunchOptions(
+  base: LaunchOptions,
+  nativeWindow: boolean,
+  options: {
+    readonly downloadsPath?: string | undefined;
+    readonly stopOnWindowClose?: boolean | undefined;
+  } = {},
+): LaunchOptions {
+  if (!nativeWindow) return base;
+  const { downloadsPath, stopOnWindowClose } = options;
+  if (downloadsPath === undefined && stopOnWindowClose !== true) return base;
+  return {
+    ...base,
+    ...(downloadsPath === undefined ? {} : { downloadsPath }),
+    ...(stopOnWindowClose === true
+      ? { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }
+      : {}),
+  };
+}
+
 async function retainedBrowser(
   launch: LaunchOptions,
   retained: RetainedBrowsers,
@@ -1171,6 +1246,10 @@ async function retainedBrowser(
     launch.headless,
     launch.args,
     launch.executablePath,
+    launch.downloadsPath,
+    launch.handleSIGINT,
+    launch.handleSIGTERM,
+    launch.handleSIGHUP,
     launch.env?.LIBGL_ALWAYS_SOFTWARE,
     launch.env?.DISPLAY,
   ]);
@@ -1190,15 +1269,9 @@ async function launchCapturePage(
   width: number,
   height: number,
   retained?: RetainedBrowsers,
+  inheritHostLocale = false,
 ): Promise<CaptureLaunch> {
-  const contextOptions: BrowserContextOptions = {
-    ...(nativeWindow
-      ? { viewport: null }
-      : { viewport: { width, height }, screen: { width, height }, deviceScaleFactor: 1 }),
-    colorScheme: 'light',
-    locale: 'en-US',
-    timezoneId: 'UTC',
-  };
+  const contextOptions = captureContextOptions(nativeWindow, width, height, inheritHostLocale);
   if (retained !== undefined) {
     const browser = await retainedBrowser(launch, retained);
     const context = await browser.newContext(contextOptions);
@@ -1305,12 +1378,55 @@ interface CaptureObserverState {
   readonly cleanups: Array<() => void>;
 }
 
+function sanitizedDownloadFilename(suggested: string): string {
+  let cleaned = '';
+  for (const ch of basename(suggested.trim())) {
+    const code = ch.charCodeAt(0);
+    cleaned += code < 0x20 || '<>:"/\\|?*'.includes(ch) ? '_' : ch;
+  }
+  return cleaned === '' || cleaned === '.' || cleaned === '..' ? 'download' : cleaned;
+}
+
+async function nextPersistentDownloadTarget(directory: string, filename: string): Promise<string> {
+  const dot = filename.lastIndexOf('.');
+  const stem = dot > 0 ? filename.slice(0, dot) : filename;
+  const ext = dot > 0 ? filename.slice(dot) : '';
+  for (let index = 0; index < 1000; index += 1) {
+    const candidate = join(directory, index === 0 ? filename : `${stem} (${index})${ext}`);
+    if (!(await pathExists(candidate))) return candidate;
+  }
+  return join(directory, `${stem}-${randomUUID().slice(0, 8)}${ext}`);
+}
+
+async function persistNativeDownload(downloadsPath: string, download: Download): Promise<void> {
+  await mkdir(downloadsPath, { recursive: true });
+  const target = await nextPersistentDownloadTarget(
+    downloadsPath,
+    sanitizedDownloadFilename(download.suggestedFilename()),
+  );
+  await download.saveAs(target);
+}
+
+function installNativeDownloadPersistence(
+  page: Page,
+  downloadsPath: string | undefined,
+  cleanups: Array<() => void>,
+): void {
+  if (downloadsPath === undefined || typeof page.on !== 'function') return;
+  const onDownload = (download: Download) => {
+    void persistNativeDownload(downloadsPath, download).catch(() => undefined);
+  };
+  page.on('download', onDownload);
+  cleanups.push(() => page.off?.('download', onDownload));
+}
+
 async function attachCapturePageObservers(
   activeExecution: BrowserExecutionTarget,
   target: BrowserCaptureTarget,
   captureHref: string,
   state: CaptureObserverState,
   onExternalRequest?: (url: string) => void,
+  downloadsPath?: string,
 ): Promise<void> {
   const activePage = activeExecution.ownerPage;
   const targetFrame = activeExecution.kind === 'frame' ? activeExecution.realm : undefined;
@@ -1367,6 +1483,7 @@ async function attachCapturePageObservers(
     state.cleanups,
     state.traceRequests,
   );
+  installNativeDownloadPersistence(activePage, downloadsPath, state.cleanups);
   state.cleanups.push(
     () => activePage.off?.('request', onRequest),
     () => activePage.off?.('response', onResponse),
@@ -1695,8 +1812,15 @@ function createInitialCaptureReport(args: {
   readonly observed: ReturnType<typeof classifyCaptureAdapter>;
   readonly initialAdapterError: string | null;
   readonly deterministic: boolean;
+  readonly inheritHostLocale: boolean;
   readonly nativeViewport:
-    | { readonly width: number; readonly height: number; readonly deviceScaleFactor: number }
+    | {
+        readonly width: number;
+        readonly height: number;
+        readonly deviceScaleFactor: number;
+        readonly locale?: string;
+        readonly timezone?: string;
+      }
     | undefined;
   readonly browser: Browser | undefined;
   readonly display: VirtualDisplay | undefined;
@@ -1713,6 +1837,7 @@ function createInitialCaptureReport(args: {
     observed,
     initialAdapterError,
     deterministic,
+    inheritHostLocale,
     nativeViewport,
     browser,
     display,
@@ -1745,9 +1870,9 @@ function createInitialCaptureReport(args: {
       height: nativeViewport?.height ?? height,
       deviceScaleFactor: nativeViewport?.deviceScaleFactor ?? 1,
       colorProfile: 'srgb',
-      colorScheme: 'light',
-      locale: 'en-US',
-      timezone: 'UTC',
+      colorScheme: inheritHostLocale ? 'native' : 'light',
+      locale: inheritHostLocale ? (nativeViewport?.locale ?? 'native') : 'en-US',
+      timezone: inheritHostLocale ? (nativeViewport?.timezone ?? 'native') : 'UTC',
     },
     browser: {
       version: browser?.version() ?? 'borrowed-carrier',
@@ -1814,6 +1939,39 @@ function resolveCaptureUrl(
   return captureUrl;
 }
 
+function resolveNativeWindowSessionOptions(
+  cfg: Pick<CaptureSessionConfig, 'nativeWindow' | 'borrowsCarrier' | 'facts'>,
+  options: BrowserCaptureOpenOptions,
+) {
+  const active = cfg.nativeWindow;
+  return {
+    inheritHostLocale: active && options.inheritHostLocale === true,
+    startMaximized: active && options.startMaximized === true,
+    stopOnWindowClose: active && options.stopOnWindowClose === true,
+    downloadsPath:
+      active && !cfg.borrowsCarrier
+        ? resolveNativeDownloadsPath(cfg.facts.root, options.downloadsPath)
+        : undefined,
+  };
+}
+
+async function readNativeViewport(page: Page, nativeWindow: boolean, inheritHostLocale: boolean) {
+  if (!nativeWindow) return undefined;
+  if (inheritHostLocale)
+    return page.evaluate(() => ({
+      width: window.innerWidth,
+      height: window.innerHeight,
+      deviceScaleFactor: window.devicePixelRatio,
+      locale: navigator.language,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }));
+  return page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    deviceScaleFactor: window.devicePixelRatio,
+  }));
+}
+
 async function openBrowserCaptureSession(
   root: string,
   options: BrowserCaptureOpenOptions,
@@ -1858,19 +2016,26 @@ async function openBrowserCaptureSession(
     const ensureDisplay = async () =>
       (display ??= headless ? { async close() {} } : await startVirtualDisplay(width, height));
     if (!borrowsCarrier) await ensureDisplay();
+    const { inheritHostLocale, startMaximized, stopOnWindowClose, downloadsPath } =
+      resolveNativeWindowSessionOptions(cfg, options);
     const launch = async (launchBackend: CaptureBackend) => {
       const activeDisplay = await ensureDisplay();
       return launchCapturePage(
-        {
-          headless,
-          env: chromiumEnvironment(launchBackend === 'software', activeDisplay.value),
-          args: browserLaunchArgs(launchBackend, launchProfile, nativeWindow),
-          ...(browserPath === undefined ? {} : { executablePath: browserPath }),
-        },
+        nativeWindowLaunchOptions(
+          {
+            headless,
+            env: chromiumEnvironment(launchBackend === 'software', activeDisplay.value),
+            args: browserLaunchArgs(launchBackend, launchProfile, nativeWindow, startMaximized),
+            ...(browserPath === undefined ? {} : { executablePath: browserPath }),
+          },
+          nativeWindow,
+          { downloadsPath, stopOnWindowClose },
+        ),
         nativeWindow,
         width,
         height,
         retained,
+        inheritHostLocale,
       );
     };
     const initialLaunchBackend: CaptureBackend = backend === 'software' ? 'software' : 'hardware';
@@ -1932,6 +2097,7 @@ async function openBrowserCaptureSession(
         captureUrl.href,
         observers,
         options.onExternalRequest,
+        carrierAttachment === undefined ? downloadsPath : undefined,
       );
       return navigateAndAwaitReady(
         activeExecution.realm,
@@ -1963,13 +2129,7 @@ async function openBrowserCaptureSession(
     const publicUrl = publicPageUrl(captureUrl.href);
     const execution = carrierAttachment?.execution;
     const surface = executionTargetFor(activePage, carrierAttachment);
-    const nativeViewport = nativeWindow
-      ? await activePage.evaluate(() => ({
-          width: window.innerWidth,
-          height: window.innerHeight,
-          deviceScaleFactor: window.devicePixelRatio,
-        }))
-      : undefined;
+    const nativeViewport = await readNativeViewport(activePage, nativeWindow, inheritHostLocale);
     const captures: BrowserCaptureRecord[] = [];
     let latestRuntime: BrowserCaptureRuntimeWitness | null = runtime;
     let closed = false;
@@ -1981,6 +2141,7 @@ async function openBrowserCaptureSession(
       observed,
       initialAdapterError,
       deterministic: options.deterministic === true,
+      inheritHostLocale,
       nativeViewport,
       browser,
       display,

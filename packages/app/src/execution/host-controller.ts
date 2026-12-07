@@ -150,6 +150,11 @@ export interface CreateWorkerExecutionAppOptions {
   readonly bundler?: AppHostAdapter;
   readonly capabilities: ExecutionCapabilities;
   readonly selection: ExecutionSelection;
+  /**
+   * Opt in to autonomous Worker-side rAF pacing when the Worker supports it.
+   * Defaults to `false` (Host-driven rAF frame scheduling).
+   */
+  readonly autonomousPacing?: boolean;
 }
 
 /** One Engine Worker reply variant, selected by its closed `kind`. */
@@ -192,6 +197,15 @@ function releaseAfterFailure(cause: unknown, release: () => void): void {
       cause,
     });
   }
+}
+
+function supportsAutonomousPacing(
+  options: CreateWorkerExecutionAppOptions,
+  executionOptions: NonNullable<ConfiguredAppOptions['execution']>,
+  ready: EngineWorkerSession['ready'],
+): boolean {
+  const requested = options.autonomousPacing ?? executionOptions.autonomousPacing === true;
+  return requested === true && options.selection.render.enabled && ready.autonomousPacing === true;
 }
 
 export async function createWorkerExecutionApp(
@@ -343,15 +357,21 @@ export async function createWorkerExecutionApp(
   };
   const input = resolveHostInput();
 
-  const postBestEffort = (message: Parameters<EngineWorkerSession['post']>[0]): void => {
+  const postBestEffort = (message: Parameters<EngineWorkerSession['post']>[0]): boolean => {
     try {
       session.post(message);
+      return true;
     } catch {
       // Terminal session or diagnostic cleanup never changes App lifecycle.
+      return false;
     }
   };
-  const clearWorkerInput = () => postBestEffort({ kind: 'input-clear' });
-  const beginWorkerInputLease = () => postBestEffort({ kind: 'input-lease-open' });
+  const clearWorkerInput = (): void => {
+    postBestEffort({ kind: 'input-clear' });
+  };
+  const beginWorkerInputLease = (): void => {
+    postBestEffort({ kind: 'input-lease-open' });
+  };
   const finishWorkerProfiler = (expected?: {
     readonly worldIdentity?: string;
     readonly captureId?: string;
@@ -376,6 +396,12 @@ export async function createWorkerExecutionApp(
   };
   let state: 'idle' | 'running' | 'paused' | 'stopped' | 'faulted' = 'idle';
   let ledger = new FrameCreditLedger(session.ready.worldIdentity);
+  const autonomousSupported = supportsAutonomousPacing(options, executionOptions, session.ready);
+  let autonomousActive = false;
+  let autonomousStopId = 0;
+  let autonomousStopPending: number | undefined;
+  let frameRateLimit: number | null = null;
+  let hostStateSyncCancel: PlatformRelease | undefined;
   let cancelHostFrame: PlatformRelease | undefined;
   // One due browser tick can wait for Worker credit without another refresh wait.
   let frameDue = false;
@@ -494,9 +520,15 @@ export async function createWorkerExecutionApp(
     frameAdmission = undefined;
   };
 
+  const cancelHostStateSync = (): void => {
+    const release = hostStateSyncCancel;
+    hostStateSyncCancel = undefined;
+    release?.();
+  };
   const cancelFrame = (): void => {
     frameDue = false;
     frameDueAt = undefined;
+    cancelHostStateSync();
     const release = cancelHostFrame;
     cancelHostFrame = undefined;
     release?.();
@@ -536,6 +568,8 @@ export async function createWorkerExecutionApp(
   };
 
   const terminalFault = (message: ExecutionFaultMessage): void => {
+    autonomousActive = false;
+    autonomousStopPending = undefined;
     cancelFrame();
     if (message.partialWrite) resetBrowserFrameProgress(canvas);
     resumeAfterHostShow = false;
@@ -724,17 +758,95 @@ export async function createWorkerExecutionApp(
     if (state === 'running') postFrame(deltaSeconds, timestamp / 1_000, render);
     return true;
   };
+  const currentCanvasSize = (): CanvasDrawingBufferSize =>
+    syncCanvas?.(canvas, display) ?? {
+      width: canvas.width,
+      height: canvas.height,
+    };
+  const pushHostState = (): void => {
+    if (!autonomousActive || state !== 'running' || report.world.identity === null) return;
+    const canvasSize = currentCanvasSize();
+    const audioState = executionAudioReport(audio.state());
+    postBestEffort({
+      kind: 'host-state',
+      worldIdentity: report.world.identity,
+      inputSample: input.sample(),
+      canvasWidth: canvasSize.width,
+      canvasHeight: canvasSize.height,
+      audioState,
+      ...(rejectedAudioPublications.size
+        ? { rejectedAudioPublications: [...rejectedAudioPublications.values()] }
+        : {}),
+    });
+    rejectedAudioPublications.clear();
+  };
+  const scheduleHostStateSync = (): void => {
+    if (!autonomousActive || state !== 'running' || !platform.visible()) return;
+    if (hostStateSyncCancel !== undefined) return;
+    const requested = platform.requestFrame(() => {
+      hostStateSyncCancel = undefined;
+      if (!autonomousActive || state !== 'running' || !platform.visible()) return;
+      pushHostState();
+      scheduleHostStateSync();
+    });
+    if (requested.ok) hostStateSyncCancel = requested.value;
+  };
+  const enableAutonomousPacing = (temporalReset: boolean): void => {
+    if (
+      !autonomousSupported ||
+      autonomousActive ||
+      state !== 'running' ||
+      !platform.visible() ||
+      report.world.identity === null ||
+      report.render?.state === 'rebuilding' ||
+      ledger.hasCreditInFlight
+    )
+      return;
+    autonomousActive = true;
+    autonomousStopPending = undefined;
+    clearFrameAdmissionWatchdog();
+    const canvasSize = currentCanvasSize();
+    const audioState = executionAudioReport(audio.state());
+    session.post({
+      kind: 'autonomous-pacing',
+      active: true,
+      worldIdentity: report.world.identity,
+      startFrameId: ledger.inspect().submitted,
+      ...(temporalReset ? { temporalReset: true } : {}),
+      frameRateLimit,
+      canvasWidth: canvasSize.width,
+      canvasHeight: canvasSize.height,
+      inputSample: input.sample(),
+      audioState,
+      ...(rejectedAudioPublications.size
+        ? { rejectedAudioPublications: [...rejectedAudioPublications.values()] }
+        : {}),
+    });
+    rejectedAudioPublications.clear();
+    scheduleHostStateSync();
+  };
+  const disableAutonomousPacing = (): void => {
+    cancelHostStateSync();
+    if (!autonomousActive) return;
+    autonomousActive = false;
+    if (report.world.identity === null) return;
+    const stopId = ++autonomousStopId;
+    if (
+      postBestEffort({
+        kind: 'autonomous-pacing',
+        active: false,
+        worldIdentity: report.world.identity,
+        stopId,
+      })
+    )
+      autonomousStopPending = stopId;
+  };
   /**
    * Issues one frame with credit; an omitted sample time lets the Worker
    * advance its render-sample clock by the delta, as manual steps require.
    */
   const postFrame = (deltaSeconds: number, sampleTimeSeconds?: number, render = true): boolean => {
-    const canvasSize =
-      syncCanvas?.(canvas, display) ??
-      ({
-        width: canvas.width,
-        height: canvas.height,
-      } satisfies CanvasDrawingBufferSize);
+    const canvasSize = currentCanvasSize();
     const frame = ledger.issue(
       deltaSeconds,
       () => input.sample(),
@@ -879,6 +991,7 @@ export async function createWorkerExecutionApp(
   const pauseFrames = (): void => {
     state = 'paused';
     setEngineHealth('idle');
+    disableAutonomousPacing();
     cancelFrame();
     if (frameDeadline !== undefined) clearTimeout(frameDeadline);
     frameDeadline = undefined;
@@ -890,6 +1003,10 @@ export async function createWorkerExecutionApp(
     if (resumeAfterHostShow) return;
     state = 'running';
     setEngineHealth('running');
+    if (autonomousSupported) {
+      enableAutonomousPacing(true);
+      return;
+    }
     if (frameAdmission !== undefined)
       armFrameAdmission(frameAdmission.worldIdentity, frameAdmission.frameId, frameAdmission.phase);
     scheduleFrame();
@@ -906,8 +1023,18 @@ export async function createWorkerExecutionApp(
           pauseFrames();
         }
       } else if (resumeAfterHostShow && state === 'paused') resumeFrames();
-    } else if (event.kind === 'display') display = event.display;
-    else if (event.kind === 'surface-lost') failPlatform(event.cause);
+    } else if (event.kind === 'display') {
+      display = event.display;
+      if (autonomousActive && report.world.identity !== null) {
+        const canvasSize = currentCanvasSize();
+        postBestEffort({
+          kind: 'host-state',
+          worldIdentity: report.world.identity,
+          canvasWidth: canvasSize.width,
+          canvasHeight: canvasSize.height,
+        });
+      }
+    } else if (event.kind === 'surface-lost') failPlatform(event.cause);
     else if (event.kind === 'memory-pressure') postBestEffort({ kind: 'memory-pressure' });
   };
   const subscribePlatform = (): void => {
@@ -1039,10 +1166,14 @@ export async function createWorkerExecutionApp(
       options.renderDeviceLimit?.(canvas, message.maxTextureDimension2D);
     if (recovered && ledger.hasCreditInFlight && report.world.identity !== null)
       armFrameAdmission(report.world.identity, ledger.inspect().submitted);
-    if (state === 'running') scheduleFrame();
+    if (state === 'running') {
+      if (autonomousSupported) enableAutonomousPacing(recovered);
+      else scheduleFrame();
+    }
   };
   const onRenderLost = (message: HostMessage<'render-lost'>): void => {
     if (message.epoch <= renderEpoch || state === 'stopped' || state === 'faulted') return;
+    disableAutonomousPacing();
     renderEpoch = message.epoch;
     renderRecoveryFloor = ledger.inspect().completed;
     retireRenderFrames(renderRecoveryFloor);
@@ -1115,7 +1246,7 @@ export async function createWorkerExecutionApp(
       deviceGeneration: message.frame.deviceGeneration ?? 0,
       presentation: message.frame.presentation ?? 'pending',
     });
-    if (state === 'running') scheduleFrame();
+    if (state === 'running' && !autonomousActive) scheduleFrame();
   };
   const onFrameAdmission = (message: HostMessage<'frame-admission'>): void => {
     const admission = frameAdmission;
@@ -1242,11 +1373,44 @@ export async function createWorkerExecutionApp(
     profileFrameOpen = false;
     hostFrameOpen = false;
   };
+  const trackAutonomousRenderFrame = (message: HostMessage<'simulation-complete'>): void => {
+    if (message.rendered === true && report.render !== undefined) {
+      if (message.frameId > (report.render.completedFrame ?? 0)) {
+        pendingRenderFrames.push(message.frameId);
+        while (pendingRenderFrames.length > renderPipelineCapacity) pendingRenderFrames.shift();
+      }
+      ledger.observeDepth(Math.max(1, pipelineDepth()));
+      settleTemporalReset(message);
+      return;
+    }
+    temporalResetAfterFrame = message.frameId;
+  };
+  const onAutonomousSimulationComplete = (message: HostMessage<'simulation-complete'>): void => {
+    if (message.worldIdentity !== report.world.identity) return;
+    if (!ledger.hasCreditInFlight) {
+      if (ledger.completeAutonomous(message) !== 'accepted') return;
+      trackAutonomousRenderFrame(message);
+    }
+    const audioMs = consumeWorkerFrameIntents(message);
+    hostFrameMeasurements.add(message.frameIntervalMs ?? message.engineUpdateMs);
+    engineMeasurements.add(message.engineUpdateMs);
+    kernelMeasurements.add(message.kernelWaitMs);
+    audioMeasurements.add(audioMs);
+    if (message.kernelDispatch !== undefined)
+      report = { ...report, kernelDispatch: message.kernelDispatch };
+  };
   const onWorkerFrameCompletion = (
     message: HostMessage<'frame-complete' | 'simulation-complete'>,
   ): void => {
+    if (message.kind === 'simulation-complete' && message.autonomous === true) {
+      onAutonomousSimulationComplete(message);
+      return;
+    }
     traceAdmission('host-ack-entry', 'callback', message);
     if (ledger.complete(message) !== 'accepted') return;
+    autonomousStopPending = undefined;
+    if (message.kind === 'simulation-complete' && message.resolvedFrameId !== undefined)
+      ledger.advanceFloor(message.resolvedFrameId);
     traceAdmission('host-ack-accepted', 'simulation-credit', message);
     const renderRejectionError = recordRenderRejection(message);
     settleTemporalReset(message);
@@ -1260,7 +1424,10 @@ export async function createWorkerExecutionApp(
     const audioMs = consumeWorkerFrameIntents(message);
     recordWorkerFramePerformance(message, audioMs);
     finishHostFrameProfile();
-    if (state === 'running') scheduleFrame();
+    if (state === 'running') {
+      if (autonomousSupported) enableAutonomousPacing(temporalResetAfterFrame !== undefined);
+      else scheduleFrame();
+    }
     if (renderRejectionError !== undefined) fanout.fire(renderRejectionError);
   };
   // A failed replacement audio consumer faults the rebuild terminally.
@@ -1289,6 +1456,9 @@ export async function createWorkerExecutionApp(
     }
   };
   const onRebuilt = (message: HostMessage<'rebuilt'>): void => {
+    autonomousActive = false;
+    autonomousStopPending = undefined;
+    cancelHostStateSync();
     clearFrameAdmissionWatchdog();
     rejectPendingInspections(
       new Error('The previous World was replaced before inspection execution.'),
@@ -1370,6 +1540,13 @@ export async function createWorkerExecutionApp(
         return true;
       case 'surface-request':
         onSurfaceRequest(message);
+        return true;
+      case 'autonomous-pacing-stopped':
+        if (
+          message.worldIdentity === report.world.identity &&
+          message.stopId === autonomousStopPending
+        )
+          autonomousStopPending = undefined;
         return true;
       default:
         return false;
@@ -1497,11 +1674,25 @@ export async function createWorkerExecutionApp(
         ? result
         : err(staleConfiguration('the World was replaced during configuration'));
     },
-    setFrameRateLimit: (framesPerSecond) => pacer.setLimit(framesPerSecond),
-    report: () =>
-      cloneExecutionReport({
+    setFrameRateLimit: (framesPerSecond) => {
+      pacer.setLimit(framesPerSecond);
+      frameRateLimit = framesPerSecond;
+      if (autonomousActive && report.world.identity !== null)
+        postBestEffort({
+          kind: 'host-state',
+          worldIdentity: report.world.identity,
+          frameRateLimit,
+        });
+    },
+    report: () => {
+      const frame = ledger.inspect();
+      const reportedFrame =
+        autonomousStopPending === undefined || frame.inFlight > 0
+          ? frame
+          : { ...frame, inFlight: 1 };
+      return cloneExecutionReport({
         ...report,
-        frame: ledger.inspect(),
+        frame: reportedFrame,
         performance: {
           hostFrameMs: hostFrameMeasurements.inspect(),
           engineUpdateMs: engineMeasurements.inspect(),
@@ -1509,7 +1700,8 @@ export async function createWorkerExecutionApp(
           hostAudioMs: audioMeasurements.inspect(),
         },
         audio: executionAudioReport(audio.state()),
-      }),
+      });
+    },
     rebuild: () => {
       configurationRequests.invalidate('the World is rebuilding');
       if (rebuildInFlight !== undefined) return rebuildInFlight;
@@ -1565,9 +1757,14 @@ export async function createWorkerExecutionApp(
 
   const teardownRuntime = (cancelPendingFrames: boolean): void => {
     if (cancelPendingFrames) {
+      disableAutonomousPacing();
       cancelFrame();
       resumeAfterHostShow = false;
+    } else {
+      autonomousActive = false;
+      cancelHostStateSync();
     }
+    autonomousStopPending = undefined;
     clearFrameAdmissionWatchdog();
     clearHostInjectedInput();
     inputHandle?.();
@@ -1597,7 +1794,8 @@ export async function createWorkerExecutionApp(
       setEngineHealth('running');
       lastTimestamp = undefined;
       temporalResetAfterFrame = undefined;
-      scheduleFrame();
+      if (autonomousSupported) enableAutonomousPacing(false);
+      else scheduleFrame();
       return ok(undefined);
     },
     stop: () => {

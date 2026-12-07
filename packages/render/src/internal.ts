@@ -28,6 +28,7 @@ export {
   type RenderFeatureNativePlanBuilder,
   type RenderFeatureNativePlanToken,
 } from './features/prepared-gpu-work';
+export { markWorldTransformsPrePropagated } from './kernel/pre-propagated-worlds';
 export { sourceMaterialProgramDemand } from './material-program-selection';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
 export { prepareAssetPatch } from './publication/asset-patch';
@@ -42,6 +43,13 @@ export {
   collectPublicationDependencies,
   publicationDependencies,
 } from './publication/dependencies';
+export {
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformReceiverStore,
+  type PublishedInstanceTransforms,
+  type StagedInstanceTransforms,
+  stagePublishedInstanceTransforms,
+} from './publication/instance-transforms';
 export { captureMeshPipelinePreparation } from './publication/mesh-pipeline-preparation';
 export {
   isPackedRowsMesh,

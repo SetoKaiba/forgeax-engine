@@ -204,6 +204,17 @@ function spawnPublishedAtmosphere(
         sunAngularRadius: a.sunAngularRadius,
         aerialPerspectiveStart: a.aerialPerspectiveStart,
         aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale,
+        ...(a.aerialPerspectiveShadows === false ? { aerialPerspectiveShadows: false } : {}),
+        ...(a.aerialPerspectiveFarShadowOnly === true
+          ? { aerialPerspectiveFarShadowOnly: true }
+          : {}),
+        ...(typeof a.skyCaptureMinAngleDeg === 'number' && a.skyCaptureMinAngleDeg > 0
+          ? { skyCaptureMinAngleDeg: a.skyCaptureMinAngleDeg }
+          : {}),
+        ...(typeof a.skyCaptureMaxDeferSeconds === 'number' && a.skyCaptureMaxDeferSeconds > 0
+          ? { skyCaptureMaxDeferSeconds: a.skyCaptureMaxDeferSeconds }
+          : {}),
+        ...(a.cullSunShadowBelowHorizon === true ? { cullSunShadowBelowHorizon: true } : {}),
       } as never,
     },
   );

@@ -52,6 +52,7 @@ import {
   WGSL_KERNEL_SHADOW_DEPTH,
   WGSL_KERNEL_SHADOW_MASKED,
   WGSL_KERNEL_SHADOW_MASKED_SKINNED,
+  WGSL_KERNEL_SHADOW_SKINNED,
   WGSL_KERNEL_SKYBOX,
   WGSL_KERNEL_SSAO,
   WGSL_KERNEL_SSAO_MSAA,
@@ -104,6 +105,7 @@ export interface CachedMaterialRecord {
   skinnedMaterialId?: MaterialId | undefined;
   clipCapMaterialId?: MaterialId | undefined;
   clipCapSkinnedMaterialId?: MaterialId | undefined;
+  shaderSpecKey?: string | undefined;
   input: KernelStandardMaterialInput;
   params: Float32Array;
   readonly transparent: boolean;
@@ -133,6 +135,18 @@ export interface CachedCustomShaderRecord {
 export function resolveSupportsScene4Bgl(kernel: RenderKernelExecutionTarget): boolean {
   if (typeof kernel.supportsScene4Bgl === 'function') return kernel.supportsScene4Bgl();
   if (typeof kernel.supportsScene4Bgl === 'boolean') return kernel.supportsScene4Bgl;
+  return false;
+}
+
+export function resolveSupportsCompute(kernel: RenderKernelExecutionTarget): boolean {
+  if (typeof kernel.supportsCompute === 'function') return kernel.supportsCompute();
+  if (typeof kernel.supportsCompute === 'boolean') return kernel.supportsCompute;
+  return false;
+}
+
+export function resolveSupportsShaderF16(kernel: RenderKernelExecutionTarget): boolean {
+  if (typeof kernel.supportsShaderF16 === 'function') return kernel.supportsShaderF16();
+  if (typeof kernel.supportsShaderF16 === 'boolean') return kernel.supportsShaderF16;
   return false;
 }
 
@@ -291,7 +305,13 @@ export function standardPrograms(
         label: 'standard.shadow-masked',
       })
     : (0 as ShaderProgramId);
-  const skinnedShadow = supported
+  const skinnedShadow = scene(
+    WGSL_KERNEL_SHADOW_SKINNED,
+    'standard.shadow-skinned',
+    KERNEL_VERTEX_LAYOUT_SKINNED,
+    true,
+  );
+  const skinnedShadowMasked = supported
     ? builtin.shader({
         code: WGSL_KERNEL_SHADOW_MASKED_SKINNED,
         vertexEntryPoint: 'vs_shadow',
@@ -300,7 +320,7 @@ export function standardPrograms(
         vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
         colorFormats: [],
         depthFormat: 'depth32float',
-        label: 'standard.shadow-skinned',
+        label: 'standard.shadow-masked-skinned',
       })
     : (0 as ShaderProgramId);
   const unbiasedDepth = {
@@ -446,6 +466,7 @@ export function standardPrograms(
     shadow,
     shadowMasked,
     skinnedShadow,
+    skinnedShadowMasked,
     depthPrepass,
     depthPrepassSkinned,
     fallbackShadowDepth,
@@ -611,6 +632,7 @@ export function resolveMaterialShaderProgram(
   input: KernelStandardMaterialInput,
   custom: { readonly shaderId: ShaderProgramId; readonly skinned: boolean } | undefined,
   shaders: MaterialPrograms,
+  resolveStandardPbr?: (input: KernelStandardMaterialInput) => ShaderProgramId | undefined,
 ): { readonly shaderProgramId: ShaderProgramId; readonly skinned: boolean } {
   if (custom !== undefined) return { shaderProgramId: custom.shaderId, skinned: custom.skinned };
   if (input.primitiveTopology === 'line-list' && shaders.lineList !== 0) {
@@ -623,6 +645,10 @@ export function resolveMaterialShaderProgram(
     return { shaderProgramId: shaders.points, skinned: false };
   }
   const skinned = input.skinned === true;
+  const specialized = resolveStandardPbr?.(input);
+  if (specialized !== undefined && specialized !== 0) {
+    return { shaderProgramId: specialized, skinned };
+  }
   return { shaderProgramId: skinned ? shaders.skinnedPbr : shaders.pbr, skinned };
 }
 
@@ -721,6 +747,7 @@ export function resolveNewMaterialSetup(
   textures: ReadonlyMap<KernelResourceKey, TextureId>,
   samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
   shaders: MaterialPrograms,
+  resolveStandardPbr?: (input: KernelStandardMaterialInput) => ShaderProgramId | undefined,
 ): {
   readonly transparent: boolean;
   readonly masked: boolean;
@@ -741,7 +768,12 @@ export function resolveNewMaterialSetup(
   const unlit = input.unlit === true;
   const custom =
     input.customShaderKey === undefined ? undefined : customShaders.get(input.customShaderKey);
-  const { shaderProgramId, skinned } = resolveMaterialShaderProgram(input, custom, shaders);
+  const { shaderProgramId, skinned } = resolveMaterialShaderProgram(
+    input,
+    custom,
+    shaders,
+    resolveStandardPbr,
+  );
   const renderStateBits = computeMaterialRenderStateBits(input, transparent, additive, masked);
   const queue = input.queue ?? (transparent ? 3000 : masked ? 2450 : 2000);
   const baseColorTexId = lookupOptionalTexture(textures, input.baseColorTextureKey);

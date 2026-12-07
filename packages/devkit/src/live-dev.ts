@@ -132,6 +132,14 @@ export interface LiveDevDaemonOptions {
   readonly workers?: ExecutionWorkersOptions;
   readonly animation?: AnimationPlaybackOptions;
   readonly rhiCapture?: boolean;
+  /** Omit locale/timezone/colorScheme overrides when opening a native window. Default `false`. */
+  readonly inheritHostLocale?: boolean;
+  /** Launch Chromium with `--start-maximized` when opening a native window. Default `false`. */
+  readonly startMaximized?: boolean;
+  /** Explicit persistent downloads directory for a native window. Default `undefined`. */
+  readonly downloadsPath?: string;
+  /** Auto-stop the live daemon when its private native window closes. Default `false`. */
+  readonly stopOnWindowClose?: boolean;
   readonly carrier?: BrowserCarrierAdapter;
   readonly carrierRun?: BrowserCarrierRunIdentity;
 }
@@ -240,6 +248,10 @@ interface LiveDevDaemonState {
   /** Attach the existing RHI recorder to the live App when explicitly requested. */
   readonly rhiCapture: boolean;
   readonly gpuPassTiming: boolean;
+  readonly inheritHostLocale: boolean;
+  readonly startMaximized: boolean;
+  readonly downloadsPath: string | undefined;
+  readonly stopOnWindowClose: boolean;
   session: BrowserCaptureSession | undefined;
   projectUrl: string | undefined;
   status: LiveOwnerStatus;
@@ -1189,6 +1201,46 @@ function installBridgeRelay(state: LiveDevDaemonState): void {
   });
 }
 
+/** Persistent downloads directory for live-dev native windows when explicitly configured. */
+export function liveNativeDownloadsDirectory(
+  projectRoot: string,
+  configured?: string,
+): string | undefined {
+  const explicit =
+    configured !== undefined ? configured.trim() : process.env.FORGEAX_DEV_DOWNLOADS_DIR?.trim();
+  return explicit !== undefined && explicit.length > 0 ? resolve(projectRoot, explicit) : undefined;
+}
+
+function liveNativeWindowOpenOptions(state: LiveDevDaemonState): {
+  readonly inheritHostLocale?: boolean;
+  readonly startMaximized?: boolean;
+  readonly downloadsPath?: string;
+  readonly stopOnWindowClose?: boolean;
+} {
+  if (state.status.headless || state.carrier !== undefined) return {};
+  return {
+    ...(state.inheritHostLocale ? { inheritHostLocale: true } : {}),
+    ...(state.startMaximized ? { startMaximized: true } : {}),
+    ...(state.downloadsPath === undefined ? {} : { downloadsPath: state.downloadsPath }),
+    ...(state.stopOnWindowClose ? { stopOnWindowClose: true } : {}),
+  };
+}
+
+function observeNativeWindowClose(state: LiveDevDaemonState, session: BrowserCaptureSession): void {
+  if (
+    !state.stopOnWindowClose ||
+    state.snapshot ||
+    state.status.headless ||
+    state.status.carrier !== 'private-browser' ||
+    typeof session.page.once !== 'function'
+  )
+    return;
+  session.page.once('close', () => {
+    if (!isStopped(state) && state.reloadInFlight === undefined && state.session === session)
+      void stopLiveDaemon(state).catch(() => {});
+  });
+}
+
 function liveArtifactDirectory(revision: string): string {
   return resolve(
     process.env.XDG_DATA_HOME ??
@@ -1265,6 +1317,7 @@ async function openSession(
         headless: state.status.headless,
         launchProfile: 'development',
         ...ciCaptureViewport(),
+        ...liveNativeWindowOpenOptions(state),
         outputDir: liveArtifactDirectory(revision),
         ...(state.projectUrl === undefined
           ? {}
@@ -1306,6 +1359,7 @@ async function openSession(
     // A display host carrier owns the user's visible workspace and may be backgrounded
     // while the CLI keeps running. Only the private-browser fallback is safe
     // to foreground because it is Engine-owned for this run.
+    observeNativeWindowClose(state, state.session);
     if (!state.status.headless && state.status.carrier === 'private-browser')
       await state.session.page.bringToFront();
     const startupPolicy = await readStartupBudget(state.executionRoot, DEV_EXECUTION_TIMEOUT_MS);
@@ -2738,6 +2792,17 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
   return state.stopPromise;
 }
 
+function resolveLiveNativeWindowPolicy(root: string, options: LiveDevDaemonOptions) {
+  return {
+    inheritHostLocale:
+      options.inheritHostLocale ?? process.env.FORGEAX_DEV_INHERIT_HOST_LOCALE === '1',
+    startMaximized: options.startMaximized ?? process.env.FORGEAX_DEV_START_MAXIMIZED === '1',
+    downloadsPath: liveNativeDownloadsDirectory(root, options.downloadsPath),
+    stopOnWindowClose:
+      options.stopOnWindowClose ?? process.env.FORGEAX_DEV_STOP_ON_WINDOW_CLOSE === '1',
+  };
+}
+
 export async function runLiveDevDaemon(
   rootInput: string,
   port: number,
@@ -2780,6 +2845,7 @@ export async function runLiveDevDaemon(
         : animationPlayback(options.animation),
     rhiCapture,
     gpuPassTiming: process.env.FORGEAX_GPU_PASS_TIMING === '1',
+    ...resolveLiveNativeWindowPolicy(root, options),
     session: undefined,
     projectUrl: undefined,
     status: {
@@ -3317,7 +3383,16 @@ async function awaitExistingOwner(
 interface LiveStartOptions
   extends Pick<
     LiveDevDaemonOptions,
-    'snapshot' | 'headless' | 'backend' | 'workers' | 'animation' | 'rhiCapture'
+    | 'snapshot'
+    | 'headless'
+    | 'backend'
+    | 'workers'
+    | 'animation'
+    | 'rhiCapture'
+    | 'inheritHostLocale'
+    | 'startMaximized'
+    | 'downloadsPath'
+    | 'stopOnWindowClose'
   > {
   /** Explicit process-local composition; never sent through detached CLI arguments. */
   readonly inProcess?: {
@@ -3467,6 +3542,18 @@ function daemonEnvironment(options: LiveStartOptions): NodeJS.ProcessEnv {
     ...(options.rhiCapture === undefined
       ? {}
       : { FORGEAX_DEV_RHI_CAPTURE: options.rhiCapture ? '1' : '0' }),
+    ...(options.inheritHostLocale === undefined
+      ? {}
+      : { FORGEAX_DEV_INHERIT_HOST_LOCALE: options.inheritHostLocale ? '1' : '0' }),
+    ...(options.startMaximized === undefined
+      ? {}
+      : { FORGEAX_DEV_START_MAXIMIZED: options.startMaximized ? '1' : '0' }),
+    ...(options.downloadsPath === undefined
+      ? {}
+      : { FORGEAX_DEV_DOWNLOADS_DIR: options.downloadsPath }),
+    ...(options.stopOnWindowClose === undefined
+      ? {}
+      : { FORGEAX_DEV_STOP_ON_WINDOW_CLOSE: options.stopOnWindowClose ? '1' : '0' }),
   };
 }
 

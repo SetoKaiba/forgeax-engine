@@ -39,4 +39,14 @@ export const Atmosphere = defineComponent('Atmosphere', {
   sunAngularRadius: { type: 'f32', default: 0.004675 },
   aerialPerspectiveStart: { type: 'f32', default: 0 },
   aerialPerspectiveDistanceScale: { type: 'f32', default: 1 },
+  /** Include directional shadow visibility when integrating aerial perspective. */
+  aerialPerspectiveShadows: { type: 'bool', default: true },
+  /** Opt-in: invalidate aerial perspective only on far-cascade or full shadow resets. */
+  aerialPerspectiveFarShadowOnly: { type: 'bool', default: false },
+  /** Opt-in minimum sun angle delta (degrees) to coalesce continuous sky-capture rebuilds; 0 disables. */
+  skyCaptureMinAngleDeg: { type: 'f32', default: 0 },
+  /** Opt-in maximum defer window (seconds) for coalesced sky-capture rebuilds; 0 disables. */
+  skyCaptureMaxDeferSeconds: { type: 'f32', default: 0 },
+  /** Opt-in: skip directional CSM when the sun is below the -3° atmospheric extinction horizon. */
+  cullSunShadowBelowHorizon: { type: 'bool', default: false },
 });

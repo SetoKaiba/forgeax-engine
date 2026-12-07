@@ -112,6 +112,13 @@ describe('shared device feature admission', () => {
     expect(deriveDeviceFeatureAdmission(adapter([])).requiredFeatures).not.toContain(feature);
   });
 
+  it('admits shader-f16 and texture-formats-tier1 only when the adapter advertises them', () => {
+    for (const feature of ['shader-f16', 'texture-formats-tier1'] as const) {
+      expect(deriveDeviceFeatureAdmission(adapter([feature])).requiredFeatures).toContain(feature);
+      expect(deriveDeviceFeatureAdmission(adapter([])).requiredFeatures).not.toContain(feature);
+    }
+  });
+
   it('admits supported timestamps for a late DRS component and omits unsupported features', () => {
     const supported = adapter(['timestamp-query', 'texture-compression-bc']);
     const available = deriveDeviceFeatureAdmission(supported);

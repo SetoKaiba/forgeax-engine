@@ -78,10 +78,28 @@ interface AssetSnapshotLike {
 }
 
 interface AssetRegistryLike {
+  revision?(
+    handle: AssetHandle,
+  ): { readonly ok: true; readonly value: number } | { readonly ok: false };
   snapshot(
     handle: AssetHandle,
   ): { readonly ok: true; readonly value: AssetSnapshotLike } | { readonly ok: false };
 }
+
+interface CachedMaterialSubsystemInfo {
+  readonly revision: number;
+  readonly subsurface:
+    | {
+        readonly radiusPx: number;
+        readonly profileRgb: readonly [number, number, number];
+        readonly strength: number;
+      }
+    | undefined;
+  readonly translucentColor: readonly [number, number, number, number] | undefined;
+  readonly additiveOrSpecialBlend: boolean;
+}
+
+const MAX_CACHED_SUBSYSTEM_MATERIALS = 4096;
 
 function getWorldRegistry(world: World): AssetRegistryLike | undefined {
   const candidate = (world as { readonly assets?: unknown }).assets;
@@ -90,6 +108,16 @@ function getWorldRegistry(world: World): AssetRegistryLike | undefined {
   }
   const reg = candidate as Partial<AssetRegistryLike>;
   return typeof reg.snapshot === 'function' ? (reg as AssetRegistryLike) : undefined;
+}
+
+function hasCustomSnapshotOverride(registry: AssetRegistryLike): boolean {
+  const proto = Object.getPrototypeOf(registry) as { readonly snapshot?: unknown } | null;
+  if (proto === null) return true;
+  if (proto.snapshot === registry.snapshot) return false;
+  const spy = registry.snapshot as { readonly getMockImplementation?: () => unknown };
+  return (
+    typeof spy.getMockImplementation !== 'function' || spy.getMockImplementation() !== undefined
+  );
 }
 
 function readAsset<T>(registry: AssetRegistryLike, handle: AssetHandle): T | undefined {
@@ -405,6 +433,7 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
   const registry = getWorldRegistry(world);
   if (registry === undefined) return undefined;
   const claimed = new Set<EntityHandle>();
+  const claimableByMat = new Map<number, boolean>();
   const meshQ = world.query({
     read: [MeshFilter, MeshRenderer, Transform],
     optional: [Visibility],
@@ -415,9 +444,17 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
       if (vis !== undefined && vis.state === VisibilityStateValue.hidden) return;
       const matHandle = row.get(MeshRenderer).materials[0];
       if (matHandle === undefined || Number(matHandle) === 0) return;
-      const mat = readAsset<MaterialAsset>(registry, matHandle as unknown as AssetHandle);
-      if (mat === undefined || isAdditiveOrSpecialBlend(mat)) return;
-      if (readMaterialTranslucentColor(mat) !== undefined) {
+      const matKey = Number(matHandle);
+      let isClaimable = claimableByMat.get(matKey);
+      if (isClaimable === undefined) {
+        const mat = readAsset<MaterialAsset>(registry, matHandle as unknown as AssetHandle);
+        isClaimable =
+          mat !== undefined &&
+          !isAdditiveOrSpecialBlend(mat) &&
+          readMaterialTranslucentColor(mat) !== undefined;
+        claimableByMat.set(matKey, isClaimable);
+      }
+      if (isClaimable) {
         claimed.add(row.entity);
       }
     });
@@ -502,19 +539,69 @@ export class EcsSubsystemsSync {
   private msaaSampleCount: 1 | 4 = 1;
 
   private readonly matScratch = new Float32Array(16);
-  private readonly frameMaterialCache = new Map<number, MaterialAsset | undefined>();
+  private cachedMaterialRegistry: AssetRegistryLike | undefined;
+  private readonly materialInfoCache = new Map<number, CachedMaterialSubsystemInfo>();
+  private readonly fallbackFrameMaterialInfoCache = new Map<
+    number,
+    CachedMaterialSubsystemInfo | undefined
+  >();
 
-  private readFrameMaterial(
+  private readMaterialSubsystemInfo(
     registry: AssetRegistryLike,
     handle: AssetHandle,
-  ): MaterialAsset | undefined {
+  ): CachedMaterialSubsystemInfo | undefined {
     const key = Number(handle);
-    if (this.frameMaterialCache.has(key)) {
-      return this.frameMaterialCache.get(key);
+    if (typeof registry.revision === 'function' && !hasCustomSnapshotOverride(registry)) {
+      if (this.cachedMaterialRegistry !== registry) {
+        this.cachedMaterialRegistry = registry;
+        this.materialInfoCache.clear();
+      }
+      const revRes = registry.revision(handle);
+      if (!revRes.ok) {
+        this.materialInfoCache.delete(key);
+        return undefined;
+      }
+      const rev = revRes.value;
+      const cached = this.materialInfoCache.get(key);
+      if (cached !== undefined && cached.revision === rev) {
+        return cached;
+      }
+      const mat = readAsset<MaterialAsset>(registry, handle);
+      const info: CachedMaterialSubsystemInfo =
+        mat === undefined
+          ? {
+              revision: rev,
+              subsurface: undefined,
+              translucentColor: undefined,
+              additiveOrSpecialBlend: false,
+            }
+          : {
+              revision: rev,
+              subsurface: readSubsurfaceMaterialParams(mat),
+              translucentColor: readMaterialTranslucentColor(mat),
+              additiveOrSpecialBlend: isAdditiveOrSpecialBlend(mat),
+            };
+      if (this.materialInfoCache.size >= MAX_CACHED_SUBSYSTEM_MATERIALS) {
+        this.materialInfoCache.clear();
+      }
+      this.materialInfoCache.set(key, info);
+      return info;
+    }
+    if (this.fallbackFrameMaterialInfoCache.has(key)) {
+      return this.fallbackFrameMaterialInfoCache.get(key);
     }
     const mat = readAsset<MaterialAsset>(registry, handle);
-    this.frameMaterialCache.set(key, mat);
-    return mat;
+    const info: CachedMaterialSubsystemInfo | undefined =
+      mat === undefined
+        ? undefined
+        : {
+            revision: 0,
+            subsurface: readSubsurfaceMaterialParams(mat),
+            translucentColor: readMaterialTranslucentColor(mat),
+            additiveOrSpecialBlend: isAdditiveOrSpecialBlend(mat),
+          };
+    this.fallbackFrameMaterialInfoCache.set(key, info);
+    return info;
   }
 
   /**
@@ -527,7 +614,7 @@ export class EcsSubsystemsSync {
     host: SubsystemsHostAdapter,
     ctx: SubsystemsFrameContext,
   ): KernelStandardCameraInput {
-    this.frameMaterialCache.clear();
+    this.fallbackFrameMaterialInfoCache.clear();
     try {
       const registry = getWorldRegistry(world);
       const sun = extractPrimarySun(world);
@@ -544,7 +631,7 @@ export class EcsSubsystemsSync {
           : ctx.camera;
       return this.syncStereo(world, assets, host, { ...ctx, camera: camWithMsaa });
     } finally {
-      this.frameMaterialCache.clear();
+      this.fallbackFrameMaterialInfoCache.clear();
     }
   }
 
@@ -708,21 +795,20 @@ export class EcsSubsystemsSync {
         }
       | undefined;
     if (registry !== undefined) {
-      const q = world.query({ read: [MeshRenderer] });
+      const q = world.query({ read: [MeshRenderer], optional: [Visibility] });
       if (q.ok) {
         q.value.forEach((row) => {
           if (found !== undefined) return;
+          const vis = row.get(Visibility);
+          if (vis !== undefined && vis.state === VisibilityStateValue.hidden) return;
           const mats = row.get(MeshRenderer).materials;
           for (let i = 0; i < mats.length; i++) {
             const mh = mats[i];
             if (mh === undefined || Number(mh) === 0) continue;
-            const mat = this.readFrameMaterial(registry, mh as unknown as AssetHandle);
-            if (mat !== undefined) {
-              const params = readSubsurfaceMaterialParams(mat);
-              if (params !== undefined) {
-                found = params;
-                return;
-              }
+            const info = this.readMaterialSubsystemInfo(registry, mh as unknown as AssetHandle);
+            if (info?.subsurface !== undefined) {
+              found = info.subsurface;
+              return;
             }
           }
         });
@@ -771,9 +857,43 @@ export class EcsSubsystemsSync {
     }
     this.oitRequestedMode = wantOit ? 'weighted-blended' : 'sorted';
 
+    let sortedDraws = 0;
+    if (!wantOit) {
+      if (registry !== undefined) {
+        const meshQ = world.query({
+          read: [MeshFilter, MeshRenderer, Transform],
+          optional: [Visibility],
+        });
+        if (meshQ.ok) {
+          meshQ.value.forEach((row) => {
+            const vis = row.get(Visibility);
+            if (vis !== undefined && vis.state === VisibilityStateValue.hidden) return;
+            const matHandle = row.get(MeshRenderer).materials[0];
+            if (matHandle === undefined || Number(matHandle) === 0) return;
+            const info = this.readMaterialSubsystemInfo(
+              registry,
+              matHandle as unknown as AssetHandle,
+            );
+            if (info?.translucentColor === undefined) return;
+            if (Number(row.get(MeshFilter).assetHandle) === 0) return;
+            sortedDraws += 1;
+          });
+        }
+      }
+      this.oitAccumulatedDrawCount = 0;
+      this.oitSortedDrawCount = sortedDraws;
+      this.oitTriangleCount = 0;
+      if (this.oitHandle === undefined) return;
+      this.oitHandle.clear();
+      if (this.oitEnabled) {
+        host.setFeatureEnabled(this.oitHandle.featureName, false);
+        this.oitEnabled = false;
+      }
+      return;
+    }
+
     const packed: number[] = [];
     let accumulatedDraws = 0;
-    let sortedDraws = 0;
     if (registry !== undefined) {
       const meshQ = world.query({
         read: [MeshFilter, MeshRenderer, Transform],
@@ -785,13 +905,14 @@ export class EcsSubsystemsSync {
           if (vis !== undefined && vis.state === VisibilityStateValue.hidden) return;
           const matHandle = row.get(MeshRenderer).materials[0];
           if (matHandle === undefined || Number(matHandle) === 0) return;
-          const mat = this.readFrameMaterial(registry, matHandle as unknown as AssetHandle);
-          if (mat === undefined) return;
-          const rgba = readMaterialTranslucentColor(mat);
-          if (rgba === undefined) return;
+          const info = this.readMaterialSubsystemInfo(
+            registry,
+            matHandle as unknown as AssetHandle,
+          );
+          if (info?.translucentColor === undefined) return;
           const meshHandle = row.get(MeshFilter).assetHandle;
           if (Number(meshHandle) === 0) return;
-          if (!wantOit || isAdditiveOrSpecialBlend(mat)) {
+          if (info.additiveOrSpecialBlend) {
             sortedDraws += 1;
             return;
           }
@@ -799,7 +920,7 @@ export class EcsSubsystemsSync {
           if (mesh === undefined) return;
           accumulatedDraws += 1;
           writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.matScratch, 0);
-          appendWorldTrianglesForOit(mesh, this.matScratch, rgba, packed);
+          appendWorldTrianglesForOit(mesh, this.matScratch, info.translucentColor, packed);
         });
       }
     }
@@ -1106,5 +1227,8 @@ export class EcsSubsystemsSync {
     this.lightShaftsHandle = undefined;
     this.lightShaftsEnabled = false;
     this.msaaSampleCount = 1;
+    this.cachedMaterialRegistry = undefined;
+    this.materialInfoCache.clear();
+    this.fallbackFrameMaterialInfoCache.clear();
   }
 }

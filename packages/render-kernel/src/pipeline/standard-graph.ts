@@ -67,6 +67,7 @@ export interface KernelStandardGraphTopology {
   readonly hasTransmission?: boolean | undefined;
   readonly hasContactShadow?: boolean | undefined;
   readonly supportsScene4Bgl: boolean;
+  readonly supportsCompute?: boolean | undefined;
   readonly hasShadowLight: boolean;
   readonly shadowAtlasDim: number;
   readonly shadowAtlasHeight?: number | undefined;
@@ -544,10 +545,22 @@ function addShadowPass(
             sortMode: SORT_MATERIAL_PSO,
             drawFlags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY,
             queueMin: 2451,
-            queueMax: 2490,
+            queueMax: 2489,
             viewUniformOffset: uOff,
             viewUniformLength: uLen,
             overrideShader: frame.shaders.skinnedShadow,
+            passAttachmentId: 1,
+          });
+          pass.drawRenderers({
+            cullId,
+            passTag: PASS_TAG_SHADOW_DEPTH,
+            sortMode: SORT_MATERIAL_PSO,
+            drawFlags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY,
+            queueMin: 2490,
+            queueMax: 2490,
+            viewUniformOffset: uOff,
+            viewUniformLength: uLen,
+            overrideShader: frame.shaders.skinnedShadowMasked,
             passAttachmentId: 1,
           });
         }
@@ -1223,14 +1236,54 @@ function addSsaoPass(
 
 const BLOOM_MIP_SCALES = [0.5, 0.25, 0.125, 0.0625, 0.03125] as const;
 
+export function canFoldBloomIntoTonemap(
+  topology: KernelStandardGraphTopology,
+  hasLdrIntermediate: boolean,
+): boolean {
+  return (
+    topology.bloomEnabled === true &&
+    !hasLdrIntermediate &&
+    topology.directTargetOutput !== true &&
+    topology.hasLensFlare !== true &&
+    topology.hasLensEffectsOutput !== true &&
+    topology.hasHdrReadback !== true &&
+    topology.hasLdrReadback !== true &&
+    (topology.snapshotCopyCount ?? 0) === 0
+  );
+}
+
 function addBloomBlurStep(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   name: string,
   src: KernelGraphTextureHandle,
   dst: KernelGraphTextureHandle,
   uboIndex: number,
+  mipIndex: number,
+  scale: number,
+  useCompute: boolean,
 ): Result<void, KernelError> {
   let bg = 0;
+  if (useCompute) {
+    return builder.addComputePass(name, {
+      textureReads: [src],
+      textureWrites: [dst],
+      prepare(frame, res) {
+        const bytes = frame.bloomBlurUboBytes[uboIndex] as Uint8Array;
+        const u = res.writeUniform(bytes);
+        const b = res.beginBindingSet();
+        res.bindTexture(b, 0, src);
+        b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
+        res.bindTexture(b, 3, dst);
+        bg = b.finish();
+      },
+      encode(pass, frame) {
+        const shader = frame.shaders.bloomBlurMips?.[mipIndex] ?? frame.shaders.bloomBlurV;
+        const mw = Math.max(1, Math.round(frame.width * scale));
+        const mh = Math.max(1, Math.round(frame.height * scale));
+        pass.dispatch(shader, bg as BindingSetId, 0, 0, Math.ceil(mw / 8), Math.ceil(mh / 8), 1);
+      },
+    });
+  }
   return builder.addRasterPass(name, {
     reads: [src],
     colorAttachments: [
@@ -1245,9 +1298,15 @@ function addBloomBlurStep(
       bg = b.finish();
     },
     encode(pass, frame) {
-      pass.drawFullscreen(frame.shaders.bloomBlurV, bg as BindingSetId);
+      const shader = frame.shaders.bloomBlurMips?.[mipIndex] ?? frame.shaders.bloomBlurV;
+      pass.drawFullscreen(shader, bg as BindingSetId);
     },
   });
+}
+
+interface BloomPassOutput {
+  readonly accumTex?: KernelGraphTextureHandle | undefined;
+  readonly foldedMips?: readonly KernelGraphTextureHandle[] | undefined;
 }
 
 function addBloomPasses(
@@ -1255,30 +1314,59 @@ function addBloomPasses(
   targets: MutableKernelPipelineTargets,
   hdrFormat: GPUTextureFormat,
   accumulateOnly = false,
+  foldIntoTonemap = false,
+  useCompute = false,
   surfaceWidth = 1,
   surfaceHeight = 1,
-): Result<KernelGraphTextureHandle | undefined, KernelError> {
+): Result<BloomPassOutput, KernelError> {
   const bright = builder.createTexture('standard-bloom-bright', { format: hdrFormat, scale: 0.5 });
   if (!bright.ok) return bright;
 
   const hdrIn = targets.currentColor;
   let bgExtract = 0;
-  const rBright = builder.addRasterPass('standard-bloom-extract', {
-    reads: [hdrIn],
-    colorAttachments: [
-      { target: bright.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-    ],
-    prepare(frame, res) {
-      const u = res.writeUniform(frame.bloomUboBytes);
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, hdrIn);
-      b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
-      bgExtract = b.finish();
-    },
-    encode(pass, frame) {
-      pass.drawFullscreen(frame.shaders.bloomExtractH, bgExtract as BindingSetId);
-    },
-  });
+  const rBright = useCompute
+    ? builder.addComputePass('standard-bloom-extract', {
+        textureReads: [hdrIn],
+        textureWrites: [bright.value],
+        prepare(frame, res) {
+          const u = res.writeUniform(frame.bloomUboBytes);
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, hdrIn);
+          b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
+          res.bindTexture(b, 3, bright.value);
+          bgExtract = b.finish();
+        },
+        encode(pass, frame) {
+          const shader = frame.shaders.bloomExtractCompute ?? frame.shaders.bloomExtractH;
+          const bw = Math.max(1, Math.round(frame.width * 0.5));
+          const bh = Math.max(1, Math.round(frame.height * 0.5));
+          pass.dispatch(
+            shader,
+            bgExtract as BindingSetId,
+            0,
+            0,
+            Math.ceil(bw / 8),
+            Math.ceil(bh / 8),
+            1,
+          );
+        },
+      })
+    : builder.addRasterPass('standard-bloom-extract', {
+        reads: [hdrIn],
+        colorAttachments: [
+          { target: bright.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        ],
+        prepare(frame, res) {
+          const u = res.writeUniform(frame.bloomUboBytes);
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, hdrIn);
+          b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
+          bgExtract = b.finish();
+        },
+        encode(pass, frame) {
+          pass.drawFullscreen(frame.shaders.bloomExtractH, bgExtract as BindingSetId);
+        },
+      });
   if (!rBright.ok) return rBright;
 
   const mipV: KernelGraphTextureHandle[] = [];
@@ -1290,7 +1378,16 @@ function addBloomPasses(
     const texV = builder.createTexture(`standard-bloom-v${i}`, { format: hdrFormat, scale });
     if (!texV.ok) return texV;
 
-    const rH = addBloomBlurStep(builder, `standard-bloom-blur-h${i}`, prev, texH.value, i * 2);
+    const rH = addBloomBlurStep(
+      builder,
+      `standard-bloom-blur-h${i}`,
+      prev,
+      texH.value,
+      i * 2,
+      i,
+      scale,
+      useCompute,
+    );
     if (!rH.ok) return rH;
     const rV = addBloomBlurStep(
       builder,
@@ -1298,6 +1395,9 @@ function addBloomPasses(
       texH.value,
       texV.value,
       i * 2 + 1,
+      i,
+      scale,
+      useCompute,
     );
     if (!rV.ok) return rV;
     mipV.push(texV.value);
@@ -1305,7 +1405,12 @@ function addBloomPasses(
   }
 
   if (accumulateOnly) {
-    return addBloomAccumPass(builder, mipV, hdrFormat, surfaceWidth, surfaceHeight);
+    const acc = addBloomAccumPass(builder, mipV, hdrFormat, surfaceWidth, surfaceHeight);
+    return acc.ok ? ok({ accumTex: acc.value }) : acc;
+  }
+
+  if (foldIntoTonemap) {
+    return ok({ foldedMips: mipV });
   }
 
   let bgComp = 0;
@@ -1325,7 +1430,7 @@ function addBloomPasses(
       pass.drawFullscreen(frame.shaders.bloomComposite, bgComp as BindingSetId);
     },
   });
-  return comp.ok ? ok(undefined) : comp;
+  return comp.ok ? ok({}) : comp;
 }
 
 function addTonemapPass(
@@ -1334,10 +1439,15 @@ function addTonemapPass(
   dstLdr: KernelGraphTextureHandle,
   useOutputShader: boolean,
   canLoadOutput = false,
+  foldedBloomMips?: readonly KernelGraphTextureHandle[],
 ): Result<void, KernelError> {
   let bg = 0;
+  const reads =
+    foldedBloomMips !== undefined && foldedBloomMips.length > 0
+      ? [srcHdr, ...foldedBloomMips]
+      : [srcHdr];
   return builder.addRasterPass('standard-tonemap', {
-    reads: [srcHdr],
+    reads,
     colorAttachments: [
       {
         target: dstLdr,
@@ -1354,6 +1464,13 @@ function addTonemapPass(
       res.bindTexture(b, 0, srcHdr);
       b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
       if (frame.colorLutTextureId !== 0) b.bindTexture(5, frame.colorLutTextureId);
+      if (foldedBloomMips !== undefined && foldedBloomMips.length >= 5) {
+        const ub = res.writeUniform(frame.bloomUboBytes);
+        b.bindUniformSlice(6, ub.offset, ub.length);
+        for (let i = 0; i < 5; i++) {
+          res.bindTexture(b, 7 + i, foldedBloomMips[i] as KernelGraphTextureHandle);
+        }
+      }
       bg = b.finish();
     },
     encode(pass, frame) {
@@ -1580,6 +1697,13 @@ function importDirectSceneTargets(
   return ok(handles);
 }
 
+function clampSceneRenderScale(renderScale: number | undefined): number | undefined {
+  if (renderScale === undefined || !Number.isFinite(renderScale) || renderScale >= 0.999) {
+    return undefined;
+  }
+  return Math.max(0.25, Math.min(1, renderScale));
+}
+
 function allocateHdrAndOutputTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -1593,10 +1717,7 @@ function allocateHdrAndOutputTargets(
   },
   KernelError
 > {
-  const sceneScale =
-    topology.renderScale !== undefined && topology.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, topology.renderScale))
-      : undefined;
+  const sceneScale = clampSceneRenderScale(topology.renderScale);
   const scaleDesc = sceneScale === undefined ? {} : { scale: sceneScale };
   const hdrRes = builder.createTexture('standard-hdr-color', {
     format: topology.hdrFormat,
@@ -1670,11 +1791,7 @@ function allocateStandardDepthTargets(
   const depthFmt: GPUTextureFormat =
     topology.hasStencil === true ? 'depth24plus-stencil8' : 'depth32float';
   const sceneScale =
-    topology.directTargetOutput !== true &&
-    topology.renderScale !== undefined &&
-    topology.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, topology.renderScale))
-      : undefined;
+    topology.directTargetOutput === true ? undefined : clampSceneRenderScale(topology.renderScale);
   const scaleDesc = sceneScale === undefined ? {} : { scale: sceneScale };
   if (sampleCount === 4) {
     const msaaDepth = builder.createTexture('standard-scene-depth', {
@@ -1844,12 +1961,20 @@ function allocateOptionalStandardTargets(
     shadowDepth = sh.value;
   }
 
+  const sceneScale = directOutput ? undefined : clampSceneRenderScale(topology.renderScale);
+  const scaleDesc = sceneScale === undefined ? {} : { scale: sceneScale };
   let contactDepth: KernelGraphTextureHandle | undefined;
   let contactMask: KernelGraphTextureHandle | undefined;
   if (topology.hasContactShadow === true && !directOutput) {
-    const cd = builder.createTexture('standard-contact-depth', { format: 'depth32float' });
+    const cd = builder.createTexture('standard-contact-depth', {
+      format: 'depth32float',
+      ...scaleDesc,
+    });
     if (!cd.ok) return cd;
-    const cm = builder.createTexture('standard-contact-mask', { format: 'rgba8unorm' });
+    const cm = builder.createTexture('standard-contact-mask', {
+      format: 'rgba8unorm',
+      ...scaleDesc,
+    });
     if (!cm.ok) return cm;
     contactDepth = cd.value;
     contactMask = cm.value;
@@ -1870,7 +1995,7 @@ function allocateOptionalStandardTargets(
 
   let gbuffer: StandardGBufferTargets | undefined;
   if (topology.mrtGBuffer === true && topology.supportsScene4Bgl && !directOutput) {
-    const gbRes = allocateGBufferTargets(builder, topology.renderScale);
+    const gbRes = allocateGBufferTargets(builder, sceneScale);
     if (!gbRes.ok) return gbRes;
     gbuffer = gbRes.value;
   }
@@ -1922,14 +2047,17 @@ function allocateStandardTargets(
   if (!optRes.ok) return optRes;
   const { shadowDepth, contactDepth, contactMask, ldrColor, gbuffer } = optRes.value;
 
+  const resolvedSceneScale = directOutput ? undefined : clampSceneRenderScale(topology.renderScale);
   const targets = createPipelineTargets({
     sceneColor: hdrColor,
     sceneDepth: mainDepth,
     ...(shadowDepth === undefined ? {} : { shadowMap: shadowDepth }),
     ...(ldrColor === undefined ? {} : { ldrColor }),
-    ...(directOutput || topology.renderScale === undefined || topology.renderScale >= 0.999
+    ...(resolvedSceneScale === undefined ? {} : { sceneScale: resolvedSceneScale }),
+    sampleCount,
+    ...(topology.supportsCompute === undefined
       ? {}
-      : { sceneScale: Math.max(0.5, Math.min(1, topology.renderScale)) }),
+      : { supportsCompute: topology.supportsCompute }),
     ...(gbuffer === undefined
       ? {}
       : {
@@ -2379,11 +2507,16 @@ function addGlareTonemapPhase(
   return ok(tonemapDest);
 }
 
+interface StandardGlareOutputs {
+  readonly glareTex?: KernelGraphTextureHandle | undefined;
+  readonly foldedBloomMips?: readonly KernelGraphTextureHandle[] | undefined;
+}
+
 function buildStandardGlareInputs(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
-): Result<KernelGraphTextureHandle | undefined, KernelError> {
+): Result<StandardGlareOutputs, KernelError> {
   if (topology.hasChromaticAberration === true) {
     const chrom = addChromaticAberrationPass(builder, allocated.targets, topology.hdrFormat);
     if (!chrom.ok) return chrom;
@@ -2403,22 +2536,36 @@ function buildStandardGlareInputs(
     halfScene = halfRes.value;
   }
   let bloomAccum: KernelGraphTextureHandle | undefined;
+  let foldedBloomMips: readonly KernelGraphTextureHandle[] | undefined;
+  const foldBloom = canFoldBloomIntoTonemap(topology, allocated.ldrColor !== undefined);
+  const useComputeBloom = topology.supportsCompute === true && topology.hdrFormat === 'rgba16float';
   if (topology.bloomEnabled) {
     const bloom = addBloomPasses(
       builder,
       allocated.targets,
       topology.hdrFormat,
       topology.hasLensFlare === true,
+      foldBloom,
+      useComputeBloom,
       surfW,
       surfH,
     );
     if (!bloom.ok) return bloom;
-    bloomAccum = bloom.value;
+    bloomAccum = bloom.value.accumTex;
+    foldedBloomMips = bloom.value.foldedMips;
   }
   if (topology.hasLensFlare !== true || halfScene === undefined) {
-    return ok(undefined);
+    return ok({ foldedBloomMips });
   }
-  return addLensFlarePasses(builder, halfScene, topology.hdrFormat, bloomAccum, surfW, surfH);
+  const flare = addLensFlarePasses(
+    builder,
+    halfScene,
+    topology.hdrFormat,
+    bloomAccum,
+    surfW,
+    surfH,
+  );
+  return flare.ok ? ok({ glareTex: flare.value }) : flare;
 }
 
 function addStandardTonemapStage(
@@ -2427,6 +2574,7 @@ function addStandardTonemapStage(
   allocated: StandardGraphTargets,
   preTonemapHdr: KernelGraphTextureHandle,
   glareTex: KernelGraphTextureHandle | undefined,
+  foldedBloomMips?: readonly KernelGraphTextureHandle[],
 ): Result<KernelGraphTextureHandle, KernelError> {
   if (glareTex !== undefined) {
     return addGlareTonemapPhase(builder, topology, allocated, preTonemapHdr, glareTex);
@@ -2443,6 +2591,7 @@ function addStandardTonemapStage(
     tonemapDest,
     allocated.ldrColor === undefined,
     canLoadOutput,
+    foldedBloomMips,
   );
   if (!tm.ok) return tm;
   return ok(tonemapDest);
@@ -2473,7 +2622,7 @@ function buildStandardPostAndPresentPhase(
   }
   const glareInputRes = buildStandardGlareInputs(builder, topology, allocated);
   if (!glareInputRes.ok) return glareInputRes;
-  const glareTex = glareInputRes.value;
+  const { glareTex, foldedBloomMips } = glareInputRes.value;
 
   const preTonemapHdr = allocated.targets.currentColor;
   if (topology.hasLensEffectsOutput === true) {
@@ -2487,7 +2636,14 @@ function buildStandardPostAndPresentPhase(
     );
   }
 
-  const tonemapRes = addStandardTonemapStage(builder, topology, allocated, preTonemapHdr, glareTex);
+  const tonemapRes = addStandardTonemapStage(
+    builder,
+    topology,
+    allocated,
+    preTonemapHdr,
+    glareTex,
+    foldedBloomMips,
+  );
   if (!tonemapRes.ok) return tonemapRes;
   allocated.targets.setCurrentColor(tonemapRes.value);
 

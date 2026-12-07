@@ -75,6 +75,7 @@ export interface KernelSceneSourceHost {
   releaseSkinRange(offset: number, jointCount: number): void;
   getSceneRevision(): number;
   bumpShadowCastersRevision(): void;
+  markLodFadeUsed?(): void;
   commitPartitionedDelta(
     write: (writer: SceneDeltaWriter) => void,
     options?: {
@@ -476,7 +477,11 @@ export class KernelSceneSource {
     const baseQueue = obj.queue ?? binding.queue;
     const transparent = binding.transparent || baseQueue > 2500;
     const queue =
-      binding.skinned && !transparent ? Math.max(2451, Math.min(2490, baseQueue)) : baseQueue;
+      binding.skinned && !transparent
+        ? binding.masked
+          ? 2490
+          : Math.max(2451, Math.min(2489, baseQueue))
+        : baseQueue;
     const row = this.objects.update(
       obj,
       binding.meshId,
@@ -491,6 +496,7 @@ export class KernelSceneSource {
     const invChannels =
       obj.lightingChannels === undefined ? 0 : ~(obj.lightingChannels >>> 0) >>> 0;
     const paramX = obj.lodFade ?? 0;
+    if (paramX !== 0) this.host.markLodFadeUsed?.();
     if (obj.drawParams !== undefined) {
       this.objects.updateParams(
         row,

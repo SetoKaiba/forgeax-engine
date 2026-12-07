@@ -1000,6 +1000,45 @@ const createSlotIndices = (): Record<SparseRowKind, SlotIndex> =>
     SlotIndex
   >;
 
+function isInstancePoseOnlyEdit(before: RowContent | undefined, after: RowContent): boolean {
+  if (
+    before === undefined ||
+    before.instances === undefined ||
+    after.instances === undefined ||
+    before.instances.instanceCount !== after.instances.instanceCount
+  )
+    return false;
+  const beforeRecord = before as unknown as Readonly<Record<string, unknown>>;
+  const afterRecord = after as unknown as Readonly<Record<string, unknown>>;
+  let count = 0;
+  for (const key in beforeRecord) {
+    if (!Object.hasOwn(beforeRecord, key)) continue;
+    count++;
+    if (key === 'instances') continue;
+    if (!Object.hasOwn(afterRecord, key) || !Object.is(beforeRecord[key], afterRecord[key]))
+      return false;
+  }
+  let afterCount = 0;
+  for (const key in afterRecord) {
+    if (Object.hasOwn(afterRecord, key)) afterCount++;
+  }
+  return count === afterCount;
+}
+
+function validInstanceWriteRange(
+  rangeStart: number,
+  rangeCount: number,
+  instanceCount: number,
+): boolean {
+  return (
+    Number.isInteger(rangeStart) &&
+    Number.isInteger(rangeCount) &&
+    rangeStart >= 0 &&
+    rangeCount >= 0 &&
+    rangeStart + rangeCount <= instanceCount
+  );
+}
+
 /** One mutable owner; known writes coalesce per page before a frame is captured. */
 export class SceneSlots {
   private readonly shapes = new SceneMeshDrawShapes();
@@ -1300,7 +1339,11 @@ export class SceneSlots {
       this.identities.set(row.entityKey, slot);
     }
     this.logChange(page, slot, change, row.generation);
-    if (change !== 'update' || previous !== row.content || previousGeneration !== row.generation)
+    if (
+      change !== 'update' ||
+      previousGeneration !== row.generation ||
+      (previous !== row.content && !isInstancePoseOnlyEdit(previous, row.content))
+    )
       this.contentEpoch = undefined;
     page.setRow(lane, issued);
     this.copiedBytes += page.setContent(lane, row.content, row.entityKey);
@@ -1330,6 +1373,54 @@ export class SceneSlots {
       pose instanceof CapturedSceneTransform
         ? this.issue(slot, generation, entity, content, pose.poseColumn, pose.poseOffset + offset)
         : this.copyPose(slot, generation, entity, content, pose, offset, groupRows);
+    const pending = this.writable(slot);
+    pending.setRow(lane, issued);
+    this.logChange(pending, slot, 'update', generation);
+    return issued;
+  }
+
+  /** Update a live instanced row's transform slice in place without invalidating contentEpoch. */
+  writeInstanceTransforms(
+    slot: number,
+    transforms: ArrayLike<number>,
+    rangeStart: number,
+    rangeCount: number,
+    sourceOffset = 0,
+  ): RenderSceneSlot {
+    const page = validSlot(slot) ? this.page(slot) : undefined;
+    const lane = slot & PAGE_MASK;
+    const content = page?.contents[lane];
+    const generation = page?.generationAt(lane);
+    const existing = page?.read(slot);
+    const instances = content?.instances;
+    if (
+      page === undefined ||
+      content === undefined ||
+      generation === undefined ||
+      existing === undefined ||
+      instances === undefined
+    )
+      throw new RangeError('An instance transform write requires a live instanced Scene row');
+    if (!validInstanceWriteRange(rangeStart, rangeCount, instances.instanceCount))
+      throw new RangeError('Instance transform range exceeds slot instance count');
+    const floatStart = rangeStart * 16;
+    const floatCount = rangeCount * 16;
+    const target = instances.transforms;
+    if (transforms instanceof Float32Array) {
+      target.set(transforms.subarray(sourceOffset, sourceOffset + floatCount), floatStart);
+    } else {
+      for (let i = 0; i < floatCount; i++)
+        target[floatStart + i] = transforms[sourceOffset + i] ?? 0;
+    }
+    const entity = page.entities[lane] as number;
+    const issued = this.issue(
+      slot,
+      generation,
+      entity,
+      content,
+      existing.poseColumn,
+      existing.poseOffset,
+    );
     const pending = this.writable(slot);
     pending.setRow(lane, issued);
     this.logChange(pending, slot, 'update', generation);

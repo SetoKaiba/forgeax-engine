@@ -4,6 +4,7 @@
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { syncMirroredWorldTime } from '@forgeax/engine-ecs/internal';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
   ANTIALIAS_FXAA,
@@ -20,6 +21,7 @@ import {
   Camera,
   DynamicGeometryError,
   type FrameReceipt,
+  Instances,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -54,14 +56,19 @@ import {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPublication,
   decodeRenderPublication,
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformReceiverStore,
   installPublicationPrograms,
+  markWorldTransformsPrePropagated,
   type PublishedLevelMeshInput,
   type PublishedLevelPreparation,
   prepareAssetPatch,
   type RenderPublication,
+  type StagedInstanceTransforms,
   StagedMeshSourceError,
+  stagePublishedInstanceTransforms,
 } from '@forgeax/engine-render/internal';
-import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   type Asset,
   type AssetHandle,
@@ -88,7 +95,6 @@ import {
   syncPublishedEntityAuxComponents,
 } from './worker-published-entity-sync';
 import {
-  decomposeWorldMat4,
   publishedLightsSignature,
   remapPublishedMaterialHandles,
   replacePublishedLights,
@@ -129,6 +135,9 @@ interface MirroredEntity {
   publishedMaterialIds?: readonly number[] | undefined;
   localAabb: Float32Array | undefined;
   readonly worldMatrix: Float32Array;
+  instances?:
+    | NonNullable<RenderPublication['templates'][number]['snapshot']['instances']>
+    | undefined;
 }
 
 interface PreparedMeshRecord {
@@ -360,26 +369,39 @@ function syncCameraEntity(
     ...(typeof cam.output?.temperature === 'number' ? { temperature: cam.output.temperature } : {}),
     ...(typeof cam.output?.tint === 'number' ? { tint: cam.output.tint } : {}),
   };
-  const globalData = { world: cam.world, presentation: cam.world };
-  const transformData =
-    cam.world !== undefined
-      ? decomposeWorldMat4(cam.world)
-      : { pos: [cam.position[0], cam.position[1], cam.position[2]] };
+  const camWorld =
+    cam.world ??
+    new Float32Array([
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      cam.position[0] ?? 0,
+      cam.position[1] ?? 0,
+      cam.position[2] ?? 0,
+      1,
+    ]);
+  const globalData = { world: camWorld, presentation: camWorld };
   if (existing !== undefined && world.hasComponent(existing, Camera)) {
     world.set(existing, Camera, cameraData as never);
-    world.set(existing, Transform, transformData as never);
     world.set(existing, GlobalTransform, globalData as never);
     syncPublishedCameraEffects(world, existing, cam);
     return existing;
   }
   const spawned = world.spawn(
-    { component: Transform, data: transformData as never },
+    { component: Transform, data: {} as never },
     { component: GlobalTransform, data: globalData as never },
     { component: Camera, data: cameraData as never },
   );
   if (!spawned.ok) return undefined;
-  propagateTransforms(world);
-  world.set(spawned.value, GlobalTransform, globalData as never);
   syncPublishedCameraEffects(world, spawned.value, cam);
   return spawned.value;
 }
@@ -439,6 +461,7 @@ export function createKernelPublishedRendererAdapter(
     params.dynamicGeometryMeshBudgetBytes ?? DEFAULT_DYNAMIC_GEOMETRY_BUDGET_BYTES;
   const mirrorWorld = new World();
   mirrorWorld.bindAssets(assets);
+  markWorldTransformsPrePropagated(mirrorWorld);
   const attachRes = baseRenderer.attach(mirrorWorld);
   const mirrorLease: RenderWorldLease | undefined = attachRes.ok ? attachRes.value : undefined;
 
@@ -470,8 +493,6 @@ export function createKernelPublishedRendererAdapter(
   const sourceAssetAabbs = new Map<number, Float32Array>();
   const publishedMaterialHandles = new Map<number, AssetHandle>();
   const publishedMaterialSourceHandles = new Map<number, number>();
-  // Tracks published material IDs that directly alias `sourceAssetHandles.get(sourceHandle)`
-  // so source material patches avoid 2-3x redundant `assets.replace()` calls.
   const aliasedMaterialIds = new Set<number>();
   const unmappedEmissiveMaterialIds = new Set<number>();
   const dedicatedMaterialsBySource = new Map<number, Set<number>>();
@@ -976,9 +997,32 @@ export function createKernelPublishedRendererAdapter(
     };
   };
 
+  const instanceTransformStore = new InstanceTransformReceiverStore();
+
+  const resolveUpsertedInstances = (
+    entityKey: number,
+    snapshot: RenderPublication['templates'][number]['snapshot'],
+    existing: MirroredEntity | undefined,
+    stagedTransforms: StagedInstanceTransforms | undefined,
+  ): RenderPublication['templates'][number]['snapshot']['instances'] => {
+    const inst = snapshot.instances;
+    if (inst === undefined) return undefined;
+    const expectedFloats = inst.instanceCount * INSTANCE_TRANSFORM_FLOATS;
+    if (inst.transforms.length === expectedFloats) return inst;
+    if (inst.transforms.length !== 0) return inst;
+    const reconstructed = instanceTransformStore.reconstructForUpsert(
+      inst.instanceCount,
+      stagedTransforms?.byEntity.get(entityKey),
+      stagedTransforms?.floats,
+      existing?.instances,
+    );
+    return reconstructed === undefined ? inst : { ...inst, transforms: reconstructed };
+  };
+
   const syncEntityRow = (
     entityKey: number,
     template: RenderPublication['templates'][number],
+    stagedTransforms: StagedInstanceTransforms | undefined,
   ): boolean => {
     const meshSourceHandle = template.snapshot.assetHandle;
     const localMesh = resolvePublishedMesh(meshSourceHandle);
@@ -989,12 +1033,19 @@ export function createKernelPublishedRendererAdapter(
       ensureFallbackMaterial,
     );
     const existing = mirroredEntities.get(entityKey);
+    const resolvedInstances = resolveUpsertedInstances(
+      entityKey,
+      template.snapshot,
+      existing,
+      stagedTransforms,
+    );
     const localAabb =
       template.snapshot.localAabb ??
       (meshSourceHandle === undefined ? undefined : sourceAssetAabbs.get(meshSourceHandle));
     if (existing !== undefined) {
       existing.meshSourceHandle = meshSourceHandle;
       existing.publishedMaterialIds = publishedMaterialIds;
+      existing.instances = resolvedInstances;
       if (localAabb !== undefined) existing.localAabb = localAabb;
       if (existing.entity !== undefined && mirrorWorld.hasComponent(existing.entity, Transform)) {
         if (localMesh !== undefined) {
@@ -1012,6 +1063,7 @@ export function createKernelPublishedRendererAdapter(
           existing.entity,
           template.snapshot,
           resolveSkinBinding,
+          resolvedInstances,
         );
         return false;
       }
@@ -1021,15 +1073,17 @@ export function createKernelPublishedRendererAdapter(
         mirroredEntities.set(entityKey, {
           entity: undefined,
           meshSourceHandle,
+          publishedMaterialIds,
           localAabb,
           worldMatrix: new Float32Array(IDENTITY_MAT4),
+          instances: resolvedInstances,
         });
       }
       return false;
     }
     const worldMatrix = existing?.worldMatrix ?? new Float32Array(IDENTITY_MAT4);
     const spawned = mirrorWorld.spawn(
-      { component: Transform, data: decomposeWorldMat4(worldMatrix) as never },
+      { component: Transform, data: {} as never },
       {
         component: GlobalTransform,
         data: { world: worldMatrix, presentation: worldMatrix } as never,
@@ -1055,6 +1109,7 @@ export function createKernelPublishedRendererAdapter(
       spawned.value,
       template.snapshot,
       resolveSkinBinding,
+      resolvedInstances,
     );
     mirroredEntities.set(entityKey, {
       entity: spawned.value,
@@ -1062,6 +1117,7 @@ export function createKernelPublishedRendererAdapter(
       publishedMaterialIds,
       localAabb,
       worldMatrix,
+      instances: resolvedInstances,
     });
     return true;
   };
@@ -1073,9 +1129,6 @@ export function createKernelPublishedRendererAdapter(
   ): void => {
     worldMatrix.set(slice);
     if (entity === undefined) return;
-    if (mirrorWorld.hasComponent(entity, Transform)) {
-      mirrorWorld.set(entity, Transform, decomposeWorldMat4(worldMatrix) as never);
-    }
     if (mirrorWorld.hasComponent(entity, GlobalTransform)) {
       mirrorWorld.set(entity, GlobalTransform, {
         world: worldMatrix,
@@ -1089,6 +1142,7 @@ export function createKernelPublishedRendererAdapter(
       if (record.entity !== undefined) mirrorWorld.despawn(record.entity);
     }
     mirroredEntities.clear();
+    instanceTransformStore.clear();
     for (const joint of mirroredJoints.values()) {
       mirrorWorld.despawn(joint.entity);
     }
@@ -1107,7 +1161,43 @@ export function createKernelPublishedRendererAdapter(
     }
   };
 
+  const applyStagedInstanceDeltas = (
+    stagedTransforms: StagedInstanceTransforms | undefined,
+    upsertedKeys: ReadonlySet<number>,
+  ): void => {
+    if (stagedTransforms === undefined) return;
+    for (const [entityKey, entry] of stagedTransforms.byEntity) {
+      if (upsertedKeys.has(entityKey)) continue;
+      const record = mirroredEntities.get(entityKey);
+      if (record?.instances === undefined || record.instances.instanceCount !== entry.totalCount) {
+        continue;
+      }
+      const nextInstances = instanceTransformStore.applyDelta(
+        entityKey,
+        record.instances,
+        entry,
+        stagedTransforms.floats,
+      );
+      record.instances = nextInstances;
+      if (record.entity === undefined || nextInstances.transforms.length < 16) continue;
+      if (mirrorWorld.hasComponent(record.entity, Instances)) {
+        mirrorWorld.set(record.entity, Instances, {
+          transforms: nextInstances.transforms,
+        } as never);
+      } else {
+        mirrorWorld.addComponent(record.entity, {
+          component: Instances,
+          data: { transforms: nextInstances.transforms } as never,
+        });
+      }
+    }
+  };
+
   const syncPacketScene = (packet: RenderPublication): void => {
+    const stagedTransforms =
+      packet.instanceTransforms === undefined
+        ? undefined
+        : stagePublishedInstanceTransforms(packet.instanceTransforms);
     if (packet.baseline) clearMirroredScene();
     for (let i = 0; i < packet.removed.length; i++) {
       const key = packet.removed[i];
@@ -1116,6 +1206,7 @@ export function createKernelPublishedRendererAdapter(
         if (existing.entity !== undefined) mirrorWorld.despawn(existing.entity);
         mirroredEntities.delete(key as number);
       }
+      if (key !== undefined) instanceTransformStore.delete(key);
     }
     for (let i = 0; i < packet.retiredJoints.length; i++) {
       const jointKey = packet.retiredJoints[i];
@@ -1125,16 +1216,18 @@ export function createKernelPublishedRendererAdapter(
         mirroredJoints.delete(jointKey as number);
       }
     }
-    let spawnedAny = false;
+    const upsertedKeys = new Set<number>();
     for (let i = 0; i + 1 < packet.upserts.length; i += 2) {
       const entityKey = packet.upserts[i];
       const tplIndex = packet.upserts[i + 1];
       const tpl = tplIndex === undefined ? undefined : packet.templates[tplIndex];
-      if (entityKey !== undefined && tpl !== undefined && syncEntityRow(entityKey, tpl)) {
-        spawnedAny = true;
+      if (entityKey !== undefined && tpl !== undefined) {
+        upsertedKeys.add(entityKey);
+        instanceTransformStore.delete(entityKey);
+        syncEntityRow(entityKey, tpl, stagedTransforms);
       }
     }
-    if (spawnedAny) propagateTransforms(mirrorWorld);
+    applyStagedInstanceDeltas(stagedTransforms, upsertedKeys);
     applyPublishedSceneTransforms(packet);
     if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
       setLightFunctionAtlasSettings(mirrorWorld, packet.metadata.lightFunctionAtlasSettings);
@@ -1196,12 +1289,16 @@ export function createKernelPublishedRendererAdapter(
       activeFeatures,
       lastDrawnFrameId + 1,
     );
+    if (packet.time !== undefined) {
+      syncMirroredWorldTime(mirrorWorld, packet.time);
+    }
+    const sampleTimeSeconds =
+      typeof packet.time?.elapsed === 'number' && Number.isFinite(packet.time.elapsed)
+        ? packet.time.elapsed
+        : packet.sampleTimeSeconds;
     const drawn = baseRenderer.draw({
       source: mirrorLease,
-      sampleTimeSeconds:
-        typeof packet.time?.elapsed === 'number' && Number.isFinite(packet.time.elapsed)
-          ? packet.time.elapsed
-          : packet.sampleTimeSeconds,
+      sampleTimeSeconds,
       ...(packet.temporalReset ? { temporalReset: true } : {}),
     });
     if (drawn.ok) {
@@ -1573,6 +1670,7 @@ export function createKernelPublishedRendererAdapter(
             levelAssetsByHandle.clear();
             stagedEntityBounds.clear();
             mirroredEntities.clear();
+            instanceTransformStore.clear();
             mirroredJoints.clear();
           }
           return target.dispose();

@@ -632,6 +632,8 @@ async function acquireBackendDevice(
     'texture-compression-bc',
     'texture-compression-etc2',
     'texture-compression-astc',
+    'shader-f16',
+    'texture-formats-tier1',
   ] as const) {
     if (adapterRes.value.features?.has(feature) === true) requiredFeatures.push(feature);
   }

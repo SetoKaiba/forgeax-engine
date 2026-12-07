@@ -7,6 +7,11 @@ import {
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
+import {
+  readArrayRangesChangedSince,
+  readMutationEpoch,
+  readRenderArrayView,
+} from '@forgeax/engine-ecs/projection';
 import { VIDEO_SOURCE_PROVIDER_KEY, videoSourceExtent } from '@forgeax/engine-graphics-extras';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { RhiCaps } from '@forgeax/engine-rhi';
@@ -24,6 +29,7 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { planarCaptureDemanded } from '../capture/planar-material';
+import { Instances } from '../components/instances';
 import {
   DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
   type LightFunctionAtlasStatsData,
@@ -105,6 +111,16 @@ import {
   renderableAssetRoots,
 } from './dependencies';
 import { DrawParameterPublisher, drawParameterComponent } from './draw-parameters';
+import {
+  areInstanceTransformRangesFinite,
+  coalesceInstanceTransformRanges,
+  EMPTY_INSTANCE_TRANSFORMS,
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformBufferPool,
+  type InstanceTransformWriteEntry,
+  type PublishedInstanceTransforms,
+  packInstanceTransforms,
+} from './instance-transforms';
 import { capturePublicationProgram, publicationMaterialProgramKeys } from './programs';
 import {
   encodeRenderPublication,
@@ -270,6 +286,7 @@ type SourceFeatureFlight = {
   readonly features: RenderPublication['features'];
   readonly owners: readonly RenderFeature<unknown>[];
   readonly lightFunctionAtlasStats?: LightFunctionAtlasStatsData | undefined;
+  readonly hasInstanceTransforms: boolean;
 } & (
   | { readonly phase: 'accepted' }
   | { readonly phase: 'submitted'; readonly receipts: readonly SourceFeatureAcknowledgment[] }
@@ -472,6 +489,12 @@ export function createRenderPublisher(
   >();
   const dependencies = new PublishedAssetConsumers();
   const pending = new Set<number>();
+  const pendingInstances = new Set<number>();
+  const acceptedInstances = new Map<
+    number,
+    { readonly count: number; readonly sourceEpoch: number }
+  >();
+  const instanceTransformPool = new InstanceTransformBufferPool();
   const canvasPublication = new CanvasFramePublisher();
   const canvasConsumers = new Map<number, readonly CanvasTextureSource[]>();
   const videoConsumers = new Map<number, readonly number[]>();
@@ -555,8 +578,18 @@ export function createRenderPublisher(
       return this.sourceChanges.batch;
     }
     readonly changed: Set<number>;
+    readonly contentChanged: Set<number>;
     readonly removed = new Set<number>();
     readonly invalidated = new Set<number>();
+    private readonly instanceCandidates = new Set<number>();
+    private readonly deltaInstanceEntities = new Set<number>();
+    private readonly instanceTransformWrites: InstanceTransformWriteEntry[] = [];
+    private readonly nextAcceptedInstances = new Map<
+      number,
+      { readonly count: number; readonly sourceEpoch: number }
+    >();
+    instanceTransforms: PublishedInstanceTransforms | undefined;
+    private readonly sourceEpoch: number;
     readonly assetBatch: ReturnType<ReturnType<typeof assetObserver.read>['unwrap']>;
     readonly observedAssetRevision: number;
     // Numeric entries address the ordered changed spans. An upsert replaces its
@@ -593,10 +626,12 @@ export function createRenderPublisher(
       readonly baseline: boolean,
       readonly observation: SourcePreparationObservation | undefined,
     ) {
+      this.sourceEpoch = readMutationEpoch(world);
       this.changed = new Set(pending);
+      this.contentChanged = new Set(pending);
       this.sourceChanges = readRenderSourceChanges(world, source, members, baseline, {
         changed: this.changed,
-        content: false,
+        content: this.contentChanged,
         removed: this.removed,
         ...(observation === undefined
           ? {}
@@ -624,7 +659,16 @@ export function createRenderPublisher(
       observation?.fact('removed', this.removed.size);
       observation?.fact('invalidated', this.invalidated.size);
       observation?.fact('matrixRows', this.matrixRows.size);
-      for (const entity of this.changed) pending.add(entity);
+      for (const entity of this.changed) {
+        if (this.contentChanged.has(entity)) pending.add(entity);
+        else {
+          pendingInstances.add(entity);
+          this.instanceCandidates.add(entity);
+        }
+      }
+      for (const entity of pendingInstances) {
+        if (!this.removed.has(entity) && members.has(entity)) this.instanceCandidates.add(entity);
+      }
     }
 
     private excludeClosedLevelRows(): void {
@@ -634,7 +678,9 @@ export function createRenderPublisher(
         if (members.has(entity))
           throw new Error('A closed Level cannot claim an already published renderable');
         this.changed.delete(entity);
+        this.contentChanged.delete(entity);
         pending.delete(entity);
+        pendingInstances.delete(entity);
       }
     }
 
@@ -652,10 +698,15 @@ export function createRenderPublisher(
     }
 
     private addBaselineMembers(): void {
-      for (const entity of members) this.changed.add(entity);
+      for (const entity of members) {
+        this.changed.add(entity);
+        this.contentChanged.add(entity);
+      }
       for (const { entity } of source.entities.values())
-        if (isRenderableMember(world, entity))
+        if (isRenderableMember(world, entity)) {
           addChanged(this.changed, entity, this.observation, 'catalog-source');
+          this.contentChanged.add(entity);
+        }
     }
 
     private collectTransformRows(): void {
@@ -728,16 +779,127 @@ export function createRenderPublisher(
      * prepared payload (or the preparation ends), never as a hidden clone first.
      */
     private withoutPreparingRenderables(): Set<number> {
-      if (preparingMesh === undefined || this.changed.size === 0) return this.changed;
+      if (preparingMesh === undefined || this.contentChanged.size === 0) return this.contentChanged;
       let kept: Set<number> | undefined;
-      for (const entity of this.changed) {
+      for (const entity of this.contentChanged) {
         if (!this.waitsForPreparation(entity)) continue;
-        kept ??= new Set(this.changed);
+        kept ??= new Set(this.contentChanged);
         kept.delete(entity);
       }
       if (kept !== undefined)
-        this.observation?.fact('preparingRenderables', this.changed.size - kept.size);
-      return kept ?? this.changed;
+        this.observation?.fact('preparingRenderables', this.contentChanged.size - kept.size);
+      return kept ?? this.contentChanged;
+    }
+
+    private promoteToContentExtraction(entity: number, extracted: Set<number>): void {
+      extracted.add(entity);
+      this.contentChanged.add(entity);
+      pending.add(entity);
+    }
+
+    /**
+     * Route same-count `Instances` edits through the transferable binary delta
+     * payload so unchanged structural templates are never re-cloned.
+     */
+    private collectInstanceDeltas(extracted: Set<number>): void {
+      for (const entity of this.instanceCandidates) {
+        if (this.removed.has(entity) || extracted.has(entity)) continue;
+        const accepted = acceptedInstances.get(entity);
+        if (!members.has(entity) || accepted === undefined || acceptedWaterMeshOwners.has(entity)) {
+          this.promoteToContentExtraction(entity, extracted);
+          continue;
+        }
+        const view = readRenderArrayView(world, entity as EntityHandle, Instances, 'transforms');
+        if (view === undefined || view.length !== accepted.count * INSTANCE_TRANSFORM_FLOATS) {
+          this.promoteToContentExtraction(entity, extracted);
+          continue;
+        }
+        const change = readArrayRangesChangedSince(
+          world,
+          entity as EntityHandle,
+          Instances,
+          'transforms',
+          accepted.sourceEpoch,
+        );
+        const ranges = coalesceInstanceTransformRanges(change, accepted.count);
+        if (ranges.length > 0 && !areInstanceTransformRangesFinite(view, ranges)) {
+          this.promoteToContentExtraction(entity, extracted);
+          continue;
+        }
+        this.deltaInstanceEntities.add(entity);
+        this.nextAcceptedInstances.set(entity, {
+          count: accepted.count,
+          sourceEpoch: this.sourceEpoch,
+        });
+        if (ranges.length > 0) {
+          this.instanceTransformWrites.push({
+            entityKey: entity,
+            totalCount: accepted.count,
+            source: view,
+            ranges,
+          });
+        }
+      }
+    }
+
+    private collectRemovedUnemitted(
+      frame: ReturnType<typeof extractSource>,
+      hasWaterRefresh: boolean,
+    ): void {
+      const emitted = new Set(frame.renderables.map((row) => row.entityKey));
+      // An unchanged accepted water owner or instance-delta row is omitted from upserts.
+      for (const entity of this.changed) {
+        if (
+          members.has(entity) &&
+          !emitted.has(entity) &&
+          !this.deltaInstanceEntities.has(entity) &&
+          !(hasWaterRefresh === false && acceptedWaterMeshOwners.has(entity))
+        )
+          this.removed.add(entity);
+      }
+      for (const entity of this.removed) this.matrixRows.delete(entity);
+    }
+
+    private stripTemplateInstances(
+      row: RenderableSnapshot,
+      snapshot: RenderPublicationTemplate['snapshot'],
+    ): RenderPublicationTemplate['snapshot'] {
+      const instances = row.instances;
+      if (instances === undefined) return snapshot;
+      const entityKey = row.entityKey;
+      const totalCount = instances.instanceCount;
+      const accepted = acceptedInstances.get(entityKey);
+      const sameCount = !this.baseline && accepted !== undefined && accepted.count === totalCount;
+      let ranges = totalCount > 0 ? [{ start: 0, end: totalCount }] : [];
+      if (sameCount) {
+        const change = readArrayRangesChangedSince(
+          world,
+          entityKey as EntityHandle,
+          Instances,
+          'transforms',
+          accepted.sourceEpoch,
+        );
+        ranges = coalesceInstanceTransformRanges(change, totalCount);
+      }
+      this.nextAcceptedInstances.set(entityKey, {
+        count: totalCount,
+        sourceEpoch: this.sourceEpoch,
+      });
+      if (ranges.length > 0) {
+        this.instanceTransformWrites.push({
+          entityKey,
+          totalCount,
+          source: instances.transforms,
+          ranges,
+        });
+      }
+      return {
+        ...snapshot,
+        instances: {
+          ...instances,
+          transforms: EMPTY_INSTANCE_TRANSFORMS,
+        },
+      };
     }
 
     private waitsForPreparation(entity: number): boolean {
@@ -783,6 +945,7 @@ export function createRenderPublisher(
       if (acceptedWaterMeshOwners.size !== 0)
         for (const handle of this.invalidated)
           dependencies.collect(handle, extracted, acceptedWaterMeshOwners);
+      this.collectInstanceDeltas(extracted);
       environmentGate.assetsChanged = this.baseline || this.assetBatch.changes.length > 0;
       const frame = extractSource(world, assets, caches, {
         ...(capabilities === undefined ? {} : renderMaterialContext(capabilities, limits)),
@@ -830,20 +993,15 @@ export function createRenderPublisher(
       this.republishInvalidatedMaterials();
       const unsupported = this.addRenderableTemplates(frame);
       if (unsupported !== undefined) return fail('unsupported', unsupported);
+      this.instanceTransforms = packInstanceTransforms(
+        this.instanceTransformWrites,
+        instanceTransformPool,
+      );
       observation?.phase('feature');
       const featureRows = this.extractFeatureRows(frame);
       observation?.phase('packet');
       const nextFrameDependencies = this.collectFrameDependencies(frame, featureRows);
-      const emitted = new Set(frame.renderables.map((row) => row.entityKey));
-      // An unchanged accepted water owner is intentionally omitted from this delta.
-      for (const entity of this.changed)
-        if (
-          members.has(entity) &&
-          !emitted.has(entity) &&
-          !(waterRefresh === undefined && acceptedWaterMeshOwners.has(entity))
-        )
-          this.removed.add(entity);
-      for (const entity of this.removed) this.matrixRows.delete(entity);
+      this.collectRemovedUnemitted(frame, waterRefresh !== undefined);
       this.prepareJointUpdates(frame);
       const consumers = projectTextureConsumers(
         videoConsumers,
@@ -911,6 +1069,9 @@ export function createRenderPublisher(
         features: featureRows,
         ...(surfaceDynamicInputs.length ? { surfaceDynamicInputs } : {}),
         drawParameters: drawParameters?.packet,
+        ...(this.instanceTransforms === undefined
+          ? {}
+          : { instanceTransforms: this.instanceTransforms }),
         assetVersions: this.addedAssetVersions(),
         retiredAssetVersions: this.retiredAssetVersions(),
         programs: [...this.programs.values()],
@@ -983,6 +1144,7 @@ export function createRenderPublisher(
               features: featureRows,
               owners: this.sourceFeatures,
               lightFunctionAtlasStats: lfStats,
+              hasInstanceTransforms: this.instanceTransforms !== undefined,
               phase: 'accepted',
             });
             storage = spareStorage.pop();
@@ -1020,6 +1182,10 @@ export function createRenderPublisher(
                 ?.onSourceFrameDiscarded?.(row.data);
             }
             closeFrames(this.videoFrames, this.canvasFrames);
+            if (this.instanceTransforms !== undefined) {
+              instanceTransformPool.recycle(this.instanceTransforms.buffer);
+              this.instanceTransforms = undefined;
+            }
             observation?.finish('discarded');
           } finally {
             activeObservation = undefined;
@@ -1198,7 +1364,7 @@ export function createRenderPublisher(
       let template: RenderPublicationTemplate | undefined;
       let key: string | undefined;
       if (known === undefined) {
-        snapshot = renderableTemplateSnapshot(row, references);
+        snapshot = this.stripTemplateInstances(row, renderableTemplateSnapshot(row, references));
         template = { snapshot, dispatch: strippedDispatch(rowDispatch) };
         if (shareable) {
           key = this.templateKey(template);
@@ -1876,11 +2042,26 @@ export function createRenderPublisher(
         dependencies.set(entity, handles);
       }
       for (const entity of this.matrixRows.keys()) pending.delete(entity);
-      for (const entity of this.removed) pending.delete(entity);
+      for (const entity of this.removed) {
+        pending.delete(entity);
+        pendingInstances.delete(entity);
+        acceptedInstances.delete(entity);
+      }
+      for (const entity of this.deltaInstanceEntities) pendingInstances.delete(entity);
+      for (const entity of this.nextDependencies.keys()) {
+        pendingInstances.delete(entity);
+        if (!this.nextAcceptedInstances.has(entity)) acceptedInstances.delete(entity);
+      }
+      for (const [entity, state] of this.nextAcceptedInstances)
+        acceptedInstances.set(entity, state);
     }
 
     private acceptanceFailure(cause: unknown): AggregateError {
       const errors = [cause];
+      if (this.instanceTransforms !== undefined) {
+        instanceTransformPool.recycle(this.instanceTransforms.buffer);
+        this.instanceTransforms = undefined;
+      }
       for (const row of this.videoFrames) {
         try {
           row.frame.close();
@@ -1991,16 +2172,21 @@ export function createRenderPublisher(
     acknowledgePrograms,
     unpublishedPrograms: (programs: RenderPublication['programs']) =>
       programs.filter((program) => !publishedPrograms.has(program.key)),
-    inspect: () => ({
-      revision,
-      failed,
-      members: members.size,
-      assetCount: assetClosure.size,
-      scannedRows: lastScannedRows,
-      inFlight: flights.size > 0,
-      inFlightCount: flights.size,
-      allocations,
-    }),
+    inspect: () => {
+      const instancePool = instanceTransformPool.inspect();
+      return {
+        revision,
+        failed,
+        members: members.size,
+        assetCount: assetClosure.size,
+        scannedRows: lastScannedRows,
+        inFlight: flights.size > 0,
+        inFlightCount: flights.size,
+        allocations,
+        instanceTransformAllocations: instancePool.allocations,
+        instanceTransformPooledBuffers: instancePool.pooledBuffers,
+      };
+    },
     prepare(
       sampleTimeSeconds: number,
       temporalReset = false,
@@ -2043,8 +2229,13 @@ export function createRenderPublisher(
       } catch (cause) {
         observation?.finish('prepare-error');
         activeObservation = undefined;
-        if (preparation !== undefined)
+        if (preparation !== undefined) {
           closeFrames(preparation.videoFrames, preparation.canvasFrames);
+          if (preparation.instanceTransforms !== undefined) {
+            instanceTransformPool.recycle(preparation.instanceTransforms.buffer);
+            preparation.instanceTransforms = undefined;
+          }
+        }
         return fail('unsupported', cause instanceof Error ? cause.message : String(cause));
       } finally {
         if (phaseIs('preparing')) {
@@ -2138,6 +2329,7 @@ export function createRenderPublisher(
       flights.set(acceptedRevision, {
         features: flight.features,
         owners: flight.owners,
+        hasInstanceTransforms: flight.hasInstanceTransforms,
         phase: 'completed',
       });
       for (const receipt of flight.receipts) {
@@ -2164,6 +2356,7 @@ export function createRenderPublisher(
       spareStorage.length = 0;
       // The candidate owns its record independently, including while waiting for credit.
       storage = undefined;
+      instanceTransformPool.clear();
       discardStorageThrough = revision + (phaseIs('idle') ? 0 : 1);
     },
     recycle(
@@ -2172,14 +2365,23 @@ export function createRenderPublisher(
     ): Result<void, RenderPublicationError> {
       if (disposed || failed)
         return fail('disposed', 'publisher retired or failed; start a new source epoch');
-      if (flights.keys().next().value !== acceptedRevision)
+      const flight = flights.get(acceptedRevision);
+      if (flights.keys().next().value !== acceptedRevision || flight === undefined)
         return fail('revision', 'returned storage revision');
+      const expectedLength = flight.hasInstanceTransforms ? 2 : 1;
       const returned = buffers[0];
-      if (buffers.length !== 1 || !(returned instanceof ArrayBuffer))
+      const returnedInstances = flight.hasInstanceTransforms ? buffers[1] : undefined;
+      if (
+        buffers.length !== expectedLength ||
+        !(returned instanceof ArrayBuffer) ||
+        (flight.hasInstanceTransforms &&
+          (!(returnedInstances instanceof ArrayBuffer) || returnedInstances === returned))
+      )
         return fail('shape', 'returned storage');
       if (acceptedRevision > discardStorageThrough) {
         if (!phaseIs('idle') || storage !== undefined) spareStorage.push(returned);
         else storage = returned;
+        if (returnedInstances !== undefined) instanceTransformPool.recycle(returnedInstances);
       }
       flights.delete(acceptedRevision);
       return ok(undefined);
@@ -2200,6 +2402,9 @@ export function createRenderPublisher(
       caches.clear();
       materialsByEntity.clear();
       pending.clear();
+      pendingInstances.clear();
+      acceptedInstances.clear();
+      instanceTransformPool.clear();
       videoConsumers.clear();
       canvasConsumers.clear();
       canvasPublication.clear();

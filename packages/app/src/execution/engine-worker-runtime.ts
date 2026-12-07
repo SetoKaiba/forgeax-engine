@@ -184,9 +184,11 @@ import { installCarriedGpuStub } from './gpu-stub';
 import { createLocalHdrFrameObserver } from './hdr-frame-observation';
 import type {
   EngineToHostMessage,
+  ExecutionAutonomousPacingMessage,
   ExecutionFaultMessage,
   ExecutionFrameCompletion,
   ExecutionFrameMessage,
+  ExecutionHostStateMessage,
   ExecutionInitMessage,
   ExecutionInspectMessage,
   ExecutionRebuildMessage,
@@ -216,9 +218,13 @@ import type {
 } from './types';
 import { serializableDetail } from './worker-error';
 import {
+  type AutonomousTick,
+  AutonomousWorkerPacer,
   createWorkerFrameResponder,
   type FrameNotice,
   type FrameRequest,
+  holdInputSampleForNextFrame,
+  mergeInputSamples,
 } from './worker-frame-source';
 import { constructWorkerRendererHost } from './worker-renderer-host';
 
@@ -229,6 +235,19 @@ const scope = globalThis as unknown as {
 };
 
 let nativeFrames: ReturnType<typeof createWorkerFrameResponder> | undefined;
+const autonomous = {
+  pacer: undefined as AutonomousWorkerPacer | undefined,
+  generation: 0,
+  hasRun: false,
+  frameFloor: 0,
+  renderRebuilding: false,
+  pendingTemporalReset: false,
+  inFlight: undefined as Promise<void> | undefined,
+  pendingInput: undefined as InputBackendSample | undefined,
+  canvasSize: { width: 0, height: 0 } as CanvasDrawingBufferSize,
+  audioState: undefined as import('./types').ExecutionAudioReport | undefined,
+  rejectedAudio: [] as import('@forgeax/engine-audio').AudioClipIdentity[],
+};
 let renderer: Renderer | undefined;
 let currentSample: InputBackendSample = {
   downKeys: new Set(),
@@ -1047,7 +1066,7 @@ function stageSourceRenderWorker(
     candidate.world,
     assets,
     candidate.init,
-    (message, transfer) => scope.postMessage(message, transfer ?? []),
+    (message, transfer) => forwardRenderWorkerMessage(message, transfer),
     sourceFeatures,
     candidate.publicationTargets,
     realmTaskPool(candidate),
@@ -1281,6 +1300,7 @@ async function createRealm(
     lastFrameId = 0;
     renderSampleTimeSeconds = 0;
     submitRejectionsWithoutFrame = 0;
+    resetAutonomousState(candidate.drawingBufferSize);
     if (previousRealm !== undefined) await disposeRealm(previousRealm);
     return true;
   } catch (cause) {
@@ -1306,11 +1326,13 @@ async function initialize(
     addLoadWork('workers', { done: 1 });
     installCarriedGpuStub(message);
     if (!(await createRealm(message, takePreload))) return;
+    const autonomousPacing = message.workers.render.enabled && autonomous.pacer?.supported === true;
     scope.postMessage({
       kind: 'ready',
       worldIdentity: realm?.world.identity ?? '',
       realm: 'worker',
       workerWebGpu: typeof navigator === 'object' && navigator.gpu !== undefined,
+      ...(autonomousPacing ? { autonomousPacing: true } : {}),
     });
   } catch (cause) {
     postFault(
@@ -1474,11 +1496,17 @@ function frameSimulationTiming(
   };
 }
 
+type SimulationCompletionExtra = Pick<
+  ExecutionSimulationCompletion,
+  'autonomous' | 'rendered' | 'frameIntervalMs' | 'resolvedFrameId'
+>;
+
 function postSimulationComplete(
   activeRealm: WorkerRealm,
   frameId: number,
   simulation: FrameSimulationTiming,
   renderRejection?: ExecutionSimulationCompletion['renderRejection'],
+  extra?: SimulationCompletionExtra,
 ): void {
   const audioIntents = activeRealm.pendingAudioIntents.drain();
   scope.postMessage({
@@ -1489,6 +1517,7 @@ function postSimulationComplete(
     ...(audioIntents.length ? { audioIntents } : {}),
     feedbackIntents: activeRealm.feedback.drainIntents(),
     ...(renderRejection === undefined ? {} : { renderRejection }),
+    ...(extra ?? {}),
   });
 }
 
@@ -1499,11 +1528,24 @@ async function publishSourceFrame(
   sampleTimeSeconds: number,
   simulation: FrameSimulationTiming,
   creditWaitMs: number,
+  publishFrameId = message.frameId,
+  extra?: SimulationCompletionExtra,
 ): Promise<void> {
-  await renderWorker.publish(message, sampleTimeSeconds, simulation.engineUpdateMs, creditWaitMs);
+  const publishMessage =
+    publishFrameId === message.frameId ? message : { ...message, frameId: publishFrameId };
+  await renderWorker.publish(
+    publishMessage,
+    sampleTimeSeconds,
+    simulation.engineUpdateMs,
+    creditWaitMs,
+  );
   renderSampleTimeSeconds = sampleTimeSeconds;
-  lastFrameId = message.frameId;
-  postSimulationComplete(activeRealm, message.frameId, simulation);
+  lastFrameId = publishFrameId;
+  postSimulationComplete(activeRealm, message.frameId, simulation, undefined, {
+    ...(extra ?? {}),
+    ...(extra?.autonomous ? { rendered: true } : {}),
+    ...(publishFrameId === message.frameId ? {} : { resolvedFrameId: publishFrameId }),
+  });
 }
 
 function drawFrame(
@@ -1643,25 +1685,248 @@ async function renderFrame(
   }
 }
 
-async function runFrame(message: ExecutionFrameMessage): Promise<void> {
-  const activeRealm = realm;
-  const activeRenderer = renderer;
+function forwardRenderWorkerMessage(message: EngineToHostMessage, transfer?: Transferable[]): void {
+  if (message.kind === 'render-lost') {
+    autonomous.renderRebuilding = true;
+    autonomous.generation += 1;
+    autonomous.pacer?.stop();
+  } else if (message.kind === 'render-ready') {
+    autonomous.renderRebuilding = false;
+  }
+  scope.postMessage(message, transfer ?? []);
+}
+
+function resetAutonomousState(canvasSize: CanvasDrawingBufferSize = { width: 0, height: 0 }): void {
+  autonomous.generation += 1;
+  autonomous.pacer?.stop();
+  autonomous.hasRun = false;
+  autonomous.frameFloor = 0;
+  autonomous.renderRebuilding = false;
+  autonomous.pendingTemporalReset = false;
+  autonomous.pendingInput = undefined;
+  autonomous.canvasSize = canvasSize;
+  autonomous.audioState = undefined;
+  autonomous.rejectedAudio.length = 0;
+}
+
+function applyAutonomousHostPatch(
+  patch: Pick<
+    ExecutionHostStateMessage,
+    | 'inputSample'
+    | 'canvasWidth'
+    | 'canvasHeight'
+    | 'audioState'
+    | 'rejectedAudioPublications'
+    | 'frameRateLimit'
+  >,
+): void {
+  if (patch.inputSample !== undefined)
+    autonomous.pendingInput = mergeInputSamples(autonomous.pendingInput, patch.inputSample);
+  if (patch.canvasWidth !== undefined && patch.canvasHeight !== undefined)
+    autonomous.canvasSize = { width: patch.canvasWidth, height: patch.canvasHeight };
+  if (patch.audioState !== undefined) autonomous.audioState = patch.audioState;
+  if (patch.rejectedAudioPublications !== undefined && patch.rejectedAudioPublications.length > 0)
+    autonomous.rejectedAudio.push(...patch.rejectedAudioPublications);
+  if (patch.frameRateLimit !== undefined) autonomous.pacer?.setFrameRateLimit(patch.frameRateLimit);
+}
+
+function stopAutonomousPacing(worldIdentity: string, stopId?: number): void {
+  autonomous.generation += 1;
+  autonomous.pacer?.stop();
+  if (stopId === undefined) return;
+  const acknowledge = () =>
+    scope.postMessage({ kind: 'autonomous-pacing-stopped', worldIdentity, stopId });
+  if (autonomous.inFlight === undefined) acknowledge();
+  else void autonomous.inFlight.finally(acknowledge);
+}
+
+function receiveAutonomousPacing(message: ExecutionAutonomousPacingMessage): void {
+  const target = realm;
+  if (target === undefined || target.world.identity !== message.worldIdentity) return;
+  if (!message.active) {
+    stopAutonomousPacing(target.world.identity, message.stopId);
+    return;
+  }
   if (
-    activeRealm === undefined ||
-    (activeRenderer === undefined && activeRealm.renderWorker === undefined)
+    target.renderWorker === undefined ||
+    !autonomous.pacer?.supported ||
+    autonomous.renderRebuilding
   )
     return;
-  const { world } = activeRealm;
-  if (message.worldIdentity !== world.identity || message.frameId <= lastFrameId) return;
+  if (message.startFrameId !== undefined && message.startFrameId > autonomous.frameFloor)
+    autonomous.frameFloor = message.startFrameId;
+  if (message.temporalReset) autonomous.pendingTemporalReset = true;
+  applyAutonomousHostPatch(message);
+  if (autonomous.canvasSize.width === 0 && autonomous.canvasSize.height === 0)
+    autonomous.canvasSize = target.drawingBufferSize;
+  autonomous.generation += 1;
+  autonomous.pacer.start({
+    ...(message.temporalReset ? { temporalReset: true } : {}),
+    ...(message.frameRateLimit === undefined ? {} : { frameRateLimit: message.frameRateLimit }),
+  });
+}
+
+function receiveHostState(message: ExecutionHostStateMessage): void {
+  if (realm === undefined || realm.world.identity !== message.worldIdentity) return;
+  applyAutonomousHostPatch(message);
+}
+
+function takeAutonomousInputSample(): InputBackendSample {
+  const sample = autonomous.pendingInput ?? currentSample;
+  autonomous.pendingInput = undefined;
+  return sample;
+}
+
+function buildAutonomousFrameMessage(
+  worldIdentity: string,
+  frameId: number,
+  tick: AutonomousTick,
+  render: boolean,
+  temporalReset: boolean,
+): ExecutionFrameMessage {
+  return {
+    kind: 'frame',
+    worldIdentity,
+    frameId,
+    deltaSeconds: tick.deltaSeconds,
+    sampleTimeSeconds: tick.sampleTimeSeconds,
+    ...(render ? {} : { render: false as const }),
+    ...(render && temporalReset ? { temporalReset: true } : {}),
+    inputSample: takeAutonomousInputSample(),
+    canvasWidth: autonomous.canvasSize.width,
+    canvasHeight: autonomous.canvasSize.height,
+    ...(autonomous.audioState === undefined ? {} : { audioState: autonomous.audioState }),
+    ...(autonomous.rejectedAudio.length === 0
+      ? {}
+      : { rejectedAudioPublications: autonomous.rejectedAudio.splice(0) }),
+  };
+}
+
+function runAutonomousTick(tick: AutonomousTick): Promise<boolean> {
+  const run = executeAutonomousTick(tick);
+  const tracked = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  autonomous.inFlight = tracked;
+  return run.finally(() => {
+    if (autonomous.inFlight === tracked) autonomous.inFlight = undefined;
+  });
+}
+
+async function executeAutonomousTick(tick: AutonomousTick): Promise<boolean> {
+  const activeRealm = realm;
+  const renderWorker = activeRealm?.renderWorker;
+  if (
+    activeRealm === undefined ||
+    renderWorker === undefined ||
+    realmTransitions > 0 ||
+    autonomous.renderRebuilding
+  ) {
+    autonomous.pacer?.stop();
+    return false;
+  }
+  stepRetainedBytes();
+  // A healthy but full Render Worker only limits picture publication; keep
+  // simulation ticks advancing at display cadence so the app stays responsive.
+  const render = renderWorker.hasPublicationCapacity;
+  const temporalReset = tick.temporalReset || autonomous.pendingTemporalReset;
+  if (!render) autonomous.pendingTemporalReset = true;
+  const frameId = Math.max(lastFrameId, autonomous.frameFloor) + 1;
+  const frameMessage = buildAutonomousFrameMessage(
+    activeRealm.world.identity,
+    frameId,
+    tick,
+    render,
+    temporalReset,
+  );
+  autonomous.hasRun = true;
+  await advanceFrame(activeRealm, undefined, frameMessage, 0, frameId, {
+    autonomous: true,
+    rendered: render,
+    frameIntervalMs: tick.frameIntervalMs,
+  });
+  if (render) autonomous.pendingTemporalReset = false;
+  currentSample = holdInputSampleForNextFrame(currentSample);
+  return true;
+}
+
+function isStaleHostFrame(message: ExecutionFrameMessage): boolean {
+  return !autonomous.hasRun && message.frameId <= lastFrameId;
+}
+
+function resolvedHostPublishFrameId(message: ExecutionFrameMessage): number {
+  return autonomous.hasRun && message.frameId <= lastFrameId ? lastFrameId + 1 : message.frameId;
+}
+
+function canRunHostFrame(
+  activeRealm: WorkerRealm | undefined,
+  activeRenderer: Renderer | undefined,
+  message: ExecutionFrameMessage,
+): activeRealm is WorkerRealm {
+  return (
+    activeRealm !== undefined &&
+    (activeRenderer !== undefined || activeRealm.renderWorker !== undefined) &&
+    message.worldIdentity === activeRealm.world.identity &&
+    !isStaleHostFrame(message)
+  );
+}
+
+function isRendererBlocked(activeRenderer: Renderer | undefined): activeRenderer is Renderer {
+  return activeRenderer !== undefined && activeRenderer.state() !== 'alive';
+}
+
+function isFrameActive(activeRealm: WorkerRealm, message: ExecutionFrameMessage): boolean {
+  return realm === activeRealm && !isStaleHostFrame(message);
+}
+
+function needsSourcePublication(
+  activeRealm: WorkerRealm,
+  message: ExecutionFrameMessage,
+): SourceRenderWorker | undefined {
+  return message.render === false ? undefined : activeRealm.renderWorker;
+}
+
+function postFrameAdmission(
+  worldIdentity: string,
+  frameId: number,
+  phase: 'render-wait' | 'source',
+): void {
+  scope.postMessage({
+    kind: 'frame-admission',
+    worldIdentity,
+    frameId,
+    phase,
+  });
+}
+
+function createRenderWaitNotifier(
+  worldIdentity: string,
+  frameId: number,
+): { readonly onWait: () => void; finish(): void } {
+  let waiting = false;
+  return {
+    onWait: () => {
+      if (waiting) return;
+      waiting = true;
+      postFrameAdmission(worldIdentity, frameId, 'render-wait');
+    },
+    finish: () => {
+      if (waiting) postFrameAdmission(worldIdentity, frameId, 'source');
+    },
+  };
+}
+
+async function runFrame(message: ExecutionFrameMessage): Promise<void> {
+  if (autonomous.inFlight !== undefined) await autonomous.inFlight;
+  const activeRealm = realm;
+  const activeRenderer = renderer;
+  if (!canRunHostFrame(activeRealm, activeRenderer, message)) return;
+  const publishFrameId = resolvedHostPublishFrameId(message);
   stepRetainedBytes();
   // A frame dispatched before native loss still owns Host credit. Keep it
   // pending without advancing the World until explicit recovery is complete.
-  if (
-    activeRenderer !== undefined &&
-    activeRenderer.state() !== 'alive' &&
-    !(await waitUntilRendererAlive(activeRenderer))
-  )
-    return;
+  if (isRendererBlocked(activeRenderer) && !(await waitUntilRendererAlive(activeRenderer))) return;
   // Host credit returns from the Render Worker directly; its completion may still be
   // queued here. Recheck current readiness and capacity together after every await:
   // loss can release an old queue while its replacement is not ready yet.
@@ -1670,38 +1935,22 @@ async function runFrame(message: ExecutionFrameMessage): Promise<void> {
   // needs neither a publication slot nor admission and never reaches frame-submitted
   // stall/counter accounting.
   let creditWaitMs = 0;
-  const renderWorker = activeRealm.renderWorker;
-  if (message.render !== false && renderWorker !== undefined) {
+  const renderWorker = needsSourcePublication(activeRealm, message);
+  if (renderWorker !== undefined) {
     const waitStarted = performance.now();
-    let waiting = false;
-    const onWait = () => {
-      if (waiting) return;
-      waiting = true;
-      scope.postMessage({
-        kind: 'frame-admission',
-        worldIdentity: world.identity,
-        frameId: message.frameId,
-        phase: 'render-wait',
-      });
-    };
+    const waitNotice = createRenderWaitNotifier(activeRealm.world.identity, message.frameId);
     do {
-      if (!(await renderWorker.waitForPublicationCapacity(onWait))) return;
-      if (realm !== activeRealm || message.frameId <= lastFrameId) return;
+      if (!(await renderWorker.waitForPublicationCapacity(waitNotice.onWait))) return;
+      if (!isFrameActive(activeRealm, message)) return;
     } while (!renderWorker.hasPublicationCapacity);
-    if (waiting)
-      scope.postMessage({
-        kind: 'frame-admission',
-        worldIdentity: world.identity,
-        frameId: message.frameId,
-        phase: 'source',
-      });
+    waitNotice.finish();
     creditWaitMs = performance.now() - waitStarted;
   }
-  if (realm !== activeRealm) return;
-  if (message.render !== false && !admitSourcePublication(activeRealm, message)) return;
+  if (!isFrameActive(activeRealm, message)) return;
+  if (renderWorker !== undefined && !admitSourcePublication(activeRealm, message)) return;
   // Advance synchronously from admission: no tick may separate the stale-frame check above
   // from the World update that claims this frame.
-  await advanceFrame(activeRealm, activeRenderer, message, creditWaitMs);
+  await advanceFrame(activeRealm, activeRenderer, message, creditWaitMs, publishFrameId);
 }
 
 /** Updates the admitted frame's World, then publishes or renders it. */
@@ -1710,6 +1959,8 @@ async function advanceFrame(
   activeRenderer: Renderer | undefined,
   message: ExecutionFrameMessage,
   creditWaitMs = 0,
+  publishFrameId = message.frameId,
+  extra?: SimulationCompletionExtra,
 ): Promise<void> {
   const { world } = activeRealm;
   applyHostFrameState(activeRealm, message);
@@ -1726,6 +1977,7 @@ async function advanceFrame(
     );
     if (!update.ok) throw update.error;
     if (postWorldPoisoned(world)) {
+      autonomous.pacer?.stop();
       activeRealm.levels?.stopRequests();
       return;
     }
@@ -1739,8 +1991,11 @@ async function advanceFrame(
     if (message.render === false) {
       // The skipped picture still advances the implicit render-sample clock.
       renderSampleTimeSeconds = sampleTimeSeconds;
-      lastFrameId = message.frameId;
-      postSimulationComplete(activeRealm, message.frameId, simulation);
+      lastFrameId = publishFrameId;
+      postSimulationComplete(activeRealm, message.frameId, simulation, undefined, {
+        ...(extra ?? {}),
+        ...(publishFrameId === message.frameId ? {} : { resolvedFrameId: publishFrameId }),
+      });
       return;
     }
     if (activeRealm.renderWorker !== undefined) {
@@ -1751,6 +2006,8 @@ async function advanceFrame(
         sampleTimeSeconds,
         simulation,
         creditWaitMs,
+        publishFrameId,
+        extra,
       );
       return;
     }
@@ -1765,6 +2022,7 @@ async function advanceFrame(
       profileFrame,
     );
   } catch (cause) {
+    autonomous.pacer?.stop();
     if (world.execution.health === 'poisoned') activeRealm.levels?.stopRequests();
     postFrameFault(world, cause);
   } finally {
@@ -1781,6 +2039,9 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
   )
     return;
   const previousWorldIdentity = activeRealm.world.identity;
+  autonomous.generation += 1;
+  autonomous.pacer?.stop();
+  if (autonomous.inFlight !== undefined) await autonomous.inFlight;
   try {
     const cancelled = inspectionQueue.splice(0, inspectionQueue.length);
     for (const job of cancelled)
@@ -1827,6 +2088,9 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
 }
 
 function handleDisposeWorkerInput(): void {
+  autonomous.pacer?.dispose();
+  autonomous.pacer = undefined;
+  resetAutonomousState();
   nativeFrames?.dispose();
   nativeFrames = undefined;
   inspectionsClosed = true;
@@ -1856,7 +2120,10 @@ function receiveWorkerLifecycle(
       nativeFrames?.receive(message);
       return true;
     case 'init':
-      if (message.workers.render.enabled) nativeFrames = createWorkerFrameResponder(scope);
+      if (message.workers.render.enabled) {
+        nativeFrames = createWorkerFrameResponder(scope);
+        autonomous.pacer = new AutonomousWorkerPacer(runAutonomousTick);
+      }
       void withRealmTransition(() => initialize(message, takePreload));
       return true;
     case 'dispose':
@@ -1945,6 +2212,12 @@ export function receiveEngineWorkerInput(
       return;
     case 'frame':
       void runFrame(message);
+      return;
+    case 'autonomous-pacing':
+      receiveAutonomousPacing(message);
+      return;
+    case 'host-state':
+      receiveHostState(message);
       return;
     case 'inspect':
       inspectionQueue.push(message);

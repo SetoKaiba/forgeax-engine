@@ -417,6 +417,7 @@ impl RetainedRenderScene {
     pub fn clear_dirty_rows(&mut self) {
         self.transform_dirty_bits.fill(0);
         self.transform_dirty_rows.clear();
+        self.trim_idle_scratch();
     }
 
     #[inline]
@@ -433,6 +434,9 @@ impl RetainedRenderScene {
     }
 
     fn trim_idle_scratch(&mut self) {
+        if !self.transform_dirty_rows.is_empty() {
+            return;
+        }
         let min_rows = self.object_ids.len().max(1024);
         if self.transform_dirty_rows.capacity() > min_rows * 4 {
             self.transform_dirty_rows.shrink_to(min_rows);
@@ -625,9 +629,6 @@ impl RetainedRenderScene {
                     for i in 0..count_or_len {
                         let object_id = read_u32(bytes, cursor + i * 4);
                         self.remove_object(object_id);
-                    }
-                    if count_or_len > 0 {
-                        self.trim_idle_scratch();
                     }
                     cursor += needed;
                 }
@@ -1056,6 +1057,9 @@ impl RetainedRenderScene {
         };
         let mut end = start + 1;
         for r in iter {
+            if r < end {
+                continue;
+            }
             if r == end {
                 end += 1;
             } else {

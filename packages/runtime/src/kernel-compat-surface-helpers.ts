@@ -1231,7 +1231,12 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
   let prevGraphCompilations = 0;
   let prevShadowCacheHits = 0;
   let prevMaterialRevisions = new Map<number, number>();
-  let lastSnapshot: KernelFrameRetentionSnapshot = EMPTY_FRAME_RETENTION;
+  let lastDeltaGraphCompilations = 0;
+  let lastDeltaShadowCacheHits = 0;
+  let lastPreparedAssemblyHits = 0;
+  let lastDirtyMaterials = 0;
+  let lastWorld: World | undefined;
+  let hasDrawn = false;
 
   return {
     beforeDraw(host) {
@@ -1241,33 +1246,50 @@ export function createKernelFrameRetentionTracker(): KernelFrameRetentionTracker
     },
     afterDraw(host, world, fallbackAssets) {
       const stats = host.stats();
-      const currentRevisions = collectWorldMaterialRevisions(world, fallbackAssets);
-      let preparedAssemblyHits = 0;
-      let dirtyMaterials = 0;
-      for (const [handle, revision] of currentRevisions) {
-        if (prevMaterialRevisions.get(handle) === revision) {
-          preparedAssemblyHits += 1;
-        } else {
-          dirtyMaterials += 1;
+      const syncStats = host.ecsSource.lastSyncStats;
+      if (syncStats.trackedMaterials !== undefined && syncStats.dirtyMaterials !== undefined) {
+        lastDirtyMaterials = syncStats.dirtyMaterials;
+        lastPreparedAssemblyHits = Math.max(0, syncStats.trackedMaterials - lastDirtyMaterials);
+      } else {
+        const currentRevisions = collectWorldMaterialRevisions(world, fallbackAssets);
+        let preparedAssemblyHits = 0;
+        let dirtyMaterials = 0;
+        for (const [handle, revision] of currentRevisions) {
+          if (prevMaterialRevisions.get(handle) === revision) {
+            preparedAssemblyHits += 1;
+          } else {
+            dirtyMaterials += 1;
+          }
         }
+        prevMaterialRevisions = currentRevisions;
+        lastPreparedAssemblyHits = preparedAssemblyHits;
+        lastDirtyMaterials = dirtyMaterials;
       }
-      prevMaterialRevisions = currentRevisions;
-      lastSnapshot = Object.freeze({
-        deltaGraphCompilations: Math.max(0, stats.graphCompilations - prevGraphCompilations),
-        deltaShadowCacheHits: Math.max(0, stats.shadowCacheHits - prevShadowCacheHits),
-        preparedAssemblyHits,
-        dirtyMaterials,
-        shadowCascadeCount: countWorldShadowCascades(world),
-      });
+      lastDeltaGraphCompilations = Math.max(0, stats.graphCompilations - prevGraphCompilations);
+      lastDeltaShadowCacheHits = Math.max(0, stats.shadowCacheHits - prevShadowCacheHits);
+      lastWorld = world;
+      hasDrawn = true;
     },
     snapshot() {
-      return lastSnapshot;
+      if (!hasDrawn) return EMPTY_FRAME_RETENTION;
+      return Object.freeze({
+        deltaGraphCompilations: lastDeltaGraphCompilations,
+        deltaShadowCacheHits: lastDeltaShadowCacheHits,
+        preparedAssemblyHits: lastPreparedAssemblyHits,
+        dirtyMaterials: lastDirtyMaterials,
+        shadowCascadeCount: countWorldShadowCascades(lastWorld),
+      });
     },
     reset() {
       prevGraphCompilations = 0;
       prevShadowCacheHits = 0;
       prevMaterialRevisions = new Map<number, number>();
-      lastSnapshot = EMPTY_FRAME_RETENTION;
+      lastDeltaGraphCompilations = 0;
+      lastDeltaShadowCacheHits = 0;
+      lastPreparedAssemblyHits = 0;
+      lastDirtyMaterials = 0;
+      lastWorld = undefined;
+      hasDrawn = false;
     },
   };
 }

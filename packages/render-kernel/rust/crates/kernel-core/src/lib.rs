@@ -645,6 +645,98 @@ mod tests {
     }
 
     #[test]
+    fn dirty_rows_survive_large_remove_upsert_delta_without_duplicates_or_overlap() {
+        let mut scene = RetainedRenderScene::new();
+        let make_delta = |rev: u32, base_rev: u32, flags: u32, op_count: u32, payload: &[u8]| {
+            let mut d = Vec::with_capacity(64 + payload.len());
+            push_u32(&mut d, SCENE_DELTA_MAGIC);
+            push_u32(&mut d, SCENE_DELTA_VERSION);
+            push_u32(&mut d, 1);
+            push_u32(&mut d, rev);
+            push_u32(&mut d, base_rev);
+            push_u32(&mut d, flags);
+            push_u32(&mut d, op_count);
+            push_u32(&mut d, payload.len() as u32);
+            push_f64(&mut d, 0.016 * rev as f64);
+            push_f64(&mut d, 0.016);
+            push_f64(&mut d, 0.016 * rev as f64);
+            push_u32(&mut d, 0);
+            push_u32(&mut d, 0);
+            d.extend_from_slice(payload);
+            d
+        };
+        let push_upserts = |payload: &mut Vec<u8>, ids: std::ops::Range<u32>| {
+            push_u32(payload, OP_UPSERT_OBJECTS as u32);
+            push_u32(payload, ids.len() as u32);
+            for oid in ids {
+                push_u32(payload, oid);
+                push_u32(payload, 1);
+                push_u32(payload, 1);
+                push_u32(payload, 1);
+                push_u32(payload, 0xFFFF_FFFF);
+                push_u32(payload, OBJ_FLAG_VISIBLE);
+                push_u32(payload, 0);
+                push_u32(payload, oid & 0xFFFF);
+                for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                    push_f32(payload, v);
+                }
+            }
+        };
+
+        // Baseline: 5,000 objects (needs > 16 words in transform_dirty_bits).
+        let mut p1 = Vec::new();
+        push_upserts(&mut p1, 1..5001);
+        let d1 = make_delta(1, 0, DELTA_FLAG_BASELINE, 1, &p1);
+        assert_eq!(scene.apply_scene_delta(&d1).unwrap(), 1);
+        scene.clear_dirty_rows();
+
+        // Delta 2: remove 4,500 objects (drops count to 500 < 1024), then upsert 4,500 objects
+        // and update transforms on rows >= 1024 twice. Dedup bits must stay intact mid-delta.
+        let mut p2 = Vec::new();
+        push_u32(&mut p2, OP_REMOVE_OBJECTS as u32);
+        push_u32(&mut p2, 4500);
+        for oid in 501u32..5001 {
+            push_u32(&mut p2, oid);
+        }
+        push_upserts(&mut p2, 10_001..14_501);
+        push_u32(&mut p2, OP_SET_TRANSFORMS as u32);
+        push_u32(&mut p2, 4500);
+        for oid in 10_001u32..14_501 {
+            push_u32(&mut p2, oid);
+        }
+        for _ in 0..4500 {
+            for &v in &[
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0,
+            ] {
+                push_f32(&mut p2, v);
+            }
+        }
+        let d2 = make_delta(2, 1, 0, 3, &p2);
+        assert_eq!(scene.apply_scene_delta(&d2).unwrap(), 2);
+        assert_eq!(scene.object_count(), 5000);
+
+        let mut sorted_dirty = scene.transform_dirty_rows.clone();
+        sorted_dirty.sort_unstable();
+        let before_dedup = sorted_dirty.len();
+        sorted_dirty.dedup();
+        assert_eq!(before_dedup, sorted_dirty.len(), "transform_dirty_rows must not duplicate rows");
+
+        let mut ranges = Vec::new();
+        scene.merged_dirty_ranges(&mut ranges);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].start_row, 500);
+        assert_eq!(ranges[0].row_count, 4500);
+
+        // Defensive check: merged_dirty_ranges also coalesces duplicate dirty entries without overlap.
+        scene.clear_dirty_rows();
+        scene.transform_dirty_rows.extend_from_slice(&[5, 5, 6, 6, 7, 10, 10]);
+        scene.merged_dirty_ranges(&mut ranges);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!((ranges[0].start_row, ranges[0].row_count), (5, 3));
+        assert_eq!((ranges[1].start_row, ranges[1].row_count), (10, 1));
+    }
+
+    #[test]
     fn consecutive_deltas_accumulate_dirty_rows_and_lights_until_drained() {
         let mut core = RenderKernelCore::new();
         let mesh_id = core

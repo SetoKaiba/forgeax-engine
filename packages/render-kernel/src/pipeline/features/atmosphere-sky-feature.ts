@@ -76,6 +76,14 @@ export interface AtmosphereSkyKernelFeatureOptions {
   readonly exposureScale?: number | undefined;
   readonly fog?: KernelStandardFogInput | undefined;
   readonly fogSunScatter?: number | undefined;
+  /** Opt-in Class 3 aerial perspective integration quality (`'standard'` = 16 steps, `'fast'` = 6 steps). */
+  readonly aerialPerspectiveQuality?: 'standard' | 'fast' | undefined;
+  /** Opt-in Class 3 variable step count (4..32) in the Sky-View LUT instead of fixed 64 steps. */
+  readonly skyViewVariableSteps?: boolean | undefined;
+  /** Opt-in Class 3 observer position quantization in meters for Sky-View LUT caching (default 0). */
+  readonly skyViewPositionQuantizationM?: number | undefined;
+  /** Opt-in Class 2 half-precision (`enable f16;`) scatter accumulation when device enabled `shader-f16`. */
+  readonly shaderFloat16?: boolean | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -112,6 +120,10 @@ interface MutableAtmoState {
   exposureScale: number;
   fog: KernelStandardFogInput | undefined;
   fogSunScatter: number;
+  aerialPerspectiveQuality: 'standard' | 'fast';
+  skyViewVariableSteps: boolean;
+  skyViewPositionQuantizationM: number;
+  shaderFloat16: boolean;
 }
 
 interface AtmoGpuResources {
@@ -141,16 +153,15 @@ interface AtmoFrameSync {
   distantDirty: boolean;
 }
 
-function createInitialAtmoState(options: AtmosphereSkyKernelFeatureOptions): MutableAtmoState {
+function sanitizeQuantizationMeters(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function createInitialAtmoMedium(options: AtmosphereSkyKernelFeatureOptions) {
   return {
-    sunDirection: options.sunDirection,
-    sunColor: options.sunColor,
-    sunIntensity: options.sunIntensity,
-    turbidity: options.turbidity,
-    backgroundOnly: options.backgroundOnly === true,
     planetRadius: options.planetRadius ?? DEFAULT_PLANET_RADIUS_M,
     atmosphereHeight: options.atmosphereHeight ?? DEFAULT_ATMOSPHERE_HEIGHT_M,
-    groundOrigin: options.groundOrigin ?? [0, 0, 0],
+    groundOrigin: options.groundOrigin ?? ([0, 0, 0] as readonly [number, number, number]),
     rayleighScattering: options.rayleighScattering ?? DEFAULT_RAYLEIGH_SCATTERING,
     rayleighScaleHeight: options.rayleighScaleHeight ?? DEFAULT_RAYLEIGH_SCALE_HEIGHT_M,
     mieScattering: options.mieScattering,
@@ -160,6 +171,17 @@ function createInitialAtmoState(options: AtmosphereSkyKernelFeatureOptions): Mut
     absorption: options.absorption ?? DEFAULT_ABSORPTION,
     absorptionPeakHeight: options.absorptionPeakHeight ?? DEFAULT_ABSORPTION_PEAK_HEIGHT_M,
     absorptionHalfWidth: options.absorptionHalfWidth ?? DEFAULT_ABSORPTION_HALF_WIDTH_M,
+  };
+}
+
+function createInitialAtmoState(options: AtmosphereSkyKernelFeatureOptions): MutableAtmoState {
+  return {
+    sunDirection: options.sunDirection,
+    sunColor: options.sunColor,
+    sunIntensity: options.sunIntensity,
+    turbidity: options.turbidity,
+    backgroundOnly: options.backgroundOnly === true,
+    ...createInitialAtmoMedium(options),
     groundAlbedo: options.groundAlbedo ?? options.groundColor ?? DEFAULT_GROUND_ALBEDO,
     multipleScattering: options.multipleScattering ?? 1.0,
     sunAngularRadius: options.sunAngularRadius ?? DEFAULT_SUN_ANGULAR_RADIUS,
@@ -168,6 +190,10 @@ function createInitialAtmoState(options: AtmosphereSkyKernelFeatureOptions): Mut
     exposureScale: options.exposureScale ?? 1.0,
     fog: options.fog,
     fogSunScatter: options.fogSunScatter ?? 0,
+    aerialPerspectiveQuality: options.aerialPerspectiveQuality ?? 'standard',
+    skyViewVariableSteps: options.skyViewVariableSteps === true,
+    skyViewPositionQuantizationM: sanitizeQuantizationMeters(options.skyViewPositionQuantizationM),
+    shaderFloat16: options.shaderFloat16 === true,
   };
 }
 
@@ -224,6 +250,21 @@ function applyAtmoPatch(
   }
   if (patch.aerialPerspectiveDistanceScale !== undefined) {
     state.aerialPerspectiveDistanceScale = patch.aerialPerspectiveDistanceScale;
+  }
+  if (patch.aerialPerspectiveQuality !== undefined) {
+    state.aerialPerspectiveQuality = patch.aerialPerspectiveQuality;
+  }
+  if (patch.skyViewVariableSteps !== undefined) {
+    state.skyViewVariableSteps = patch.skyViewVariableSteps === true;
+  }
+  if (patch.skyViewPositionQuantizationM !== undefined) {
+    state.skyViewPositionQuantizationM =
+      Number.isFinite(patch.skyViewPositionQuantizationM) && patch.skyViewPositionQuantizationM > 0
+        ? patch.skyViewPositionQuantizationM
+        : 0;
+  }
+  if (patch.shaderFloat16 !== undefined) {
+    state.shaderFloat16 = patch.shaderFloat16 === true;
   }
 }
 
@@ -536,10 +577,14 @@ function updateFrameDirtyKeys(
 
   const medKey = computeMediumKey(state);
   const sDirKey = `${Math.round(sunDirScratch[0] * 1000)},${Math.round(sunDirScratch[1] * 1000)},${Math.round(sunDirScratch[2] * 1000)}`;
-  const camY = Math.round((frame.camera.position[1] - state.groundOrigin[1]) * 10);
-  const camX = Math.round((frame.camera.position[0] - state.groundOrigin[0]) * 0.1);
-  const camZ = Math.round((frame.camera.position[2] - state.groundOrigin[2]) * 0.1);
-  const skyKey = `${medKey}#${state.mieAnisotropy}|${state.multipleScattering}|${sDirKey}|${camX},${camY},${camZ}`;
+  const relX = frame.camera.position[0] - state.groundOrigin[0];
+  const relY = frame.camera.position[1] - state.groundOrigin[1];
+  const relZ = frame.camera.position[2] - state.groundOrigin[2];
+  const quantM = state.skyViewPositionQuantizationM;
+  const camX = quantM > 0 ? Math.round(relX / quantM) : Math.round(relX * 0.1);
+  const camY = quantM > 0 ? Math.round(relY / quantM) : Math.round(relY * 10);
+  const camZ = quantM > 0 ? Math.round(relZ / quantM) : Math.round(relZ * 0.1);
+  const skyKey = `${medKey}#${state.mieAnisotropy}|${state.multipleScattering}|${Number(state.skyViewVariableSteps)}|${Number(state.shaderFloat16)}|${sDirKey}|${camX},${camY},${camZ}`;
   const distantKey = `${medKey}#${state.multipleScattering}|${sDirKey}`;
 
   sync.currentMediumKey = medKey;
@@ -602,6 +647,7 @@ function addAtmosphereLutPasses(
   uboBytes: Uint8Array,
   sync: AtmoFrameSync,
   prepareFrame: (frame: KernelStandardPipelineFrame) => void,
+  resolveSkyViewShader: () => ShaderProgramId,
 ): Result<void, KernelError> {
   let transBg = 0;
   const pTrans = builder.addRasterPass(`${prefix}.lut.transmittance`, {
@@ -672,7 +718,7 @@ function addAtmosphereLutPasses(
     },
     encode: (pass) => {
       if (skyViewBg !== 0) {
-        pass.drawFullscreen(gpu.skyViewShader, skyViewBg as BindingSetId);
+        pass.drawFullscreen(resolveSkyViewShader(), skyViewBg as BindingSetId);
         sync.submittedSkyKey = sync.currentSkyKey;
       }
     },
@@ -729,6 +775,63 @@ export function createAtmosphereSkyKernelFeature(
   const sunDirScratch: [number, number, number] = [0.45, 0.65, 0.6];
   const sunColScratch: [number, number, number] = [1, 1, 1];
   const state = createInitialAtmoState(options);
+  const skyViewShaderVariants = new Map<string, ShaderProgramId>();
+  skyViewShaderVariants.set('0:0', gpu.skyViewShader);
+  const bgShaderVariants = new Map<string, ShaderProgramId>();
+  bgShaderVariants.set('0:0:1:16:0', gpu.bgShader);
+  bgShaderVariants.set('1:0:1:16:0', gpu.bgMsaaShader);
+
+  const resolveSkyViewShader = (): ShaderProgramId => {
+    const key = `${Number(state.skyViewVariableSteps)}:${Number(state.shaderFloat16)}`;
+    const existing = skyViewShaderVariants.get(key);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram({
+      code: buildAtmosphereSkyViewWgsl(state.skyViewVariableSteps, state.shaderFloat16),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: ['rgba16float'],
+      label: `${prefix}.sky-view.${key}`,
+    });
+    if (!res.ok) return gpu.skyViewShader;
+    skyViewShaderVariants.set(key, res.value);
+    return res.value;
+  };
+
+  const resolveBgShader = (frame: KernelStandardPipelineFrame): ShaderProgramId => {
+    const msaaDepth = frame.sampleCount === 4;
+    const isOrtho = frame.camera.projection === 'orthographic';
+    const px = (frame.camera.position[0] - state.groundOrigin[0]) * 0.001;
+    const py =
+      (frame.camera.position[1] - state.groundOrigin[1]) * 0.001 + state.planetRadius * 0.001;
+    const pz = (frame.camera.position[2] - state.groundOrigin[2]) * 0.001;
+    const rObs = Math.hypot(px, py, pz);
+    const rTop = (state.planetRadius + state.atmosphereHeight) * 0.001;
+    const lutOnly = !isOrtho && rObs < rTop * 0.9999;
+    const apEnabled = !state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0;
+    const apSteps = state.aerialPerspectiveQuality === 'fast' ? 6 : 16;
+    const useF16 = state.shaderFloat16;
+    const key = `${Number(msaaDepth)}:${Number(lutOnly)}:${Number(apEnabled)}:${apSteps}:${Number(useF16)}`;
+    const existing = bgShaderVariants.get(key);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram({
+      code: buildAtmosphereBackgroundWgsl({
+        msaaDepth,
+        lutOnly,
+        aerialPerspectiveEnabled: apEnabled,
+        aerialPerspectiveSteps: apSteps,
+        useF16,
+      }),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'atmosphere_background_fs',
+      layoutFamilyId: 0,
+      colorFormats: [hdrFormat],
+      label: `${prefix}.sky.${key}`,
+    });
+    if (!res.ok) return msaaDepth ? gpu.bgMsaaShader : gpu.bgShader;
+    bgShaderVariants.set(key, res.value);
+    return res.value;
+  };
   const sync: AtmoFrameSync = {
     preparedThisFrame: false,
     submittedMediumKey: '',
@@ -775,6 +878,7 @@ export function createAtmosphereSkyKernelFeature(
         uboBytes,
         sync,
         prepareFrame,
+        resolveSkyViewShader,
       );
       if (!lutPasses.ok) return lutPasses;
 
@@ -801,10 +905,7 @@ export function createAtmosphereSkyKernelFeature(
         encode: (pass, frame) => {
           sync.preparedThisFrame = false;
           if (bgId === 0) return;
-          pass.drawFullscreen(
-            frame.sampleCount === 4 ? gpu.bgMsaaShader : gpu.bgShader,
-            bgId as BindingSetId,
-          );
+          pass.drawFullscreen(resolveBgShader(frame), bgId as BindingSetId);
         },
       });
       if (!pBg.ok) return pBg;
@@ -825,6 +926,20 @@ export function createAtmosphereSkyKernelFeature(
     dispose() {
       if (disposed) return;
       disposed = true;
+      const destroyed = new Set<ShaderProgramId>();
+      const destroyOnce = (id: ShaderProgramId) => {
+        if (destroyed.has(id)) return;
+        destroyed.add(id);
+        assets.destroyShaderProgram(id);
+      };
+      destroyOnce(gpu.transShader);
+      destroyOnce(gpu.multiShader);
+      destroyOnce(gpu.distantShader);
+      for (const s of skyViewShaderVariants.values()) destroyOnce(s);
+      for (const s of bgShaderVariants.values()) destroyOnce(s);
+      skyViewShaderVariants.clear();
+      bgShaderVariants.clear();
+      assets.destroySampler(gpu.lutSampler);
       assets.destroyTexture(gpu.transTex);
       assets.destroyTexture(gpu.multiTex);
       assets.destroyTexture(gpu.skyViewTex);

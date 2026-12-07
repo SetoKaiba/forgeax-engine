@@ -1,0 +1,214 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { World } from '@forgeax/engine-ecs';
+import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { Transform } from '@forgeax/engine-scene';
+import { ShaderRegistry } from '@forgeax/engine-shader';
+import { describe, expect, it } from 'vitest';
+import { samplerContribution } from '../../assets/asset-decoders';
+import { Instances, MeshFilter, MeshRenderer } from '../../components';
+import { Materials } from '../../materials';
+import type { RenderableSnapshot } from '../../render-system-extract';
+import {
+  INSTANCE_TRANSFORM_FLOATS,
+  InstanceTransformReceiverStore,
+  stagePublishedInstanceTransforms,
+} from '../instance-transforms';
+import { createRenderPublisher } from '../publisher';
+import {
+  decodeRenderPublication,
+  encodeRenderPublication,
+  renderPublicationBytes,
+  renderPublicationTransfers,
+} from '../record';
+
+function makeIdentityMatrices(count: number): Float32Array {
+  const out = new Float32Array(count * 16);
+  for (let i = 0; i < count; i++) {
+    const base = i * 16;
+    out[base] = 1;
+    out[base + 5] = 1;
+    out[base + 10] = 1;
+    out[base + 15] = 1;
+  }
+  return out;
+}
+
+function makeTranslatedMatrix(x: number, y: number, z: number): Float32Array {
+  const m = makeIdentityMatrices(1);
+  m[12] = x;
+  m[13] = y;
+  m[14] = z;
+  return m;
+}
+
+function createFixture() {
+  const assets = new AssetRegistry({
+    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
+  });
+  assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+  const world = new World({ assets });
+  const cube = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+  const material = assets.create(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+  const altMaterial = assets.create(Materials.standard({ baseColor: [0.2, 0.5, 0.9, 1] })).unwrap();
+  const identity = { source: 'instance-transforms-test', epoch: 1 };
+  const publisher = createRenderPublisher(world, assets, identity);
+  const store = new InstanceTransformReceiverStore();
+  const acceptedInstances = new Map<number, NonNullable<RenderableSnapshot['instances']>>();
+  let acceptedMetadata: ReturnType<typeof decodeRenderPublication> extends {
+    readonly ok: true;
+    readonly value: infer P;
+  }
+    ? P extends { readonly metadata: infer M }
+      ? M
+      : never
+    : never | undefined;
+
+  const publish = () => {
+    world.update(1 / 60).unwrap();
+    const candidate = publisher.prepare(1 / 60).unwrap();
+    const sendTransfers = renderPublicationTransfers(candidate.message);
+    const hadInstanceBuffer = candidate.packet.instanceTransforms !== undefined;
+    const sourceInstanceBuffer = candidate.packet.instanceTransforms?.buffer;
+    const packet = structuredClone(candidate.packet, { transfer: sendTransfers });
+    if (hadInstanceBuffer && sourceInstanceBuffer !== undefined) {
+      expect(sourceInstanceBuffer.byteLength).toBe(0);
+    }
+    candidate.accept();
+    const saved = structuredClone(packet);
+    const encoded = encodeRenderPublication(packet);
+    const bytes = renderPublicationBytes(encoded);
+    const decoded = decodeRenderPublication(encoded, acceptedMetadata).unwrap();
+    acceptedMetadata = decoded.metadata;
+
+    const staged =
+      decoded.instanceTransforms === undefined
+        ? undefined
+        : stagePublishedInstanceTransforms(decoded.instanceTransforms);
+    if (decoded.instanceTransforms !== undefined) {
+      expect(staged).toBeDefined();
+    }
+    if (decoded.baseline) {
+      acceptedInstances.clear();
+      store.clear();
+    }
+    for (const removed of decoded.removed) {
+      acceptedInstances.delete(removed);
+      store.delete(removed);
+    }
+    const upserted = new Set<number>();
+    for (let i = 0; i + 1 < decoded.upserts.length; i += 2) {
+      const entityKey = decoded.upserts[i] as number;
+      const tpl = decoded.templates[decoded.upserts[i + 1] as number];
+      upserted.add(entityKey);
+      store.delete(entityKey);
+      const inst = tpl?.snapshot.instances;
+      if (inst === undefined) {
+        acceptedInstances.delete(entityKey);
+        continue;
+      }
+      const expected = inst.instanceCount * INSTANCE_TRANSFORM_FLOATS;
+      if (inst.transforms.length === expected) {
+        acceptedInstances.set(entityKey, inst);
+      } else {
+        const reconstructed = store.reconstructForUpsert(
+          inst.instanceCount,
+          staged?.byEntity.get(entityKey),
+          staged?.floats,
+          acceptedInstances.get(entityKey),
+        );
+        expect(reconstructed).toBeDefined();
+        acceptedInstances.set(entityKey, { ...inst, transforms: reconstructed as Float32Array });
+      }
+    }
+    if (staged !== undefined) {
+      for (const [entityKey, entry] of staged.byEntity) {
+        if (upserted.has(entityKey)) continue;
+        const existing = acceptedInstances.get(entityKey);
+        expect(existing).toBeDefined();
+        const next = store.applyDelta(
+          entityKey,
+          existing as NonNullable<RenderableSnapshot['instances']>,
+          entry,
+          staged.floats,
+        );
+        acceptedInstances.set(entityKey, next);
+      }
+    }
+
+    const returnEncoded = encodeRenderPublication(packet);
+    const returnTransfers = renderPublicationTransfers(returnEncoded);
+    const returned = structuredClone(returnTransfers, { transfer: returnTransfers });
+    publisher.recycle(packet.revision, returned).unwrap();
+    return {
+      packet: saved,
+      decoded,
+      bytes,
+      sendTransferCount: sendTransfers.length,
+    };
+  };
+
+  const spawn = (matrices: Float32Array) =>
+    world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: cube } },
+        { component: MeshRenderer, data: { materials: [material] } },
+        { component: Instances, data: { transforms: matrices } },
+      )
+      .unwrap();
+
+  return {
+    world,
+    assets,
+    cube,
+    material,
+    altMaterial,
+    acceptedInstances,
+    publish,
+    spawn,
+  };
+}
+
+describe('Zero-clone transferable PublishedInstanceTransforms', () => {
+  it('transfers baseline and partial delta instance transforms cleanly without cloning template floats', () => {
+    const f = createFixture();
+    const matrices = makeIdentityMatrices(8);
+    matrices[12] = 1;
+    matrices[7 * 16 + 12] = 8;
+    const entity = f.spawn(matrices);
+
+    const baseline = f.publish();
+    expect(baseline.packet.instanceTransforms).toBeDefined();
+    expect(baseline.packet.templates[0]?.snapshot.instances?.transforms.length).toBe(0);
+    expect(baseline.sendTransferCount).toBeGreaterThanOrEqual(2);
+    const accepted0 = f.acceptedInstances.get(Number(entity));
+    expect(accepted0?.instanceCount).toBe(8);
+    expect(accepted0?.transforms[12]).toBe(1);
+    expect(accepted0?.transforms[7 * 16 + 12]).toBe(8);
+
+    // Idle frame emits no instance transform buffer.
+    const idle = f.publish();
+    expect(idle.packet.instanceTransforms).toBeUndefined();
+    expect(idle.packet.upserts.length).toBe(0);
+
+    // Partial instance transform edit sends only dirty range delta (no structural upsert!).
+    const updated = makeTranslatedMatrix(42, 0, 0);
+    f.world.setArrayRange(entity, Instances, 'transforms', 3 * 16, updated).unwrap();
+    const delta = f.publish();
+    expect(delta.packet.upserts.length).toBe(0);
+    expect(delta.packet.instanceTransforms).toBeDefined();
+    expect(delta.packet.instanceTransforms?.floatCount).toBe(16);
+    const accepted1 = f.acceptedInstances.get(Number(entity));
+    expect(accepted1?.transforms[12]).toBe(1);
+    expect(accepted1?.transforms[3 * 16 + 12]).toBe(42);
+    expect(accepted1?.transforms[7 * 16 + 12]).toBe(8);
+
+    // Material change triggers structural upsert while reusing unchanged receiver transforms!
+    f.world.set(entity, MeshRenderer, { materials: [f.altMaterial] }).unwrap();
+    const matChange = f.publish();
+    expect(matChange.packet.upserts.length).toBe(2);
+    expect(matChange.packet.instanceTransforms).toBeUndefined();
+    const accepted2 = f.acceptedInstances.get(Number(entity));
+    expect(accepted2?.transforms[3 * 16 + 12]).toBe(42);
+  });
+});

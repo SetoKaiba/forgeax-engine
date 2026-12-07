@@ -107,6 +107,7 @@ interface AutowireDesiredState {
   ssrMaxDistance: number;
   ssrThickness: number;
   ssrMaxRoughness: number;
+  ssrComponentScale: number;
   temporalMode: 'none' | 'taa' | 'tsr';
   wantSmaa: boolean;
   hasGlobalVolFog: boolean;
@@ -305,6 +306,20 @@ function resolveLightForVolume(
   };
 }
 
+export interface EcsAutowireProfileOptIns {
+  readonly shaderFloat16?: boolean | undefined;
+  readonly tsrFastMode?: boolean | undefined;
+  readonly atmosphere?:
+    | {
+        readonly aerialPerspectiveQuality?: 'standard' | 'fast' | undefined;
+        readonly skyViewVariableSteps?: boolean | undefined;
+        readonly skyViewPositionQuantizationM?: number | undefined;
+      }
+    | undefined;
+  readonly gtaoResolutionScale?: number | undefined;
+  readonly ssrResolutionScale?: number | undefined;
+}
+
 /**
  * Inspects canonical ECS rendering components on a `World` and automatically installs,
  * toggles, and updates the matching built-in `render-kernel` SRP features on `KernelRenderHost`.
@@ -317,6 +332,7 @@ export interface EcsAutowireSyncContext {
 function buildAtmosphereSkyOptions(
   atmo: ExtractedAtmosphereState,
   fog: KernelStandardFogInput | undefined,
+  optIns: EcsAutowireProfileOptIns,
 ): AtmosphereSkyKernelFeatureOptions {
   const p = atmo.params;
   return {
@@ -339,6 +355,10 @@ function buildAtmosphereSkyOptions(
     sunAngularRadius: p.sunAngularRadius,
     aerialPerspectiveStart: p.aerialPerspectiveStart,
     aerialPerspectiveDistanceScale: p.aerialPerspectiveDistanceScale,
+    aerialPerspectiveQuality: optIns.atmosphere?.aerialPerspectiveQuality,
+    skyViewVariableSteps: optIns.atmosphere?.skyViewVariableSteps,
+    skyViewPositionQuantizationM: optIns.atmosphere?.skyViewPositionQuantizationM,
+    shaderFloat16: optIns.shaderFloat16,
     fog,
     fogSunScatter: fog?.sunScatter ?? 0,
     ...(atmo.hasSun
@@ -358,8 +378,10 @@ function buildAtmosphereSkyOptions(
 export class EcsAutowireSync {
   private atmosphereHandle: AtmosphereSkyKernelFeatureHandle | undefined;
   private atmosphereEnabled = false;
+  private gtaoHandle: GtaoKernelFeatureHandle | undefined;
   private gtaoInstalled = false;
   private gtaoEnabled = false;
+  private ssrHandle: SsrKernelFeatureHandle | undefined;
   private ssrInstalled = false;
   private ssrEnabled = false;
   private taaHandle: TaaKernelFeatureHandle | undefined;
@@ -375,6 +397,7 @@ export class EcsAutowireSync {
   private lumenEnabled = false;
   private lumenAttempted = false;
   private lumenConfig: EcsLumenAutowireConfig | undefined;
+  private profileOptIns: EcsAutowireProfileOptIns = {};
 
   private readonly matScratch = new Float32Array(16);
   private readonly state: AutowireDesiredState = {
@@ -388,6 +411,7 @@ export class EcsAutowireSync {
     ssrMaxDistance: 16,
     ssrThickness: 0.1,
     ssrMaxRoughness: 0.6,
+    ssrComponentScale: 0,
     temporalMode: 'none',
     wantSmaa: false,
     hasGlobalVolFog: false,
@@ -419,6 +443,37 @@ export class EcsAutowireSync {
     this.lumenHandle = handle;
     this.lumenEnabled = true;
     this.lumenAttempted = true;
+  }
+
+  /** Updates opt-in profile quality/precision flags forwarded to autowired SRP features. */
+  setProfileOptIns(optIns: EcsAutowireProfileOptIns, host?: EcsAutowireHostAdapter): void {
+    this.profileOptIns = optIns;
+    if (this.taaHandle !== undefined) {
+      this.taaHandle.setFastMode?.(optIns.tsrFastMode === true);
+      this.taaHandle.setShaderFloat16?.(optIns.shaderFloat16 === true);
+    }
+    if (this.atmosphereHandle !== undefined && typeof this.atmosphereHandle.update === 'function') {
+      this.atmosphereHandle.update({
+        aerialPerspectiveQuality: optIns.atmosphere?.aerialPerspectiveQuality,
+        skyViewVariableSteps: optIns.atmosphere?.skyViewVariableSteps,
+        skyViewPositionQuantizationM: optIns.atmosphere?.skyViewPositionQuantizationM,
+        shaderFloat16: optIns.shaderFloat16,
+      });
+    }
+    if (this.gtaoHandle !== undefined && optIns.gtaoResolutionScale !== undefined) {
+      if (this.gtaoHandle.setScale?.(optIns.gtaoResolutionScale) === true && host !== undefined) {
+        host.setFeatureEnabled(FEATURE_GTAO, this.gtaoEnabled);
+      }
+    }
+    if (this.ssrHandle !== undefined) {
+      const targetScale =
+        this.state.ssrComponentScale > 0
+          ? this.state.ssrComponentScale
+          : (optIns.ssrResolutionScale ?? 1);
+      if (this.ssrHandle.setScale?.(targetScale) === true && host !== undefined) {
+        host.setFeatureEnabled(FEATURE_SSR, this.ssrEnabled);
+      }
+    }
   }
 
   /** Updates declarative Lumen HWRT auto-wire configuration. */
@@ -507,6 +562,7 @@ export class EcsAutowireSync {
     }
 
     const ssrQ = world.query({ read: [ScreenSpaceReflection] });
+    s.ssrComponentScale = 0;
     if (ssrQ.ok) {
       ssrQ.value.forEach((row) => {
         if (s.hasSsr) return;
@@ -515,6 +571,8 @@ export class EcsAutowireSync {
         s.ssrMaxDistance = clampNum(ssr.maxDistance, 0.5, 500, 16);
         s.ssrThickness = clampNum(ssr.thickness, 0.005, 10, 0.1);
         s.ssrMaxRoughness = clampNum(ssr.maxRoughness, 0.05, 1, 0.6);
+        s.ssrComponentScale =
+          ssr.resolutionScale === 0.5 || ssr.resolutionScale === 1 ? ssr.resolutionScale : 0;
       });
     }
   }
@@ -583,7 +641,9 @@ export class EcsAutowireSync {
   ): void {
     const hasAtmo = atmo !== undefined;
     if (hasAtmo && this.atmosphereHandle === undefined) {
-      const res = host.enableAtmosphereSky(buildAtmosphereSkyOptions(atmo, fog));
+      const res = host.enableAtmosphereSky(
+        buildAtmosphereSkyOptions(atmo, fog, this.profileOptIns),
+      );
       if (res.ok) {
         this.atmosphereHandle = res.value;
         this.atmosphereEnabled = true;
@@ -593,7 +653,7 @@ export class EcsAutowireSync {
     if (this.atmosphereHandle === undefined) return;
     if (hasAtmo) {
       if (typeof this.atmosphereHandle.update === 'function') {
-        this.atmosphereHandle.update(buildAtmosphereSkyOptions(atmo, fog));
+        this.atmosphereHandle.update(buildAtmosphereSkyOptions(atmo, fog, this.profileOptIns));
       } else if (atmo.hasSun) {
         this.atmosphereHandle.setSunDirection(atmo.towardSun);
       }
@@ -606,40 +666,66 @@ export class EcsAutowireSync {
 
   private applyGtao(host: EcsAutowireHostAdapter): void {
     const want = this.state.hasAo;
+    const scale = this.profileOptIns.gtaoResolutionScale ?? 1;
     if (want && !this.gtaoInstalled) {
       const res = host.enableGtao({
         radius: this.state.aoRadius,
         intensity: this.state.aoIntensity,
+        ...(scale < 0.999 ? { scale } : {}),
       });
       if (res.ok) {
+        this.gtaoHandle = res.value;
         this.gtaoInstalled = true;
         this.gtaoEnabled = true;
       }
       return;
     }
-    if (this.gtaoInstalled && this.gtaoEnabled !== want) {
-      host.setFeatureEnabled(FEATURE_GTAO, want);
-      this.gtaoEnabled = want;
+    if (this.gtaoInstalled) {
+      if (want && this.gtaoHandle !== undefined) {
+        this.gtaoHandle.setTuning?.(this.state.aoRadius, this.state.aoIntensity);
+        if (this.gtaoHandle.setScale?.(scale) === true) {
+          host.setFeatureEnabled(FEATURE_GTAO, want);
+          this.gtaoEnabled = want;
+          return;
+        }
+      }
+      if (this.gtaoEnabled !== want) {
+        host.setFeatureEnabled(FEATURE_GTAO, want);
+        this.gtaoEnabled = want;
+      }
     }
   }
 
   private applySsr(host: EcsAutowireHostAdapter): void {
     const want = this.state.hasSsr;
+    const targetScale =
+      this.state.ssrComponentScale > 0
+        ? this.state.ssrComponentScale
+        : (this.profileOptIns.ssrResolutionScale ?? 1);
     if (want && !this.ssrInstalled) {
       const res = host.enableSsr({
         maxDistance: this.state.ssrMaxDistance,
         thickness: this.state.ssrThickness,
         maxRoughness: this.state.ssrMaxRoughness,
+        ...(targetScale < 0.999 ? { scale: targetScale } : {}),
       });
       if (res.ok) {
+        this.ssrHandle = res.value;
         this.ssrInstalled = true;
         this.ssrEnabled = true;
       }
       return;
     }
-    if (this.ssrInstalled && this.ssrEnabled !== want) {
-      host.setFeatureEnabled(FEATURE_SSR, want);
-      this.ssrEnabled = want;
+    if (this.ssrInstalled) {
+      if (want && this.ssrHandle?.setScale?.(targetScale) === true) {
+        host.setFeatureEnabled(FEATURE_SSR, want);
+        this.ssrEnabled = want;
+        return;
+      }
+      if (this.ssrEnabled !== want) {
+        host.setFeatureEnabled(FEATURE_SSR, want);
+        this.ssrEnabled = want;
+      }
     }
   }
 
@@ -651,6 +737,8 @@ export class EcsAutowireSync {
       const res = host.enableTaa({
         blendFactor: targetBlend,
         ...(mode === 'tsr' ? { varianceClipGamma: TSR_VARIANCE_GAMMA } : {}),
+        fastMode: this.profileOptIns.tsrFastMode === true,
+        shaderFloat16: this.profileOptIns.shaderFloat16 === true,
       });
       if (res.ok) {
         this.taaHandle = res.value;
@@ -658,6 +746,8 @@ export class EcsAutowireSync {
         this.taaBlend = targetBlend;
       }
     } else if (this.taaHandle !== undefined) {
+      this.taaHandle.setFastMode?.(this.profileOptIns.tsrFastMode === true);
+      this.taaHandle.setShaderFloat16?.(this.profileOptIns.shaderFloat16 === true);
       if (wantTaa && Math.abs(this.taaBlend - targetBlend) > 1e-4) {
         this.taaHandle.setBlendFactor(targetBlend);
         this.taaBlend = targetBlend;
@@ -767,8 +857,10 @@ export class EcsAutowireSync {
   reset(): void {
     this.atmosphereHandle = undefined;
     this.atmosphereEnabled = false;
+    this.gtaoHandle = undefined;
     this.gtaoInstalled = false;
     this.gtaoEnabled = false;
+    this.ssrHandle = undefined;
     this.ssrInstalled = false;
     this.ssrEnabled = false;
     this.taaHandle = undefined;
