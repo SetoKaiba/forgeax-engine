@@ -30,6 +30,7 @@ export {
 } from './features/prepared-gpu-work';
 export { sourceMaterialProgramDemand } from './material-program-selection';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
+export { prepareAssetPatch } from './publication/asset-patch';
 export { encodeClosedLevelRows, sameClosedLevelRows } from './publication/closed-level-rows';
 export type {
   MeshPipelinePreparation,

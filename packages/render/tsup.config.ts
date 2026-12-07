@@ -27,6 +27,7 @@ export default defineConfig({
   // render-system-no-camera failure in real app consumers.
   external: [
     '@forgeax/engine-ecs',
+    '@forgeax/engine-skinning',
     '@forgeax/engine-math',
     '@forgeax/engine-pack',
     '@forgeax/engine-render-kernel',

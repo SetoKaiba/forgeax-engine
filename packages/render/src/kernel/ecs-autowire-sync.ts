@@ -13,6 +13,7 @@ import {
   type GtaoKernelFeatureHandle,
   type GtaoKernelFeatureOptions,
   type KernelError,
+  type KernelStandardFogInput,
   type LumenHwrtKernelFeatureHandle,
   type LumenHwrtKernelFeatureOptions,
   type LumenHwrtRuntimeParams,
@@ -29,13 +30,16 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { AMBIENT_OCCLUSION_INHERIT, AmbientOcclusion } from '../components/ambient-occlusion';
-import { Atmosphere } from '../components/atmosphere';
 import { ANTIALIAS_SMAA, ANTIALIAS_TAA, ANTIALIAS_TSR, Camera } from '../components/camera';
 import { DirectionalLight } from '../components/directional-light';
 import { PointLight } from '../components/point-light';
 import { ScreenSpaceReflection } from '../components/screen-space-reflection';
 import { Skylight } from '../components/skylight';
 import { SpotLight } from '../components/spot-light';
+import {
+  type ExtractedAtmosphereState,
+  extractAtmosphereState,
+} from '../environment/atmosphere-cpu';
 import { VolumetricFog, VolumetricFogSamplingValue } from '../volume/component';
 import { writePoseMatrixAt } from './ecs-extract';
 
@@ -305,6 +309,52 @@ function resolveLightForVolume(
  * Inspects canonical ECS rendering components on a `World` and automatically installs,
  * toggles, and updates the matching built-in `render-kernel` SRP features on `KernelRenderHost`.
  */
+export interface EcsAutowireSyncContext {
+  readonly atmosphere?: ExtractedAtmosphereState | undefined;
+  readonly fog?: KernelStandardFogInput | undefined;
+}
+
+function buildAtmosphereSkyOptions(
+  atmo: ExtractedAtmosphereState,
+  fog: KernelStandardFogInput | undefined,
+): AtmosphereSkyKernelFeatureOptions {
+  const p = atmo.params;
+  return {
+    backgroundOnly: p.backgroundOnly,
+    planetRadius: p.planetRadius,
+    atmosphereHeight: p.atmosphereHeight,
+    groundOrigin: p.groundOrigin,
+    rayleighScattering: p.rayleighScattering,
+    rayleighScaleHeight: p.rayleighScaleHeight,
+    mieScattering: p.mieScattering,
+    mieAbsorption: p.mieAbsorption,
+    mieScaleHeight: p.mieScaleHeight,
+    mieAnisotropy: p.mieAnisotropy,
+    absorption: p.absorption,
+    absorptionPeakHeight: p.absorptionPeakHeight,
+    absorptionHalfWidth: p.absorptionHalfWidth,
+    groundColor: p.groundAlbedo,
+    groundAlbedo: p.groundAlbedo,
+    multipleScattering: p.multipleScattering,
+    sunAngularRadius: p.sunAngularRadius,
+    aerialPerspectiveStart: p.aerialPerspectiveStart,
+    aerialPerspectiveDistanceScale: p.aerialPerspectiveDistanceScale,
+    fog,
+    fogSunScatter: fog?.sunScatter ?? 0,
+    ...(atmo.hasSun
+      ? {
+          sunDirection: atmo.towardSun,
+          sunColor: atmo.sunColor,
+          sunIntensity: atmo.sunIntensity,
+        }
+      : {
+          sunDirection: undefined,
+          sunColor: undefined,
+          sunIntensity: 0,
+        }),
+  };
+}
+
 export class EcsAutowireSync {
   private atmosphereHandle: AtmosphereSkyKernelFeatureHandle | undefined;
   private atmosphereEnabled = false;
@@ -379,11 +429,15 @@ export class EcsAutowireSync {
     }
   }
 
-  sync(world: World, host: EcsAutowireHostAdapter): void {
+  sync(world: World, host: EcsAutowireHostAdapter, context?: EcsAutowireSyncContext): void {
+    const atmosphere =
+      context !== undefined && 'atmosphere' in context
+        ? context.atmosphere
+        : extractAtmosphereState(world);
     this.collectLightAndSkyState(world);
-    this.collectSurfaceEffectState(world);
+    this.collectSurfaceEffectState(world, atmosphere !== undefined);
     this.collectCameraAndVolumeState(world);
-    this.applyAtmosphere(host);
+    this.applyAtmosphere(host, atmosphere, context?.fog);
     this.applyGtao(host);
     this.applySsr(host);
     this.applyTemporalAndSmaa(host);
@@ -432,24 +486,11 @@ export class EcsAutowireSync {
     }
   }
 
-  private collectSurfaceEffectState(world: World): void {
+  private collectSurfaceEffectState(world: World, hasAtmosphere: boolean): void {
     const s = this.state;
-    s.hasAtmosphere = false;
+    s.hasAtmosphere = hasAtmosphere;
     s.hasAo = false;
     s.hasSsr = false;
-
-    const atmoQ = world.query({ read: [Atmosphere] });
-    if (atmoQ.ok) {
-      atmoQ.value.forEach((row) => {
-        if (s.hasAtmosphere) return;
-        const a = row.get(Atmosphere);
-        s.hasAtmosphere = true;
-        s.mieAnisotropy = clampNum(a.mieAnisotropy, -0.95, 0.99, 0.76);
-        s.groundColor[0] = clampNum(a.groundAlbedo[0] ?? 0.4, 0, 1, 0.4);
-        s.groundColor[1] = clampNum(a.groundAlbedo[1] ?? 0.4, 0, 1, 0.4);
-        s.groundColor[2] = clampNum(a.groundAlbedo[2] ?? 0.4, 0, 1, 0.4);
-      });
-    }
 
     const aoQ = world.query({ read: [AmbientOcclusion] });
     if (aoQ.ok) {
@@ -535,20 +576,14 @@ export class EcsAutowireSync {
     });
   }
 
-  private applyAtmosphere(host: EcsAutowireHostAdapter): void {
-    const s = this.state;
-    if (s.hasAtmosphere && this.atmosphereHandle === undefined) {
-      const res = host.enableAtmosphereSky({
-        mieAnisotropy: s.mieAnisotropy,
-        groundColor: [s.groundColor[0], s.groundColor[1], s.groundColor[2]],
-        ...(s.sun.found
-          ? {
-              sunDirection: [s.sun.towardSun[0], s.sun.towardSun[1], s.sun.towardSun[2]],
-              sunColor: [s.sun.color[0], s.sun.color[1], s.sun.color[2]],
-              sunIntensity: s.sun.intensity,
-            }
-          : {}),
-      });
+  private applyAtmosphere(
+    host: EcsAutowireHostAdapter,
+    atmo: ExtractedAtmosphereState | undefined,
+    fog: KernelStandardFogInput | undefined,
+  ): void {
+    const hasAtmo = atmo !== undefined;
+    if (hasAtmo && this.atmosphereHandle === undefined) {
+      const res = host.enableAtmosphereSky(buildAtmosphereSkyOptions(atmo, fog));
       if (res.ok) {
         this.atmosphereHandle = res.value;
         this.atmosphereEnabled = true;
@@ -556,16 +591,16 @@ export class EcsAutowireSync {
       return;
     }
     if (this.atmosphereHandle === undefined) return;
-    if (s.hasAtmosphere && s.sun.found) {
-      this.atmosphereHandle.setSunDirection([
-        s.sun.towardSun[0],
-        s.sun.towardSun[1],
-        s.sun.towardSun[2],
-      ]);
+    if (hasAtmo) {
+      if (typeof this.atmosphereHandle.update === 'function') {
+        this.atmosphereHandle.update(buildAtmosphereSkyOptions(atmo, fog));
+      } else if (atmo.hasSun) {
+        this.atmosphereHandle.setSunDirection(atmo.towardSun);
+      }
     }
-    if (this.atmosphereEnabled !== s.hasAtmosphere) {
-      host.setFeatureEnabled(FEATURE_ATMOSPHERE, s.hasAtmosphere);
-      this.atmosphereEnabled = s.hasAtmosphere;
+    if (this.atmosphereEnabled !== hasAtmo) {
+      host.setFeatureEnabled(FEATURE_ATMOSPHERE, hasAtmo);
+      this.atmosphereEnabled = hasAtmo;
     }
   }
 

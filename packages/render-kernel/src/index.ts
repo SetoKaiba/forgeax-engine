@@ -35,6 +35,7 @@ export * from './handles.js';
 export * from './hot-path.js';
 export * from './pipeline/csm-math.js';
 export {
+  type EnvironmentCubemapTint,
   float32ToHalf,
   halfToFloat32,
   type PrefilteredEnvCubemapResult,

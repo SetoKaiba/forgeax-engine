@@ -57,6 +57,7 @@ import {
   installPublicationPrograms,
   type PublishedLevelMeshInput,
   type PublishedLevelPreparation,
+  prepareAssetPatch,
   type RenderPublication,
   StagedMeshSourceError,
 } from '@forgeax/engine-render/internal';
@@ -75,8 +76,19 @@ import {
   type WorkerGpuHitMeshEntry,
 } from './worker-gpu-viewport-hit';
 import {
+  buildPublishedMeshRendererData,
+  extractPublishedEntityMaterialIds,
+  hasUnmappedEmissiveTexture,
+  type LocalTextureResolver,
+  resolvePublishedEntityMaterials,
+  resolvePublishedMaterialAsset,
+  type SkinBindingResolver,
+  sanitizePublishedMaterialForMirror,
+  syncPublishedCameraEffects,
+  syncPublishedEntityAuxComponents,
+} from './worker-published-entity-sync';
+import {
   decomposeWorldMat4,
-  extractPublishedOpticalFields,
   publishedLightsSignature,
   remapPublishedMaterialHandles,
   replacePublishedLights,
@@ -114,6 +126,7 @@ export interface KernelPublishedRendererAdapter {
 interface MirroredEntity {
   entity: EntityHandle | undefined;
   meshSourceHandle: number | undefined;
+  publishedMaterialIds?: readonly number[] | undefined;
   localAabb: Float32Array | undefined;
   readonly worldMatrix: Float32Array;
 }
@@ -228,54 +241,6 @@ function transformAabb(local: Float32Array, m: Float32Array): RenderSceneBounds 
   return { min, max } as unknown as RenderSceneBounds;
 }
 
-function readNumericSequence(value: unknown): ArrayLike<number> | undefined {
-  if (Array.isArray(value)) return value as ArrayLike<number>;
-  if (ArrayBuffer.isView(value) && 'length' in value) {
-    return value as unknown as ArrayLike<number>;
-  }
-  return undefined;
-}
-
-function toColorTuple(
-  value: unknown,
-  fallback: readonly [number, number, number, number],
-  opacity?: unknown,
-): [number, number, number, number] {
-  const seq = readNumericSequence(value);
-  if (seq === undefined || seq.length < 3)
-    return [fallback[0], fallback[1], fallback[2], fallback[3]];
-  const alpha =
-    seq.length >= 4 ? (seq[3] ?? fallback[3]) : typeof opacity === 'number' ? opacity : fallback[3];
-  return [seq[0] ?? fallback[0], seq[1] ?? fallback[1], seq[2] ?? fallback[2], alpha];
-}
-
-function toVec3Tuple(
-  value: unknown,
-  fallback: readonly [number, number, number],
-): [number, number, number] {
-  const seq = readNumericSequence(value);
-  if (seq === undefined || seq.length < 3) return [fallback[0], fallback[1], fallback[2]];
-  return [seq[0] ?? fallback[0], seq[1] ?? fallback[1], seq[2] ?? fallback[2]];
-}
-
-function isUnlitMaterialSnapshot(snapshot: Record<string, unknown>): boolean {
-  if (
-    snapshot.type === 'unlit' ||
-    snapshot.surfaceModel === 'unlit' ||
-    (typeof snapshot.materialShaderId === 'string' && snapshot.materialShaderId.includes('unlit'))
-  ) {
-    return true;
-  }
-  const passes = snapshot.passes;
-  if (!Array.isArray(passes)) return false;
-  for (const pass of passes) {
-    if (typeof pass !== 'object' || pass === null) continue;
-    const program = (pass as { readonly program?: { readonly module?: unknown } }).program;
-    if (typeof program?.module === 'string' && program.module.includes('unlit')) return true;
-  }
-  return false;
-}
-
 function sanitizePublishedMeshForMirror(mesh: MeshAsset): MeshAsset {
   const hasForeignDefault = mesh.materialSlots.some((slot) => slot.defaultMaterial !== undefined);
   const hasForeignLods = mesh.lods !== undefined && mesh.lods.length > 0;
@@ -296,8 +261,12 @@ function sanitizePublishedMeshForMirror(mesh: MeshAsset): MeshAsset {
 }
 
 function sanitizePublishedAssetForMirror(value: Asset): Asset {
-  if ((value as { readonly kind?: string }).kind === 'mesh') {
+  const kind = (value as { readonly kind?: string }).kind;
+  if (kind === 'mesh') {
     return sanitizePublishedMeshForMirror(value as MeshAsset);
+  }
+  if (kind === 'material') {
+    return sanitizePublishedMaterialForMirror(value as MaterialAsset);
   }
   return value;
 }
@@ -341,45 +310,6 @@ function encodePublishedBloom(value: unknown): number | undefined {
   if (value === 'on') return BLOOM_ENABLED;
   if (value === 'off') return BLOOM_DISABLED;
   return undefined;
-}
-
-type LocalTextureResolver = (sourceHandle: unknown) => AssetHandle | undefined;
-
-function materialSnapshotToAsset(
-  snapshot: unknown,
-  resolveTexture?: LocalTextureResolver,
-): MaterialAsset | undefined {
-  if (typeof snapshot !== 'object' || snapshot === null) return undefined;
-  const s = snapshot as Record<string, unknown>;
-  const baseColor = toColorTuple(s.baseColor, [1, 1, 1, 1], s.opacity);
-  const baseColorTexture = resolveTexture?.(s.baseColorTexture);
-  if (isUnlitMaterialSnapshot(s)) {
-    return Materials.unlit(baseColor, {
-      ...(baseColorTexture === undefined ? {} : { baseColorTexture }),
-      ...(s.doubleSided === true ? { doubleSided: true } : {}),
-    }) as unknown as MaterialAsset;
-  }
-  const emissiveTexture = resolveTexture?.(s.emissiveTexture);
-  const normalTexture = resolveTexture?.(s.normalTexture);
-  const metallicRoughnessTexture = resolveTexture?.(s.metallicRoughnessTexture);
-  const occlusionTexture = resolveTexture?.(s.occlusionTexture);
-  const emissive =
-    s.emissiveTexture !== undefined && emissiveTexture === undefined
-      ? ([0, 0, 0] as [number, number, number])
-      : toVec3Tuple(s.emissive, [0, 0, 0]);
-  return Materials.standard({
-    baseColor,
-    metallic: typeof s.metallic === 'number' ? s.metallic : 0,
-    roughness: typeof s.roughness === 'number' ? s.roughness : 0.5,
-    emissive,
-    ...extractPublishedOpticalFields(s, toVec3Tuple),
-    ...(baseColorTexture === undefined ? {} : { baseColorTexture }),
-    ...(normalTexture === undefined ? {} : { normalTexture }),
-    ...(metallicRoughnessTexture === undefined ? {} : { metallicRoughnessTexture }),
-    ...(occlusionTexture === undefined ? {} : { occlusionTexture }),
-    ...(emissiveTexture === undefined ? {} : { emissiveTexture }),
-    ...(s.doubleSided === true ? { doubleSided: true } : {}),
-  }) as unknown as MaterialAsset;
 }
 
 function registerPublishedAsset(assets: AssetRegistry, value: Asset): AssetHandle | undefined {
@@ -426,6 +356,9 @@ function syncCameraEntity(
     bloomSmoothWidth: cam.bloomSmoothWidth,
     bloomRadius: cam.bloomRadius,
     ...(antialias !== undefined ? { antialias } : {}),
+    ...(typeof cam.cullMask === 'number' ? { cullMask: cam.cullMask } : {}),
+    ...(typeof cam.output?.temperature === 'number' ? { temperature: cam.output.temperature } : {}),
+    ...(typeof cam.output?.tint === 'number' ? { tint: cam.output.tint } : {}),
   };
   const globalData = { world: cam.world, presentation: cam.world };
   const transformData =
@@ -436,6 +369,7 @@ function syncCameraEntity(
     world.set(existing, Camera, cameraData as never);
     world.set(existing, Transform, transformData as never);
     world.set(existing, GlobalTransform, globalData as never);
+    syncPublishedCameraEffects(world, existing, cam);
     return existing;
   }
   const spawned = world.spawn(
@@ -446,6 +380,7 @@ function syncCameraEntity(
   if (!spawned.ok) return undefined;
   propagateTransforms(world);
   world.set(spawned.value, GlobalTransform, globalData as never);
+  syncPublishedCameraEffects(world, spawned.value, cam);
   return spawned.value;
 }
 
@@ -534,7 +469,49 @@ export function createKernelPublishedRendererAdapter(
   };
   const sourceAssetAabbs = new Map<number, Float32Array>();
   const publishedMaterialHandles = new Map<number, AssetHandle>();
+  const publishedMaterialSourceHandles = new Map<number, number>();
+  // Tracks published material IDs that directly alias `sourceAssetHandles.get(sourceHandle)`
+  // so source material patches avoid 2-3x redundant `assets.replace()` calls.
+  const aliasedMaterialIds = new Set<number>();
+  const unmappedEmissiveMaterialIds = new Set<number>();
+  const dedicatedMaterialsBySource = new Map<number, Set<number>>();
+  const mirrorHandleRefCounts = new Map<AssetHandle, number>();
+
+  const retainMirrorHandle = (handle: AssetHandle): void => {
+    mirrorHandleRefCounts.set(handle, (mirrorHandleRefCounts.get(handle) ?? 0) + 1);
+  };
+
+  const releaseMirrorHandle = (handle: AssetHandle): void => {
+    const prev = mirrorHandleRefCounts.get(handle) ?? 1;
+    if (prev <= 1) {
+      mirrorHandleRefCounts.delete(handle);
+      assets.release(handle);
+    } else {
+      mirrorHandleRefCounts.set(handle, prev - 1);
+    }
+  };
+
+  const trackDedicatedMaterial = (sourceHandle: number, matId: number): void => {
+    let set = dedicatedMaterialsBySource.get(sourceHandle);
+    if (set === undefined) {
+      set = new Set<number>();
+      dedicatedMaterialsBySource.set(sourceHandle, set);
+    }
+    set.add(matId);
+  };
+
+  const untrackDedicatedMaterial = (sourceHandle: number | undefined, matId: number): void => {
+    if (sourceHandle === undefined) return;
+    const set = dedicatedMaterialsBySource.get(sourceHandle);
+    if (set === undefined) return;
+    set.delete(matId);
+    if (set.size === 0) dedicatedMaterialsBySource.delete(sourceHandle);
+  };
   const mirroredEntities = new Map<number, MirroredEntity>();
+  const mirroredJoints = new Map<
+    number,
+    { readonly entity: EntityHandle; readonly worldMatrix: Float32Array }
+  >();
   const preparedMeshes = new Map<string, PreparedMeshRecord>();
   const latestPreparedByHandle = new Map<number, PreparedMeshRecord>();
   const drawnMeshByFrame = new Map<number, ReadonlyMap<number, number>>();
@@ -590,45 +567,136 @@ export function createKernelPublishedRendererAdapter(
     gpuHit?.invalidateMesh(sourceHandle);
     const local = sourceAssetHandles.get(sourceHandle);
     if (local !== undefined) {
-      assets.release(local);
       sourceAssetHandles.delete(sourceHandle);
+      releaseMirrorHandle(local);
     }
     sourceAssetValues.delete(sourceHandle);
     sourceAssetAabbs.delete(sourceHandle);
   };
 
-  const upsertSourceAsset = (sourceHandle: number, rawValue: Asset): void => {
+  const syncMirroredMeshBindings = (
+    sourceHandle: number,
+    mesh: MeshAsset,
+    local: AssetHandle | undefined,
+  ): void => {
+    const aabb = computeLocalAabbFromMesh(mesh);
+    if (aabb !== undefined) sourceAssetAabbs.set(sourceHandle, aabb);
+    else sourceAssetAabbs.delete(sourceHandle);
+    if (local === undefined) return;
+    for (const record of mirroredEntities.values()) {
+      if (record.meshSourceHandle !== sourceHandle) continue;
+      if (aabb !== undefined) record.localAabb = aabb;
+      if (record.entity !== undefined && mirrorWorld.hasComponent(record.entity, MeshFilter)) {
+        mirrorWorld.set(record.entity, MeshFilter, { assetHandle: local } as never);
+      }
+    }
+  };
+
+  const resolveLocalMaterialsByIds = (ids: readonly number[]): AssetHandle[] => {
+    const localMaterials: AssetHandle[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const handle = id === undefined ? undefined : publishedMaterialHandles.get(id);
+      if (handle !== undefined) localMaterials.push(handle);
+    }
+    if (localMaterials.length === 0) {
+      const fallback = ensureFallbackMaterial();
+      if (fallback !== undefined) localMaterials.push(fallback);
+    }
+    return localMaterials;
+  };
+
+  const rebindMirroredEntitiesForMaterials = (changedMatIds: ReadonlySet<number>): void => {
+    if (changedMatIds.size === 0) return;
+    for (const record of mirroredEntities.values()) {
+      const ids = record.publishedMaterialIds;
+      if (record.entity === undefined || ids === undefined) continue;
+      if (!ids.some((id) => changedMatIds.has(id))) continue;
+      if (!mirrorWorld.hasComponent(record.entity, MeshRenderer)) continue;
+      const localMaterials = resolveLocalMaterialsByIds(ids);
+      if (localMaterials.length === 0) continue;
+      const existingMr = mirrorWorld.get(record.entity, MeshRenderer);
+      const prevMr = existingMr.ok ? existingMr.value : undefined;
+      mirrorWorld.set(record.entity, MeshRenderer, {
+        materials: localMaterials,
+        ...(prevMr?.renderLayers === undefined ? {} : { renderLayers: prevMr.renderLayers }),
+        ...(prevMr?.lightingChannels === undefined
+          ? {}
+          : { lightingChannels: prevMr.lightingChannels }),
+      } as never);
+    }
+  };
+
+  const rebindAliasedSourceMaterial = (
+    sourceHandle: number,
+    oldLocal: AssetHandle,
+    newLocal: AssetHandle,
+  ): void => {
+    const rebound = new Set<number>();
+    for (const matId of aliasedMaterialIds) {
+      if (publishedMaterialSourceHandles.get(matId) !== sourceHandle) continue;
+      if (publishedMaterialHandles.get(matId) !== oldLocal) continue;
+      publishedMaterialHandles.set(matId, newLocal);
+      retainMirrorHandle(newLocal);
+      releaseMirrorHandle(oldLocal);
+      rebound.add(matId);
+    }
+    rebindMirroredEntitiesForMaterials(rebound);
+  };
+
+  const propagateDedicatedSourceMaterial = (
+    sourceHandle: number,
+    local: AssetHandle,
+    sanitized: Asset,
+    skipMaterialIds?: ReadonlySet<number>,
+  ): void => {
+    const dedicated = dedicatedMaterialsBySource.get(sourceHandle);
+    if (dedicated === undefined) return;
+    for (const matId of dedicated) {
+      if (skipMaterialIds?.has(matId) === true) continue;
+      const localMat = publishedMaterialHandles.get(matId);
+      if (localMat === undefined || localMat === local) continue;
+      const matValues = (sanitized as { readonly values?: Record<string, unknown> }).values;
+      const payload =
+        unmappedEmissiveMaterialIds.has(matId) && matValues !== undefined
+          ? ({ ...sanitized, values: { ...matValues, emissive: [0, 0, 0] } } as unknown as Asset)
+          : sanitized;
+      assets.replace(localMat as never, payload as never);
+    }
+  };
+
+  const upsertSourceAsset = (
+    sourceHandle: number,
+    rawValue: Asset,
+    skipMaterialIds?: ReadonlySet<number>,
+  ): void => {
     const value = remapPublishedMaterialHandles(rawValue, sourceAssetHandles);
+    const kind = (value as { readonly kind?: string }).kind;
+    const sanitized = sanitizePublishedAssetForMirror(value);
     gpuHit?.invalidateMesh(sourceHandle);
     const existingLocal = sourceAssetHandles.get(sourceHandle);
     let local: AssetHandle | undefined;
     if (existingLocal !== undefined) {
-      const replaced = assets.replace(
-        existingLocal,
-        sanitizePublishedAssetForMirror(value) as never,
-      );
+      const replaced = assets.replace(existingLocal, sanitized as never);
       if (replaced.ok) local = existingLocal;
       else releaseSourceAsset(sourceHandle);
     }
     if (local === undefined) {
-      local = registerPublishedAsset(assets, value);
-      if (local !== undefined) sourceAssetHandles.set(sourceHandle, local);
+      const created = assets.create(sanitized as never);
+      local = created.ok ? created.value : undefined;
+      if (local !== undefined) {
+        sourceAssetHandles.set(sourceHandle, local);
+        retainMirrorHandle(local);
+      }
     }
     sourceAssetValues.set(sourceHandle, value);
-    let aabb: Float32Array | undefined;
-    if ((value as { readonly kind?: string }).kind === 'mesh') {
-      aabb = computeLocalAabbFromMesh(value as MeshAsset);
-      if (aabb !== undefined) sourceAssetAabbs.set(sourceHandle, aabb);
-      else sourceAssetAabbs.delete(sourceHandle);
-    }
-    if (local !== undefined) {
-      for (const record of mirroredEntities.values()) {
-        if (record.meshSourceHandle !== sourceHandle) continue;
-        if (aabb !== undefined) record.localAabb = aabb;
-        if (record.entity !== undefined && mirrorWorld.hasComponent(record.entity, MeshFilter)) {
-          mirrorWorld.set(record.entity, MeshFilter, { assetHandle: local } as never);
-        }
+    if (kind === 'mesh') {
+      syncMirroredMeshBindings(sourceHandle, value as MeshAsset, local);
+    } else if (local !== undefined && kind === 'material') {
+      if (existingLocal !== undefined && existingLocal !== local) {
+        rebindAliasedSourceMaterial(sourceHandle, existingLocal, local);
       }
+      propagateDedicatedSourceMaterial(sourceHandle, local, sanitized, skipMaterialIds);
     }
   };
 
@@ -641,42 +709,185 @@ export function createKernelPublishedRendererAdapter(
       : undefined;
   };
 
-  const syncPacketMaterials = (packet: RenderPublication): void => {
-    for (const retiredMat of packet.retiredMaterials) {
-      const local = publishedMaterialHandles.get(retiredMat);
-      if (local !== undefined) {
-        assets.release(local);
-        publishedMaterialHandles.delete(retiredMat);
-      }
-    }
-    for (const mat of packet.materials) {
-      const asset = materialSnapshotToAsset(mat.value, resolveLocalTexture);
-      if (asset === undefined) continue;
-      const prev = publishedMaterialHandles.get(mat.id);
-      if (prev !== undefined) {
-        if (assets.replace(prev as never, asset as never).ok) continue;
-        assets.release(prev);
-      }
-      const local = registerPublishedAsset(assets, asset);
-      if (local !== undefined) publishedMaterialHandles.set(mat.id, local);
+  const syncUnmappedEmissiveFlag = (matId: number, snapshot: unknown): void => {
+    if (
+      typeof snapshot === 'object' &&
+      snapshot !== null &&
+      hasUnmappedEmissiveTexture(snapshot as Record<string, unknown>, resolveLocalTexture)
+    ) {
+      unmappedEmissiveMaterialIds.add(matId);
+    } else {
+      unmappedEmissiveMaterialIds.delete(matId);
     }
   };
 
-  const syncPacketSourceRows = (packet: RenderPublication): void => {
+  const tryAliasPublishedMaterial = (
+    matId: number,
+    snapshot: unknown,
+    prev: AssetHandle | undefined,
+    prevSrc: number | undefined,
+    reboundMaterialIds: Set<number>,
+  ): boolean => {
+    if (typeof snapshot !== 'object' || snapshot === null) return false;
+    const s = snapshot as unknown as Record<string, unknown>;
+    const sourceHandle = typeof s.materialHandle === 'number' ? s.materialHandle : undefined;
+    if (sourceHandle === undefined) return false;
+    const sourceLocal = sourceAssetHandles.get(sourceHandle);
+    const sourceAsset = sourceAssetValues.get(sourceHandle);
+    if (
+      sourceLocal === undefined ||
+      sourceAsset === undefined ||
+      sourceAsset.kind !== 'material' ||
+      hasUnmappedEmissiveTexture(s, resolveLocalTexture)
+    ) {
+      return false;
+    }
+    if (prev === sourceLocal) {
+      aliasedMaterialIds.add(matId);
+      unmappedEmissiveMaterialIds.delete(matId);
+      if (prevSrc !== sourceHandle) {
+        untrackDedicatedMaterial(prevSrc, matId);
+        publishedMaterialSourceHandles.set(matId, sourceHandle);
+      }
+      return true;
+    }
+    untrackDedicatedMaterial(prevSrc, matId);
+    publishedMaterialHandles.set(matId, sourceLocal);
+    publishedMaterialSourceHandles.set(matId, sourceHandle);
+    aliasedMaterialIds.add(matId);
+    unmappedEmissiveMaterialIds.delete(matId);
+    retainMirrorHandle(sourceLocal);
+    if (prev !== undefined) {
+      releaseMirrorHandle(prev);
+      reboundMaterialIds.add(matId);
+    }
+    return true;
+  };
+
+  const syncSinglePublishedMaterial = (
+    mat: RenderPublication['materials'][number],
+    reboundMaterialIds: Set<number>,
+  ): void => {
+    const prev = publishedMaterialHandles.get(mat.id);
+    const prevSrc = publishedMaterialSourceHandles.get(mat.id);
+    // Fast path: alias the resident mirror source material handle directly so material
+    // patches perform a single `assets.replace()` instead of 2-3 redundant deep clones.
+    if (tryAliasPublishedMaterial(mat.id, mat.value, prev, prevSrc, reboundMaterialIds)) return;
+    const resolved = resolvePublishedMaterialAsset(
+      mat.value,
+      sourceAssetValues,
+      resolveLocalTexture,
+    );
+    if (resolved === undefined) return;
+    syncUnmappedEmissiveFlag(mat.id, mat.value);
+    if (prevSrc !== resolved.sourceHandle) {
+      untrackDedicatedMaterial(prevSrc, mat.id);
+    }
+    if (resolved.sourceHandle !== undefined) {
+      publishedMaterialSourceHandles.set(mat.id, resolved.sourceHandle);
+    } else {
+      publishedMaterialSourceHandles.delete(mat.id);
+    }
+    if (prev !== undefined) {
+      if (
+        !aliasedMaterialIds.has(mat.id) &&
+        assets.replace(prev as never, resolved.asset as never).ok
+      ) {
+        if (resolved.sourceHandle !== undefined) {
+          trackDedicatedMaterial(resolved.sourceHandle, mat.id);
+        }
+        return;
+      }
+      aliasedMaterialIds.delete(mat.id);
+      publishedMaterialHandles.delete(mat.id);
+      releaseMirrorHandle(prev);
+    }
+    const local = registerPublishedAsset(assets, resolved.asset);
+    if (local !== undefined) {
+      aliasedMaterialIds.delete(mat.id);
+      publishedMaterialHandles.set(mat.id, local);
+      retainMirrorHandle(local);
+      if (resolved.sourceHandle !== undefined) {
+        trackDedicatedMaterial(resolved.sourceHandle, mat.id);
+      }
+    }
+    if (prev !== undefined && prev !== local) {
+      reboundMaterialIds.add(mat.id);
+    }
+  };
+
+  const syncPacketMaterials = (packet: RenderPublication): void => {
+    for (const retiredMat of packet.retiredMaterials) {
+      const local = publishedMaterialHandles.get(retiredMat);
+      const prevSrc = publishedMaterialSourceHandles.get(retiredMat);
+      untrackDedicatedMaterial(prevSrc, retiredMat);
+      publishedMaterialSourceHandles.delete(retiredMat);
+      aliasedMaterialIds.delete(retiredMat);
+      unmappedEmissiveMaterialIds.delete(retiredMat);
+      if (local !== undefined) {
+        publishedMaterialHandles.delete(retiredMat);
+        releaseMirrorHandle(local);
+      }
+    }
+    if (packet.materials.length === 0) return;
+    const reboundMaterialIds = new Set<number>();
+    for (const mat of packet.materials) {
+      syncSinglePublishedMaterial(mat, reboundMaterialIds);
+    }
+    rebindMirroredEntitiesForMaterials(reboundMaterialIds);
+  };
+
+  const registerPublishedTemplateModules = (row: RenderPublication['assets'][number]): void => {
+    const projectModules = row.materialProjection?.sourceTemplate?.sources?.project;
+    if (projectModules !== undefined) {
+      assets.shaderRegistry.registerProjectSourceModules(projectModules);
+    }
+  };
+
+  const applyPacketAssetPatches = (
+    packet: RenderPublication,
+    skipMaterialIds: ReadonlySet<number> | undefined,
+  ): void => {
+    const patches = packet.assetPatches;
+    if (patches === undefined || patches.length === 0) return;
+    const dirtyPatchedHandles = new Map<number, Asset>();
+    for (const patch of patches) {
+      const current = dirtyPatchedHandles.get(patch.handle) ?? sourceAssetValues.get(patch.handle);
+      if (current === undefined) continue;
+      try {
+        const prepared = prepareAssetPatch(current, patch, true);
+        prepared.commit();
+        dirtyPatchedHandles.set(patch.handle, prepared.value);
+      } catch {
+        // Malformed incremental patch falls back to the last accepted asset snapshot.
+      }
+    }
+    for (const [handle, value] of dirtyPatchedHandles) {
+      upsertSourceAsset(handle, value, skipMaterialIds);
+    }
+  };
+
+  const syncPacketSourceRows = (
+    packet: RenderPublication,
+    skipMaterialIds: ReadonlySet<number> | undefined,
+  ): void => {
     const deferredMaterials: { readonly handle: number; readonly value: Asset }[] = [];
     for (const row of packet.assets) {
+      registerPublishedTemplateModules(row);
       if (typeof row.guid === 'string' && row.guid.length > 0) {
         guidToSourceHandle.set(row.guid.toLowerCase(), row.handle);
       }
       if ((row.value as { readonly kind?: string }).kind === 'material') {
         deferredMaterials.push({ handle: row.handle, value: row.value });
       } else {
-        upsertSourceAsset(row.handle, row.value);
+        upsertSourceAsset(row.handle, row.value, skipMaterialIds);
       }
     }
     for (const prepared of packet.preparedAssets ?? []) {
       const record = preparedMeshes.get(`${prepared.handle}:${prepared.revision}`);
-      if (record !== undefined && !record.released) upsertSourceAsset(prepared.handle, record.mesh);
+      if (record !== undefined && !record.released) {
+        upsertSourceAsset(prepared.handle, record.mesh, skipMaterialIds);
+      }
     }
     for (const versionRow of packet.assetVersions ?? []) {
       if (
@@ -689,36 +900,25 @@ export function createKernelPublishedRendererAdapter(
       if ((versionRow.value as { readonly kind?: string }).kind === 'material') {
         deferredMaterials.push({ handle: versionRow.handle, value: versionRow.value });
       } else {
-        upsertSourceAsset(versionRow.handle, versionRow.value);
+        upsertSourceAsset(versionRow.handle, versionRow.value, skipMaterialIds);
       }
     }
-    for (const row of deferredMaterials) upsertSourceAsset(row.handle, row.value);
+    for (const row of deferredMaterials) {
+      upsertSourceAsset(row.handle, row.value, skipMaterialIds);
+    }
+    applyPacketAssetPatches(packet, skipMaterialIds);
   };
 
   const syncPacketAssets = (packet: RenderPublication): void => {
     if (packet.programs.length > 0) installPublicationPrograms(assets, packet.programs);
     for (const retired of packet.retiredAssets) releaseSourceAsset(retired);
-    syncPacketSourceRows(packet);
+    let packetMaterialIds: Set<number> | undefined;
+    if (packet.materials.length > 0 && dedicatedMaterialsBySource.size > 0) {
+      packetMaterialIds = new Set<number>();
+      for (const mat of packet.materials) packetMaterialIds.add(mat.id);
+    }
+    syncPacketSourceRows(packet, packetMaterialIds);
     syncPacketMaterials(packet);
-  };
-
-  const resolvePublishedMaterials = (
-    snapshot: RenderPublication['templates'][number]['snapshot'],
-  ): AssetHandle[] => {
-    const localMaterials: AssetHandle[] = [];
-    for (const id of snapshot.materials) {
-      const localMat = publishedMaterialHandles.get(id);
-      if (localMat !== undefined) localMaterials.push(localMat);
-    }
-    if (localMaterials.length === 0 && typeof snapshot.material === 'number') {
-      const primary = publishedMaterialHandles.get(snapshot.material);
-      if (primary !== undefined) localMaterials.push(primary);
-    }
-    if (localMaterials.length === 0) {
-      const fallback = ensureFallbackMaterial();
-      if (fallback !== undefined) localMaterials.push(fallback);
-    }
-    return localMaterials;
   };
 
   const resolvePublishedMesh = (meshSourceHandle: number | undefined): AssetHandle | undefined => {
@@ -733,27 +933,86 @@ export function createKernelPublishedRendererAdapter(
     return undefined;
   };
 
+  const ensureMirroredJoint = (sourceJointKey: number): EntityHandle | undefined => {
+    const existing = mirroredJoints.get(sourceJointKey);
+    if (existing !== undefined) return existing.entity;
+    const spawned = mirrorWorld.spawn(
+      { component: Transform, data: {} as never },
+      {
+        component: GlobalTransform,
+        data: { world: IDENTITY_MAT4, presentation: IDENTITY_MAT4 } as never,
+      },
+    );
+    if (!spawned.ok) return undefined;
+    mirroredJoints.set(sourceJointKey, {
+      entity: spawned.value,
+      worldMatrix: new Float32Array(IDENTITY_MAT4),
+    });
+    return spawned.value;
+  };
+
+  const resolveSkinBinding: SkinBindingResolver = (binding) => {
+    let localSkeleton = sourceAssetHandles.get(binding.skeleton);
+    if (localSkeleton === undefined) {
+      const staged = levelAssetsByHandle.get(binding.skeleton);
+      if (staged !== undefined) {
+        upsertSourceAsset(binding.skeleton, staged);
+        localSkeleton = sourceAssetHandles.get(binding.skeleton);
+      }
+    }
+    if (localSkeleton === undefined || binding.joints.length === 0) return undefined;
+    const joints: EntityHandle[] = [];
+    for (let i = 0; i < binding.joints.length; i++) {
+      const jointKey = binding.joints[i];
+      if (jointKey === undefined) return undefined;
+      const jointEntity = ensureMirroredJoint(jointKey);
+      if (jointEntity === undefined) return undefined;
+      joints.push(jointEntity);
+    }
+    return {
+      skeleton: localSkeleton,
+      joints,
+      affinePoint: binding.affinePoint === true,
+    };
+  };
+
   const syncEntityRow = (
     entityKey: number,
     template: RenderPublication['templates'][number],
   ): boolean => {
     const meshSourceHandle = template.snapshot.assetHandle;
     const localMesh = resolvePublishedMesh(meshSourceHandle);
-    const localMaterials = resolvePublishedMaterials(template.snapshot);
+    const publishedMaterialIds = extractPublishedEntityMaterialIds(template.snapshot);
+    const localMaterials = resolvePublishedEntityMaterials(
+      template.snapshot,
+      publishedMaterialHandles,
+      ensureFallbackMaterial,
+    );
     const existing = mirroredEntities.get(entityKey);
     const localAabb =
       template.snapshot.localAabb ??
       (meshSourceHandle === undefined ? undefined : sourceAssetAabbs.get(meshSourceHandle));
     if (existing !== undefined) {
       existing.meshSourceHandle = meshSourceHandle;
+      existing.publishedMaterialIds = publishedMaterialIds;
       if (localAabb !== undefined) existing.localAabb = localAabb;
       if (existing.entity !== undefined && mirrorWorld.hasComponent(existing.entity, Transform)) {
         if (localMesh !== undefined) {
           mirrorWorld.set(existing.entity, MeshFilter, { assetHandle: localMesh } as never);
         }
         if (localMaterials.length > 0) {
-          mirrorWorld.set(existing.entity, MeshRenderer, { materials: localMaterials } as never);
+          mirrorWorld.set(
+            existing.entity,
+            MeshRenderer,
+            buildPublishedMeshRendererData(template.snapshot, localMaterials) as never,
+          );
         }
+        syncPublishedEntityAuxComponents(
+          mirrorWorld,
+          existing.entity,
+          template.snapshot,
+          resolveSkinBinding,
+        );
         return false;
       }
     }
@@ -768,14 +1027,18 @@ export function createKernelPublishedRendererAdapter(
       }
       return false;
     }
+    const worldMatrix = existing?.worldMatrix ?? new Float32Array(IDENTITY_MAT4);
     const spawned = mirrorWorld.spawn(
-      { component: Transform, data: {} as never },
+      { component: Transform, data: decomposeWorldMat4(worldMatrix) as never },
       {
         component: GlobalTransform,
-        data: { world: IDENTITY_MAT4, presentation: IDENTITY_MAT4 } as never,
+        data: { world: worldMatrix, presentation: worldMatrix } as never,
       },
       { component: MeshFilter, data: { assetHandle: localMesh } as never },
-      { component: MeshRenderer, data: { materials: localMaterials } as never },
+      {
+        component: MeshRenderer,
+        data: buildPublishedMeshRendererData(template.snapshot, localMaterials) as never,
+      },
       {
         component: Visibility,
         data: {
@@ -787,63 +1050,92 @@ export function createKernelPublishedRendererAdapter(
       },
     );
     if (!spawned.ok) return false;
+    syncPublishedEntityAuxComponents(
+      mirrorWorld,
+      spawned.value,
+      template.snapshot,
+      resolveSkinBinding,
+    );
     mirroredEntities.set(entityKey, {
       entity: spawned.value,
       meshSourceHandle,
+      publishedMaterialIds,
       localAabb,
-      worldMatrix: existing?.worldMatrix ?? new Float32Array(IDENTITY_MAT4),
+      worldMatrix,
     });
     return true;
   };
 
-  const applyPublishedEntityTransform = (record: MirroredEntity, slice: Float32Array): void => {
-    record.worldMatrix.set(slice);
-    if (record.entity === undefined) return;
-    if (mirrorWorld.hasComponent(record.entity, Transform)) {
-      mirrorWorld.set(record.entity, Transform, decomposeWorldMat4(record.worldMatrix) as never);
+  const applyEntityWorldMatrix = (
+    entity: EntityHandle | undefined,
+    worldMatrix: Float32Array,
+    slice: Float32Array,
+  ): void => {
+    worldMatrix.set(slice);
+    if (entity === undefined) return;
+    if (mirrorWorld.hasComponent(entity, Transform)) {
+      mirrorWorld.set(entity, Transform, decomposeWorldMat4(worldMatrix) as never);
     }
-    if (mirrorWorld.hasComponent(record.entity, GlobalTransform)) {
-      mirrorWorld.set(record.entity, GlobalTransform, {
-        world: record.worldMatrix,
-        presentation: record.worldMatrix,
+    if (mirrorWorld.hasComponent(entity, GlobalTransform)) {
+      mirrorWorld.set(entity, GlobalTransform, {
+        world: worldMatrix,
+        presentation: worldMatrix,
       } as never);
     }
   };
 
-  const syncPacketScene = (packet: RenderPublication): void => {
-    if (packet.baseline) {
-      for (const record of mirroredEntities.values()) {
-        if (record.entity !== undefined) mirrorWorld.despawn(record.entity);
-      }
-      mirroredEntities.clear();
+  const clearMirroredScene = (): void => {
+    for (const record of mirroredEntities.values()) {
+      if (record.entity !== undefined) mirrorWorld.despawn(record.entity);
     }
+    mirroredEntities.clear();
+    for (const joint of mirroredJoints.values()) {
+      mirrorWorld.despawn(joint.entity);
+    }
+    mirroredJoints.clear();
+  };
+
+  const applyPublishedSceneTransforms = (packet: RenderPublication): void => {
+    for (let i = 0; i < packet.transformEntities.length; i++) {
+      const entityKey = packet.transformEntities[i];
+      if (entityKey === undefined) continue;
+      const slice = packet.transforms.subarray(i * 16, i * 16 + 16);
+      const record = mirroredEntities.get(entityKey);
+      if (record !== undefined) applyEntityWorldMatrix(record.entity, record.worldMatrix, slice);
+      const joint = mirroredJoints.get(entityKey);
+      if (joint !== undefined) applyEntityWorldMatrix(joint.entity, joint.worldMatrix, slice);
+    }
+  };
+
+  const syncPacketScene = (packet: RenderPublication): void => {
+    if (packet.baseline) clearMirroredScene();
     for (let i = 0; i < packet.removed.length; i++) {
       const key = packet.removed[i];
-      if (key === undefined) continue;
-      const existing = mirroredEntities.get(key);
+      const existing = key === undefined ? undefined : mirroredEntities.get(key);
       if (existing !== undefined) {
         if (existing.entity !== undefined) mirrorWorld.despawn(existing.entity);
-        mirroredEntities.delete(key);
+        mirroredEntities.delete(key as number);
+      }
+    }
+    for (let i = 0; i < packet.retiredJoints.length; i++) {
+      const jointKey = packet.retiredJoints[i];
+      const joint = jointKey === undefined ? undefined : mirroredJoints.get(jointKey);
+      if (joint !== undefined) {
+        mirrorWorld.despawn(joint.entity);
+        mirroredJoints.delete(jointKey as number);
       }
     }
     let spawnedAny = false;
     for (let i = 0; i + 1 < packet.upserts.length; i += 2) {
       const entityKey = packet.upserts[i];
       const tplIndex = packet.upserts[i + 1];
-      if (entityKey === undefined || tplIndex === undefined) continue;
-      const tpl = packet.templates[tplIndex];
-      if (tpl !== undefined && syncEntityRow(entityKey, tpl)) spawnedAny = true;
+      const tpl = tplIndex === undefined ? undefined : packet.templates[tplIndex];
+      if (entityKey !== undefined && tpl !== undefined && syncEntityRow(entityKey, tpl)) {
+        spawnedAny = true;
+      }
     }
-    if (spawnedAny) {
-      propagateTransforms(mirrorWorld);
-    }
-    for (let i = 0; i < packet.transformEntities.length; i++) {
-      const entityKey = packet.transformEntities[i];
-      if (entityKey === undefined) continue;
-      const record = mirroredEntities.get(entityKey);
-      if (record === undefined) continue;
-      applyPublishedEntityTransform(record, packet.transforms.subarray(i * 16, i * 16 + 16));
-    }
+    if (spawnedAny) propagateTransforms(mirrorWorld);
+    applyPublishedSceneTransforms(packet);
     if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
       setLightFunctionAtlasSettings(mirrorWorld, packet.metadata.lightFunctionAtlasSettings);
     }
@@ -906,7 +1198,10 @@ export function createKernelPublishedRendererAdapter(
     );
     const drawn = baseRenderer.draw({
       source: mirrorLease,
-      sampleTimeSeconds: packet.sampleTimeSeconds,
+      sampleTimeSeconds:
+        typeof packet.time?.elapsed === 'number' && Number.isFinite(packet.time.elapsed)
+          ? packet.time.elapsed
+          : packet.sampleTimeSeconds,
       ...(packet.temporalReset ? { temporalReset: true } : {}),
     });
     if (drawn.ok) {
@@ -1017,7 +1312,10 @@ export function createKernelPublishedRendererAdapter(
             }
             const localMesh = registerPublishedAsset(assets, assetRes.value);
             if (localMesh === undefined) continue;
-            const matAsset = materialSnapshotToAsset(row.materials[0]?.snapshot);
+            const matAsset = resolvePublishedMaterialAsset(
+              row.materials[0]?.snapshot,
+              sourceAssetValues,
+            )?.asset;
             const localMat =
               matAsset === undefined
                 ? ensureFallbackMaterial()
@@ -1254,8 +1552,15 @@ export function createKernelPublishedRendererAdapter(
             for (const sourceHandle of [...sourceAssetHandles.keys()]) {
               releaseSourceAsset(sourceHandle);
             }
-            for (const localMat of publishedMaterialHandles.values()) assets.release(localMat);
+            for (const localMat of publishedMaterialHandles.values()) {
+              releaseMirrorHandle(localMat);
+            }
             publishedMaterialHandles.clear();
+            publishedMaterialSourceHandles.clear();
+            aliasedMaterialIds.clear();
+            unmappedEmissiveMaterialIds.clear();
+            dedicatedMaterialsBySource.clear();
+            mirrorHandleRefCounts.clear();
             if (fallbackMaterialHandle !== undefined) {
               assets.release(fallbackMaterialHandle);
               fallbackMaterialHandle = undefined;
@@ -1268,6 +1573,7 @@ export function createKernelPublishedRendererAdapter(
             levelAssetsByHandle.clear();
             stagedEntityBounds.clear();
             mirroredEntities.clear();
+            mirroredJoints.clear();
           }
           return target.dispose();
         };

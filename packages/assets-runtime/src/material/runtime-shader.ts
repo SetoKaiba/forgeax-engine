@@ -553,6 +553,7 @@ export function bindMaterialTemplateProjection(
   if (materialTemplateResolvers.has(projection)) return;
   const template = projection.sourceTemplate;
   if (template === undefined) return;
+  shaderRegistry.registerProjectSourceModules(template.sources.project);
   const { guid, resolved: material } = template.publication;
   const { passes, specializationKey: identity } = projection;
   let prepared = initial;

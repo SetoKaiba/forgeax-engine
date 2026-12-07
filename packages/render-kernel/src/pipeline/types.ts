@@ -225,6 +225,8 @@ export interface KernelStandardSkylightInput {
   readonly intensity?: number | undefined;
   /** Optional world-space normalized sky hemisphere axis direction (defaults to [0, 1, 0]). */
   readonly direction?: readonly [number, number, number] | undefined;
+  /** Optional additive linear RGB diffuse irradiance (applied with 1/pi before AO, no specular). */
+  readonly ambientIrradiance?: readonly [number, number, number] | undefined;
 }
 
 export interface KernelStandardFogInput {
@@ -235,6 +237,10 @@ export interface KernelStandardFogInput {
   readonly near?: number | undefined;
   readonly far?: number | undefined;
   readonly maxOpacity?: number | undefined;
+  /** Scale of fog opacity on background sky pixels under an Atmosphere, in [0, 1]. */
+  readonly skyOpacity?: number | undefined;
+  /** Analytic directional sun forward-scatter intensity added to fog source color. */
+  readonly sunScatter?: number | undefined;
 }
 
 export interface KernelStandardSkyboxInput {
@@ -249,6 +255,7 @@ export interface KernelStandardBloomInput {
   readonly threshold?: number | undefined;
   readonly intensity?: number | undefined;
   readonly radius?: number | undefined;
+  readonly smoothWidth?: number | undefined;
 }
 
 export interface KernelStandardAoInput {

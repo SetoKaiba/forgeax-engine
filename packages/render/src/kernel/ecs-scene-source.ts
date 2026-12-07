@@ -435,6 +435,7 @@ export class EcsSceneSource {
 
     this.activeVisibility = resolveVisibility(world);
     this.activeExcludedEntities = options?.excludedEntities;
+    this.assetSync.setFrameElapsedSeconds(options?.elapsedSeconds);
     const newlySkinned = this.skinSync.sync(world, this.source);
     const morphChanged = this.autoSyncAssets
       ? this.morphSync.sync(world, this.assetSync)

@@ -106,8 +106,10 @@ export function publishedEnvironmentSignature(
   const sky = metadata.skylight;
   if (sky !== undefined) {
     const eq = resolveMappedEquirect(sky.equirectHandle, sourceAssetHandles) ?? 0;
+    const gc = sky.groundColor?.join(',') ?? '';
+    const amb = sky.ambientIrradiance?.join(',') ?? '';
     parts.push(
-      `sky:${sky.color[0]},${sky.color[1]},${sky.color[2]}:${sky.intensity}:${Number(eq)}`,
+      `sky:${sky.color[0]},${sky.color[1]},${sky.color[2]}:${gc}:${amb}:${sky.intensity}:${Number(eq)}`,
     );
   }
   const env = metadata.environment;
@@ -128,30 +130,58 @@ export function publishedEnvironmentSignature(
   return parts.join('|');
 }
 
-export function spawnPublishedEnvironmentEntities(
+function spawnPublishedSkylight(
   world: World,
-  metadata: RenderPublicationMetadata,
+  sky: NonNullable<RenderPublicationMetadata['skylight']>,
   sourceAssetHandles: ReadonlyMap<number, AssetHandle>,
   out: EntityHandle[],
 ): void {
-  const sky = metadata.skylight;
-  if (sky !== undefined) {
-    const equirect = resolveMappedEquirect(sky.equirectHandle, sourceAssetHandles);
-    const spawned = world.spawn({
-      component: Skylight,
-      data: {
-        color: [sky.color[0] ?? 1, sky.color[1] ?? 1, sky.color[2] ?? 1],
-        intensity: sky.intensity,
-        ...(equirect === undefined ? {} : { equirect }),
-        ...(sky.rotation === undefined ? {} : { rotation: [...sky.rotation] }),
-      } as never,
-    });
-    if (spawned.ok) out.push(spawned.value);
-  }
-  const envSrc = metadata.environment?.source;
-  if (envSrc?.kind === 'atmosphere') {
-    const a = envSrc.atmosphere;
-    const spawned = world.spawn({
+  const equirect = resolveMappedEquirect(sky.equirectHandle, sourceAssetHandles);
+  const spawned = world.spawn({
+    component: Skylight,
+    data: {
+      color: [sky.color[0] ?? 1, sky.color[1] ?? 1, sky.color[2] ?? 1],
+      intensity: sky.intensity,
+      ...(sky.groundColor === undefined
+        ? {}
+        : {
+            groundColor: [
+              sky.groundColor[0] ?? 0,
+              sky.groundColor[1] ?? 0,
+              sky.groundColor[2] ?? 0,
+            ],
+          }),
+      ...(sky.ambientIrradiance === undefined
+        ? {}
+        : {
+            ambientIrradiance: [
+              sky.ambientIrradiance[0] ?? 0,
+              sky.ambientIrradiance[1] ?? 0,
+              sky.ambientIrradiance[2] ?? 0,
+            ],
+          }),
+      ...(equirect === undefined ? {} : { equirect }),
+      ...(sky.rotation === undefined ? {} : { rotation: [...sky.rotation] }),
+    } as never,
+  });
+  if (spawned.ok) out.push(spawned.value);
+}
+
+function spawnPublishedAtmosphere(
+  world: World,
+  envSrc: Extract<
+    NonNullable<RenderPublicationMetadata['environment']>['source'],
+    { readonly kind: 'atmosphere' }
+  >,
+  out: EntityHandle[],
+): void {
+  const a = envSrc.atmosphere;
+  const spawned = world.spawn(
+    {
+      component: Transform,
+      data: { pos: [...a.groundOrigin] } as never,
+    },
+    {
       component: Atmosphere,
       data: {
         backgroundOnly: a.backgroundOnly,
@@ -168,12 +198,55 @@ export function spawnPublishedEnvironmentEntities(
         absorptionHalfWidth: a.absorptionHalfWidth,
         groundAlbedo: [...a.groundAlbedo],
         multipleScattering: a.multipleScattering,
+        ...(typeof a.transmittanceMinLightElevationDegrees === 'number'
+          ? { transmittanceMinLightElevationDegrees: a.transmittanceMinLightElevationDegrees }
+          : {}),
         sunAngularRadius: a.sunAngularRadius,
         aerialPerspectiveStart: a.aerialPerspectiveStart,
         aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale,
       } as never,
-    });
-    if (spawned.ok) out.push(spawned.value);
+    },
+  );
+  if (spawned.ok) out.push(spawned.value);
+}
+
+function spawnPublishedFog(
+  world: World,
+  fog: NonNullable<RenderPublicationMetadata['fog']>,
+  out: EntityHandle[],
+): void {
+  if (fog.mode === undefined) return;
+  const modeValue = FogModeValue[fog.mode];
+  if (modeValue === undefined) return;
+  const spawned = world.spawn({
+    component: Fog,
+    data: {
+      color: [fog.color[0] ?? 0, fog.color[1] ?? 0, fog.color[2] ?? 0],
+      density: fog.density,
+      heightFalloff: fog.heightFalloff,
+      maxOpacity: fog.maxOpacity,
+      mode: modeValue,
+      near: fog.near,
+      far: fog.far,
+      skyOpacity: fog.skyOpacity,
+      ...(typeof fog.sunScatter === 'number' ? { sunScatter: fog.sunScatter } : {}),
+    } as never,
+  });
+  if (spawned.ok) out.push(spawned.value);
+}
+
+export function spawnPublishedEnvironmentEntities(
+  world: World,
+  metadata: RenderPublicationMetadata,
+  sourceAssetHandles: ReadonlyMap<number, AssetHandle>,
+  out: EntityHandle[],
+): void {
+  if (metadata.skylight !== undefined) {
+    spawnPublishedSkylight(world, metadata.skylight, sourceAssetHandles, out);
+  }
+  const envSrc = metadata.environment?.source;
+  if (envSrc?.kind === 'atmosphere') {
+    spawnPublishedAtmosphere(world, envSrc, out);
   }
   const sb = metadata.skybox;
   if (sb !== undefined) {
@@ -181,34 +254,13 @@ export function spawnPublishedEnvironmentEntities(
     if (equirect !== undefined) {
       const spawned = world.spawn({
         component: SkyboxBackground,
-        data: {
-          equirect,
-          mode: sb.mode,
-          rotation: [...sb.rotation],
-        } as never,
+        data: { equirect, mode: sb.mode, rotation: [...sb.rotation] } as never,
       });
       if (spawned.ok) out.push(spawned.value);
     }
   }
-  const fog = metadata.fog;
-  if (fog !== undefined && fog.mode !== undefined) {
-    const modeValue = FogModeValue[fog.mode];
-    if (modeValue !== undefined) {
-      const spawned = world.spawn({
-        component: Fog,
-        data: {
-          color: [fog.color[0] ?? 0, fog.color[1] ?? 0, fog.color[2] ?? 0],
-          density: fog.density,
-          heightFalloff: fog.heightFalloff,
-          maxOpacity: fog.maxOpacity,
-          mode: modeValue,
-          near: fog.near,
-          far: fog.far,
-          skyOpacity: fog.skyOpacity,
-        } as never,
-      });
-      if (spawned.ok) out.push(spawned.value);
-    }
+  if (metadata.fog !== undefined) {
+    spawnPublishedFog(world, metadata.fog, out);
   }
 }
 
@@ -290,6 +342,16 @@ export function publishedLightsSignature(
   return parts.join('|');
 }
 
+function unscalePublishedLightColor(
+  color: ArrayLike<number>,
+  intensity: number,
+): [number, number, number] {
+  if (intensity > 0) {
+    return [(color[0] ?? 1) / intensity, (color[1] ?? 1) / intensity, (color[2] ?? 1) / intensity];
+  }
+  return [color[0] ?? 1, color[1] ?? 1, color[2] ?? 1];
+}
+
 function spawnWorkerDirectionalLights(
   world: World,
   lights: RenderPublicationMetadata['lights'],
@@ -300,24 +362,29 @@ function spawnWorkerDirectionalLights(
     ...(lights.directional === undefined ? [] : [lights.directional]),
     ...(lights.additionalDirectional ?? []),
   ];
+  const csm = lights.directionalCsmConfig;
   for (const [idx, d] of dirs.entries()) {
     const lf = buildWorkerLightFnEntry(d.lightFunction, sourceAssetHandles);
+    const isPrimaryShadow = idx === 0 && csm !== undefined;
     const spawned = world.spawn(
       { component: Transform, data: {} as never },
       {
         component: DirectionalLight,
         data: {
           direction: d.direction,
-          color:
-            d.intensity > 0
-              ? [
-                  (d.color[0] ?? 1) / d.intensity,
-                  (d.color[1] ?? 1) / d.intensity,
-                  (d.color[2] ?? 1) / d.intensity,
-                ]
-              : d.color,
+          color: unscalePublishedLightColor(d.color, d.intensity),
           intensity: d.intensity,
-          castShadow: idx === 0 && lights.directionalCsmConfig !== undefined,
+          castShadow: isPrimaryShadow,
+          ...(d.lightingChannels === undefined ? {} : { lightingChannels: d.lightingChannels }),
+          ...(isPrimaryShadow
+            ? {
+                cascadeCount: csm.cascadeCount,
+                mapSize: csm.mapSize,
+                shadowDistance: csm.shadowDistance,
+                ...(typeof lights.normalBias === 'number' ? { normalBias: lights.normalBias } : {}),
+                ...(typeof csm.shadowFilter === 'number' ? { shadowFilter: csm.shadowFilter } : {}),
+              }
+            : {}),
         } as never,
       },
       ...(lf === undefined ? [] : [lf]),
@@ -341,10 +408,11 @@ function spawnWorkerPointLights(
       {
         component: PointLight,
         data: {
-          color: pt.color,
+          color: unscalePublishedLightColor(pt.color, pt.intensity),
           intensity: pt.intensity,
           range,
           decay: pt.decay ?? 2,
+          ...(pt.lightingChannels === undefined ? {} : { lightingChannels: pt.lightingChannels }),
           ...(ies === undefined ? {} : { iesProfile: ies }),
         } as never,
       },
@@ -374,12 +442,13 @@ function spawnWorkerSpotLights(
         component: SpotLight,
         data: {
           direction: sp.direction,
-          color: sp.color,
+          color: unscalePublishedLightColor(sp.color, sp.intensity),
           intensity: sp.intensity,
           range,
           decay: sp.decay ?? 2,
           innerConeDeg: Math.min(innerDeg, outerDeg),
           outerConeDeg: outerDeg,
+          ...(sp.lightingChannels === undefined ? {} : { lightingChannels: sp.lightingChannels }),
           ...(typeof sp.rollDeg === 'number' ? { rollDeg: sp.rollDeg } : {}),
           ...(ies === undefined ? {} : { iesProfile: ies }),
           ...(cookie === undefined ? {} : { cookie }),
@@ -431,11 +500,12 @@ function spawnWorkerRectLights(
       {
         component: RectAreaLight,
         data: {
-          color: rl.color,
+          color: unscalePublishedLightColor(rl.color, rl.intensity),
           intensity: rl.intensity,
           width: Math.max(1e-4, rl.halfWidth * 2),
           height: Math.max(1e-4, rl.halfHeight * 2),
           range,
+          ...(rl.lightingChannels === undefined ? {} : { lightingChannels: rl.lightingChannels }),
           ...(ies === undefined ? {} : { iesProfile: ies }),
           ...(srcTex === undefined ? {} : { sourceTexture: srcTex }),
         } as never,
@@ -462,15 +532,35 @@ export function replacePublishedLights(
   return next;
 }
 
+function isMaterialHandleParameter(
+  key: string,
+  parameters: readonly { readonly name: string; readonly type: string }[] | undefined,
+): boolean {
+  if (parameters !== undefined) {
+    for (let i = 0; i < parameters.length; i++) {
+      const p = parameters[i];
+      if (p?.name === key) {
+        return p.type.startsWith('texture') || p.type === 'sampler';
+      }
+    }
+  }
+  return (
+    key === 'texture' || key === 'sampler' || key.endsWith('Texture') || key.endsWith('Sampler')
+  );
+}
+
 export function remapPublishedMaterialHandles(
   asset: Asset,
   sourceAssetHandles: ReadonlyMap<number, AssetHandle>,
 ): Asset {
   if (asset.kind !== 'material' || asset.values === undefined) return asset;
+  const parameters = (
+    asset as { readonly parameters?: readonly { readonly name: string; readonly type: string }[] }
+  ).parameters;
   let changed = false;
   const nextValues: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(asset.values)) {
-    if (typeof v === 'number' && v > 0) {
+    if (typeof v === 'number' && v > 0 && isMaterialHandleParameter(k, parameters)) {
       const mapped = sourceAssetHandles.get(v);
       if (mapped !== undefined && mapped !== v) {
         nextValues[k] = mapped;

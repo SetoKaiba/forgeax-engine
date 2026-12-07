@@ -459,7 +459,11 @@ ${custom.fsIndirectLightingWgsl}
   } else {
     let solid_scale = sky_i;
     let solid_irr = hemi * solid_scale;
-    let solid_rad = u_view.sky_color_intensity.rgb * solid_scale;
+    let solid_r2 = roughness * roughness;
+    let solid_off_smooth = clamp(1.0 - solid_r2, 0.0, 1.0);
+    let solid_off_lerp = solid_off_smooth * (sqrt(solid_off_smooth) + solid_r2);
+    let solid_r_dir = normalize(mix(n, reflect(-v, n), solid_off_lerp));
+    let solid_rad = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(solid_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
 ${
   hasIndirectHook
     ? `    if (solid_scale > 0.0) {
@@ -487,7 +491,9 @@ ${
 }
     if (clearcoat > 0.0) {
       let f_cc_v = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_rad * (clearcoat * f_cc_v) * ao;
+      let cc_r_dir = reflect(-v, n);
+      let solid_cc = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(cc_r_dir, hemi_up) * 0.5 + 0.5) * solid_scale;
+      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_cc * (clearcoat * f_cc_v) * ao;
     }
   }
   var sheen_indirect = vec3<f32>(0.0);
@@ -1043,8 +1049,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let texel = max(textureSampleLevel(t_src, s_src, in.uv, 0.0).rgb, vec3<f32>(0.0));
   let thresh = u_bloom.params.x;
   if (thresh < 0.0) { return vec4<f32>(texel, 1.0); }
-  let lum = dot(texel, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let alpha = smoothstep(thresh, thresh + 0.01, lum);
+  let lum = min(dot(texel, vec3<f32>(0.2126, 0.7152, 0.0722)), 65504.0);
+  let sw = u_bloom.params.w;
+  var alpha = select(0.0, 1.0, lum > thresh);
+  if (sw > 0.0) {
+    alpha = smoothstep(thresh, thresh + sw, lum);
+  }
   return vec4<f32>(texel * alpha, 1.0);
 }
 `;
@@ -1082,7 +1092,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 export const WGSL_KERNEL_BLOOM_COMPOSITE = /* wgsl */ `
 struct BloomUniform {
-  // x = threshold, y = strengthScale (3 * UnrealBloom.strength), z = radius, w = unused
+  // x = threshold, y = normalized intensity, z = radius, w = smoothWidth
   params: vec4<f32>,
 };
 @group(0) @binding(0) var t_mip0: texture_2d<f32>;
@@ -1106,7 +1116,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     lerp_bloom_factor(0.6, r) * textureSampleLevel(t_mip2, s_bloom, in.uv, 0.0).rgb +
     lerp_bloom_factor(0.4, r) * textureSampleLevel(t_mip3, s_bloom, in.uv, 0.0).rgb +
     lerp_bloom_factor(0.2, r) * textureSampleLevel(t_mip4, s_bloom, in.uv, 0.0).rgb;
-  return vec4<f32>(sum * strength, 1.0);
+  // The five lerp_bloom_factor weights sum identically to 3.0 for all r; normalize to 1.0.
+  return vec4<f32>(sum * (strength * (1.0 / 3.0)), 1.0);
 }
 `;
 function kernelTonemapOutputShader(withColorLut: boolean): string {
