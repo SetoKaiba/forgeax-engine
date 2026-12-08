@@ -65,10 +65,22 @@ export interface HostAudioConsumerOptions {
   readonly maxCachedBytes?: number;
   readonly maxCachedSources?: number;
   readonly maxPendingPlays?: number;
+  /**
+   * Controls when a default-created WebAudioEngine registers document gesture unlock listeners.
+   * Defaults to `'eager'` to preserve synchronous first-gesture unlock for Worker-delayed audio.
+   */
+  readonly gestureUnlock?: 'eager' | 'on-demand';
+}
+
+function resolveHostAudioEngine(
+  engine: WebAudioEngine | undefined,
+  options: HostAudioConsumerOptions,
+): WebAudioEngine {
+  return engine ?? new WebAudioEngine({ gestureUnlock: options.gestureUnlock ?? 'eager' });
 }
 
 export function createHostAudioConsumer(
-  engine = new WebAudioEngine(),
+  engine?: WebAudioEngine,
   options: HostAudioConsumerOptions = {},
 ): HostAudioConsumer {
   const maxCachedBytes = options.maxCachedBytes ?? 64 * 1024 * 1024;
@@ -78,6 +90,7 @@ export function createHostAudioConsumer(
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new RangeError('audio cache limits must be positive safe integers');
   }
+  const hostEngine = resolveHostAudioEngine(engine, options);
   const sources = new Map<string, DecodeEntry | StreamEntry>();
   let encodedBytes = 0;
   let decodedBytes = 0;
@@ -106,8 +119,8 @@ export function createHostAudioConsumer(
     if (entry.kind === 'buffer') entry.cached = false;
     release(entry);
   };
-  engine.setStreamBudget(maxCachedBytes, cachedBytes);
-  const music = new MusicTransport(() => engine.musicOutput());
+  hostEngine.setStreamBudget(maxCachedBytes, cachedBytes);
+  const music = new MusicTransport(() => hostEngine.musicOutput());
   const pendingPlays = new Map<number, PendingPlay>();
   let lastError: { sourceKey: string; revision?: number; error: AudioError } | undefined;
   let disposed = false;
@@ -116,19 +129,19 @@ export function createHostAudioConsumer(
   const consumeBusControl = (intent: AudioIntent): boolean => {
     switch (intent.kind) {
       case 'set-bus-wet':
-        engine.setBusWet(intent.bus, intent.wet);
+        hostEngine.setBusWet(intent.bus, intent.wet);
         return true;
       case 'set-bus-low-pass':
-        engine.setBusLowPass(intent.bus, intent.owner, intent.filter);
+        hostEngine.setBusLowPass(intent.bus, intent.owner, intent.filter);
         return true;
       case 'set-bus-send-gain':
-        engine.setBusSendGain(intent.bus, intent.target, intent.gain);
+        hostEngine.setBusSendGain(intent.bus, intent.target, intent.gain);
         return true;
       case 'set-bus-volume':
-        engine.setBusVolume(intent.bus, intent.volume);
+        hostEngine.setBusVolume(intent.bus, intent.volume);
         return true;
       case 'set-bus-mute':
-        engine.setBusMute(intent.bus, intent.muted);
+        hostEngine.setBusMute(intent.bus, intent.muted);
         return true;
       default:
         return false;
@@ -136,7 +149,7 @@ export function createHostAudioConsumer(
   };
   const setGlobalPlaybackRate = (scale: number): void => {
     if (!Number.isFinite(scale) || scale <= 0) return;
-    engine.setGlobalPlaybackRate(scale);
+    hostEngine.setGlobalPlaybackRate(scale);
     music.setGlobalPlaybackRate(scale);
   };
   const patchPendingOptions = (entityId: number, patch: Partial<AudioPlayOptions>) => {
@@ -154,7 +167,7 @@ export function createHostAudioConsumer(
     const cached = prev === undefined || revision > prev.revision;
     if (
       (!prev && sources.size >= maxCachedSources) ||
-      cachedBytes() - (cached ? releasableBytes(prev) : 0) + size + engine.streamingBytes >
+      cachedBytes() - (cached ? releasableBytes(prev) : 0) + size + hostEngine.streamingBytes >
         maxCachedBytes
     )
       throw new Error(msg);
@@ -198,7 +211,7 @@ export function createHostAudioConsumer(
       current.decoding = true;
       let decoded: Promise<AudioBuffer>;
       try {
-        decoded = engine.decode(current.bytes);
+        decoded = hostEngine.decode(current.bytes);
       } catch (cause) {
         current.decoding = false;
         release(current);
@@ -208,7 +221,7 @@ export function createHostAudioConsumer(
         .then((buffer) => {
           if (disposed) throw new Error('audio consumer retired during decode');
           const size = (buffer.length ?? 0) * (buffer.numberOfChannels ?? 0) * 4;
-          if (cachedBytes() + size + engine.streamingBytes > maxCachedBytes)
+          if (cachedBytes() + size + hostEngine.streamingBytes > maxCachedBytes)
             throw new Error('decoded audio exceeds maxCachedBytes');
           current.decodedBytes = size;
           decodedBytes += size;
@@ -234,7 +247,7 @@ export function createHostAudioConsumer(
     return { entry: current, promise: current.promise };
   };
   const consumer: HostAudioConsumer = {
-    engine,
+    engine: hostEngine,
     prepareMusic(requestId, score): void {
       if (disposed) return;
       const epoch = music.beginPrepare({ kind: 'prepare', requestId, score });
@@ -350,17 +363,17 @@ export function createHostAudioConsumer(
           return;
         }
         case 'set-acoustic-routes':
-          if (engine.setAcousticRoutes(intent.entityId, intent.routes).ok)
+          if (hostEngine.setAcousticRoutes(intent.entityId, intent.routes).ok)
             patchPendingOptions(intent.entityId, {
               acousticRoutes: structuredClone(intent.routes),
             });
           return;
         case 'set-acoustic-environment':
-          engine.setAcousticEnvironment(intent.environment);
+          hostEngine.setAcousticEnvironment(intent.environment);
           return;
         case 'play': {
           pendingPlays.delete(intent.entityId);
-          engine.stop(intent.entityId);
+          hostEngine.stop(intent.entityId);
           const fail = (cause: unknown) => {
             lastError = {
               sourceKey: audioClipKey(intent.asset),
@@ -414,7 +427,7 @@ export function createHostAudioConsumer(
             entry?.kind === 'stream' &&
             entry.revision === intent.asset.revision
           ) {
-            engine.play(
+            hostEngine.play(
               intent.entityId,
               {
                 kind: 'audio',
@@ -449,7 +462,7 @@ export function createHostAudioConsumer(
           void prepared.promise
             .then((buffer) => {
               if (!disposed && pendingPlays.get(intent.entityId) === pending) {
-                engine.play(intent.entityId, buffer, pending.options);
+                hostEngine.play(intent.entityId, buffer, pending.options);
               }
             })
             .catch(() => {})
@@ -461,12 +474,12 @@ export function createHostAudioConsumer(
         }
         case 'stop':
           pendingPlays.delete(intent.entityId);
-          engine.stop(intent.entityId);
+          hostEngine.stop(intent.entityId);
           return;
         case 'set-volume':
           if (!Number.isFinite(intent.volume) || intent.volume < 0) return;
           patchPendingOptions(intent.entityId, { volume: intent.volume });
-          engine.setVolume(intent.entityId, intent.volume);
+          hostEngine.setVolume(intent.entityId, intent.volume);
           return;
         case 'set-global-playback-rate':
           setGlobalPlaybackRate(intent.scale);
@@ -474,33 +487,33 @@ export function createHostAudioConsumer(
         case 'set-playback-rate':
           if (!Number.isFinite(intent.playbackRate) || intent.playbackRate <= 0) return;
           patchPendingOptions(intent.entityId, { playbackRate: intent.playbackRate });
-          engine.setPlaybackRate(intent.entityId, intent.playbackRate);
+          hostEngine.setPlaybackRate(intent.entityId, intent.playbackRate);
           return;
         case 'set-paused':
           patchPendingOptions(intent.entityId, { paused: intent.paused });
-          engine.setPaused(intent.entityId, intent.paused);
+          hostEngine.setPaused(intent.entityId, intent.paused);
           return;
         case 'seek':
           if (!Number.isFinite(intent.position) || intent.position < 0) return;
           patchPendingOptions(intent.entityId, { fromPosition: intent.position });
-          engine.seek(intent.entityId, intent.position);
+          hostEngine.seek(intent.entityId, intent.position);
           return;
         case 'failure':
           lastError = { sourceKey: 'publication', error: new AudioError(intent.error) };
           return;
         case 'configure-buses':
-          engine.configureBuses(intent.buses);
+          hostEngine.configureBuses(intent.buses);
           return;
         case 'set-bus':
           patchPendingOptions(intent.entityId, { bus: intent.bus });
-          engine.setBus(intent.entityId, intent.bus);
+          hostEngine.setBus(intent.entityId, intent.bus);
           return;
         case 'set-source-pose':
           patchPendingOptions(intent.entityId, { sourcePose: { ...intent.pose } });
-          engine.setSourcePose(intent.entityId, intent.pose);
+          hostEngine.setSourcePose(intent.entityId, intent.pose);
           return;
         case 'set-listener-pose':
-          engine.setListenerPose(intent.pose);
+          hostEngine.setListenerPose(intent.pose);
           return;
         case 'destroy':
           consumer.dispose();
@@ -509,10 +522,10 @@ export function createHostAudioConsumer(
       return undefined;
     },
     state(): AudioState {
-      let state = engine.getState();
+      let state = hostEngine.getState();
       if (state.contextState === 'closed' && !disposed) {
         consumer.dispose();
-        state = engine.getState();
+        state = hostEngine.getState();
       }
       const musical = music.state();
       bytesHighWater = Math.max(bytesHighWater, cachedBytes());
@@ -540,14 +553,14 @@ export function createHostAudioConsumer(
       for (const entry of sources.values()) retire(entry);
       sources.clear();
       lastError = undefined;
-      engine.destroy();
+      hostEngine.destroy();
     },
   };
   return consumer;
 }
 
 export function createWebAudioBackend(
-  engine = new WebAudioEngine(),
+  engine?: WebAudioEngine,
   options?: {
     readonly host?: Parameters<typeof createHostAudioConsumer>[1];
     readonly publication?: Pick<

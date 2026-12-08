@@ -33,11 +33,26 @@ export interface AtmosphereParameters {
   readonly sunAngularRadius: number;
   readonly aerialPerspectiveStart: number;
   readonly aerialPerspectiveDistanceScale: number;
+  readonly aerialPerspectiveShadows?: boolean;
+  readonly aerialPerspectiveFarShadowOnly?: boolean;
+  readonly skyCaptureMinAngleDeg?: number;
+  readonly skyCaptureMaxDeferSeconds?: number;
+  readonly cullSunShadowBelowHorizon?: boolean;
 }
+
+type AtmosphereOptInKeys =
+  | 'aerialPerspectiveShadows'
+  | 'aerialPerspectiveFarShadowOnly'
+  | 'skyCaptureMinAngleDeg'
+  | 'skyCaptureMaxDeferSeconds'
+  | 'cullSunShadowBelowHorizon';
 
 /** One validation vocabulary for extraction and published frame inputs. */
 export const ATMOSPHERE_PARAMETER_RANGES: Readonly<
-  Record<Exclude<keyof AtmosphereParameters, 'backgroundOnly'>, AtmosphereParameterRange>
+  Record<
+    Exclude<keyof AtmosphereParameters, 'backgroundOnly' | AtmosphereOptInKeys>,
+    AtmosphereParameterRange
+  >
 > = Object.freeze({
   planetRadius: { min: 1, max: 1e9 },
   atmosphereHeight: { min: 1, max: 1e8 },

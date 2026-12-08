@@ -8,6 +8,7 @@ import {
   type MaterialRenderProjection,
 } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, World } from '@forgeax/engine-ecs';
+import { syncMirroredWorldTime } from '@forgeax/engine-ecs/internal';
 import { createWorldReplica } from '@forgeax/engine-ecs/replica';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
@@ -40,11 +41,14 @@ import {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPublication,
   decodeRenderPublication,
+  InstanceTransformReceiverStore,
   installPublicationPrograms,
+  markWorldTransformsPrePropagated,
   type PublishedLevelMeshInput,
   type PublishedLevelPreparation,
   RENDER_WORLD_COMPONENTS,
   type RenderPublication,
+  ReplicaInstanceTransformRehydrator,
   receivedAssetRank,
   remapReceivedAsset,
   StagedMeshSourceError,
@@ -299,10 +303,14 @@ export function createKernelPublishedRendererAdapter(
     params.dynamicGeometryMeshBudgetBytes ?? DEFAULT_DYNAMIC_GEOMETRY_BUDGET_BYTES;
   const replicaWorld = new World();
   replicaWorld.bindAssets(assets);
+  markWorldTransformsPrePropagated(replicaWorld);
   // Authored water rows arrive by replication; this World reconciles its own water system.
   const waterWorld = installWaterRenderWorld(replicaWorld, assets);
   const attachRes = baseRenderer.attach(replicaWorld);
   const replicaLease: RenderWorldLease | undefined = attachRes.ok ? attachRes.value : undefined;
+  const instanceRehydrator = new ReplicaInstanceTransformRehydrator(
+    new InstanceTransformReceiverStore(),
+  );
 
   let disposed = false;
   let acceptedRevision = 0;
@@ -780,6 +788,8 @@ export function createKernelPublishedRendererAdapter(
     if (packet.replica === undefined) {
       return err(makeKernelPublicationError('shape', 'publication carries no render World delta'));
     }
+    const rehydrated = instanceRehydrator.rehydrate(packet.replica, packet.instanceTransforms);
+    if (!rehydrated.ok) return err(rehydrated.error as unknown as RenderError);
     const applied = replica.apply(packet.replica);
     if (!applied.ok) return err(makeKernelPublicationError('shape', applied.error.message));
     if (assetMappingChanged) {
@@ -847,6 +857,9 @@ export function createKernelPublishedRendererAdapter(
       activeFeatures,
       lastDrawnFrameId + 1,
     );
+    if (packet.time !== undefined) {
+      syncMirroredWorldTime(replicaWorld, packet.time);
+    }
     const drawn = rawBaseDraw({
       source: replicaLease,
       sampleTimeSeconds: packet.sampleTimeSeconds,
@@ -1192,6 +1205,7 @@ export function createKernelPublishedRendererAdapter(
             guidToLocalHandle.clear();
             sourceAssetGuids.clear();
             versionedAssets.clear();
+            instanceRehydrator.clear();
             replica.clear();
           }
           return rawBaseDispose();

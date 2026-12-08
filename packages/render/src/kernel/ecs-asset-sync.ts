@@ -16,6 +16,7 @@ import {
   type KernelStandardMaterialInput,
   type KernelStandardMeshInput,
   type KernelStandardSubmeshInput,
+  type MaterialId,
   packKernelMeshVertices,
 } from '@forgeax/engine-render-kernel';
 import {
@@ -147,6 +148,29 @@ function readSnapshotAsset<T>(registry: AssetRegistryLike, handle: AssetHandle):
   } finally {
     snap.value.dispose();
   }
+}
+
+/**
+ * Unmodified `AssetRegistry` instances guarantee that `snapshot(handle)` payloads only change
+ * when `revision(handle)` changes. If a host wraps or overrides `registry.snapshot` (e.g., to
+ * expose live in-place mutated material objects without bumping revisions), fall back to polling.
+ */
+function hasCustomSnapshotOverride(registry: AssetRegistryLike): boolean {
+  const proto = Object.getPrototypeOf(registry) as { readonly snapshot?: unknown } | null;
+  if (proto === null) return true;
+  if (proto.snapshot === registry.snapshot) return false;
+  const spy = registry.snapshot as { readonly getMockImplementation?: () => unknown };
+  return (
+    typeof spy.getMockImplementation !== 'function' || spy.getMockImplementation() !== undefined
+  );
+}
+
+function float32Equal(a: Float32Array, b: Float32Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function extractColor4(
@@ -1012,12 +1036,47 @@ function extractPhysicalMaterialFields(
   };
 }
 
-function float32Equal(a: Float32Array, b: Float32Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+function materialRenderStateChanged(
+  prev: KernelStandardMaterialInput,
+  next: KernelStandardMaterialInput,
+): boolean {
+  return (
+    prev.transparent !== next.transparent ||
+    prev.alphaMode !== next.alphaMode ||
+    prev.additive !== next.additive ||
+    prev.queue !== next.queue ||
+    prev.doubleSided !== next.doubleSided ||
+    prev.cullMode !== next.cullMode ||
+    prev.depthWrite !== next.depthWrite ||
+    prev.depthTest !== next.depthTest ||
+    prev.premultipliedAlpha !== next.premultipliedAlpha ||
+    prev.noBlending !== next.noBlending ||
+    prev.primitiveTopology !== next.primitiveTopology
+  );
+}
+
+function materialBindingKeysChanged(
+  prev: KernelStandardMaterialInput,
+  next: KernelStandardMaterialInput,
+): boolean {
+  return (
+    prev.unlit !== next.unlit ||
+    prev.customShaderKey !== next.customShaderKey ||
+    prev.customShadowShaderKey !== next.customShadowShaderKey ||
+    prev.baseColorTextureKey !== next.baseColorTextureKey ||
+    prev.normalTextureKey !== next.normalTextureKey ||
+    prev.metallicRoughnessTextureKey !== next.metallicRoughnessTextureKey ||
+    prev.emissiveTextureKey !== next.emissiveTextureKey ||
+    prev.occlusionTextureKey !== next.occlusionTextureKey ||
+    prev.samplerKey !== next.samplerKey
+  );
+}
+
+function materialRequiresObjectRebind(
+  prev: KernelStandardMaterialInput,
+  next: KernelStandardMaterialInput,
+): boolean {
+  return materialRenderStateChanged(prev, next) || materialBindingKeysChanged(prev, next);
 }
 
 /**
@@ -1184,11 +1243,14 @@ export class EcsAssetSync {
   private readonly meshLodChains = new Map<number, MeshLodChainMeta>();
   private readonly meshLocalAabbs = new Map<number, Float32Array>();
   private readonly materialRevisions = new Map<number, number>();
+  private readonly materialIds = new Map<number, MaterialId>();
   private readonly lightFunctionMaterials = new Set<number>();
   private readonly materialBaseInputs = new Map<number, KernelStandardMaterialInput>();
   private readonly customParamMaterials = new Map<number, KernelResourceKey>();
   private readonly topologyVariants = new Map<string, KernelResourceKey>();
+  private readonly materialTopologyVariantOwners = new Set<number>();
   private readonly replacedMaterialKeys = new Set<number>();
+  private frameDirtyMaterials = 0;
   private readonly spriteMaterials = new Map<number, SpriteMaterialMeta>();
   private readonly spriteRegionVariants = new Map<string, KernelResourceKey>();
   private readonly transmissiveMaterials = new Set<number>();
@@ -1336,7 +1398,26 @@ export class EcsAssetSync {
     });
     if (!res.ok) return undefined;
     this.topologyVariants.set(variantKey, variantKey);
+    this.materialTopologyVariantOwners.add(baseMatKey);
     return variantKey;
+  }
+
+  beginFrame(): void {
+    this.frameDirtyMaterials = 0;
+  }
+
+  getMaterialSyncStats(): {
+    readonly trackedMaterials: number;
+    readonly dirtyMaterials: number;
+  } {
+    return {
+      trackedMaterials: this.materialRevisions.size,
+      dirtyMaterials: this.frameDirtyMaterials,
+    };
+  }
+
+  isMaterialReplaced(key: number): boolean {
+    return this.replacedMaterialKeys.has(key);
   }
 
   consumeReplacedMaterialKeys(): ReadonlySet<number> | undefined {
@@ -2195,6 +2276,7 @@ export class EcsAssetSync {
         this.source.removeMaterial(key);
         this.replacedMaterialKeys.add(key);
       }
+      this.materialIds.delete(key);
       this.spriteMaterials.delete(key);
       this.litMaterials.delete(key);
       this.transmissiveMaterials.delete(key);
@@ -2204,10 +2286,12 @@ export class EcsAssetSync {
       this.backdropCustomMaterials.delete(key);
       this.lightFunctionMaterials.add(key);
       this.materialRevisions.set(key, rev);
+      this.frameDirtyMaterials += 1;
       return;
     }
     this.lightFunctionMaterials.delete(key);
 
+    const wasSprite = this.spriteMaterials.has(key);
     let input: KernelStandardMaterialInput;
     if (isSpriteMaterialAsset(asset)) {
       const built = this.buildSpriteMaterialInput(key, rev, asset, registry);
@@ -2218,18 +2302,36 @@ export class EcsAssetSync {
       this.spriteMaterials.delete(key);
     }
     const res = this.source.ensureMaterial(input);
-    if (res.ok) this.trackUploadedMaterial(key, rev, input, prevRev !== undefined);
+    if (res.ok) {
+      this.trackUploadedMaterial(key, rev, input, res.value, prevRev !== undefined, wasSprite);
+    }
   }
 
   private trackUploadedMaterial(
     key: number,
     revision: number,
     input: KernelStandardMaterialInput,
+    materialId: MaterialId,
     replacing: boolean,
+    wasSprite: boolean,
   ): void {
+    const prevMatId = this.materialIds.get(key);
+    const prevInput = this.materialBaseInputs.get(key);
     this.materialRevisions.set(key, revision);
+    this.materialIds.set(key, materialId);
     this.materialBaseInputs.set(key, input);
-    if (replacing) this.replacedMaterialKeys.add(key);
+    this.frameDirtyMaterials += 1;
+    if (
+      replacing &&
+      (prevMatId === undefined ||
+        prevMatId !== materialId ||
+        (prevInput !== undefined && materialRequiresObjectRebind(prevInput, input)) ||
+        wasSprite ||
+        this.spriteMaterials.has(key) ||
+        this.materialTopologyVariantOwners.has(key))
+    ) {
+      this.replacedMaterialKeys.add(key);
+    }
     if (input.customShaderKey !== undefined && (input.extraParams?.length ?? 0) > 0) {
       this.customParamMaterials.set(key, input.customShaderKey);
     } else {
@@ -2267,6 +2369,7 @@ export class EcsAssetSync {
       for (const matKey of tracked.materialKeys) {
         this.source.removeMaterial(matKey);
         this.materialRevisions.delete(matKey);
+        this.materialIds.delete(matKey);
         this.ensureMaterial(world, matKey as unknown as AssetHandle);
         this.replacedMaterialKeys.add(matKey);
       }
@@ -2275,6 +2378,35 @@ export class EcsAssetSync {
 
   private syncCustomMaterialLiveParams(registry: AssetRegistryLike, elapsedSeconds = 0): void {
     if (this.customParamMaterials.size === 0) return;
+    if (hasCustomSnapshotOverride(registry)) {
+      this.pollCustomMaterialSnapshots(registry, elapsedSeconds);
+      return;
+    }
+    for (const [key, shaderKey] of this.customParamMaterials) {
+      const timeSlot = this.customSurfaceSync.getTimeSlot(shaderKey);
+      if (timeSlot === undefined) continue;
+      const baseInput = this.materialBaseInputs.get(key);
+      const prevExtra = baseInput?.extraParams;
+      const timeIdx = timeSlot * 4;
+      if (
+        baseInput === undefined ||
+        prevExtra === undefined ||
+        timeIdx >= prevExtra.length ||
+        prevExtra[timeIdx] === elapsedSeconds
+      ) {
+        continue;
+      }
+      const nextExtra = new Float32Array(prevExtra);
+      nextExtra[timeIdx] = elapsedSeconds;
+      const updatedInput: KernelStandardMaterialInput = { ...baseInput, extraParams: nextExtra };
+      const res = this.source.ensureMaterial(updatedInput);
+      if (res.ok) {
+        this.materialBaseInputs.set(key, updatedInput);
+      }
+    }
+  }
+
+  private pollCustomMaterialSnapshots(registry: AssetRegistryLike, elapsedSeconds: number): void {
     for (const [key, shaderKey] of this.customParamMaterials) {
       const baseInput = this.materialBaseInputs.get(key);
       if (baseInput === undefined) continue;
@@ -2314,6 +2446,7 @@ export class EcsAssetSync {
   private invalidateTrackedMaterial(world: World, matKey: number): void {
     this.source.removeMaterial(matKey);
     this.materialRevisions.delete(matKey);
+    this.materialIds.delete(matKey);
     this.ensureMaterial(world, matKey as unknown as AssetHandle);
     this.replacedMaterialKeys.add(matKey);
   }
@@ -2355,7 +2488,7 @@ export class EcsAssetSync {
         const handle = key as unknown as AssetHandle;
         const cur = registry.revision(handle);
         if (cur.ok && cur.value !== rev) {
-          this.invalidateTrackedMaterial(world, handle as unknown as number);
+          this.ensureMaterial(world, handle);
         }
       }
     }
@@ -2376,11 +2509,14 @@ export class EcsAssetSync {
     this.meshLodChains.clear();
     this.meshLocalAabbs.clear();
     this.materialRevisions.clear();
+    this.materialIds.clear();
     this.lightFunctionMaterials.clear();
     this.materialBaseInputs.clear();
     this.customParamMaterials.clear();
     this.topologyVariants.clear();
+    this.materialTopologyVariantOwners.clear();
     this.replacedMaterialKeys.clear();
+    this.frameDirtyMaterials = 0;
     this.spriteMaterials.clear();
     this.spriteRegionVariants.clear();
     this.transmissiveMaterials.clear();

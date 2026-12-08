@@ -32,6 +32,7 @@ const MULTI_STEPS = 16;
 const SKY_CUBE_STEPS = 32;
 const DISTANT_DIRS = 64;
 const DISTANT_STEPS = 32;
+const ATMOSPHERE_NIGHT_SHADOW_EXTINCTION_SIN = Math.sin((-3 * Math.PI) / 180);
 
 export interface ExtractedAtmosphereState {
   readonly params: AtmosphereParameters;
@@ -288,6 +289,21 @@ export function extractAtmosphereState(world: World): ExtractedAtmosphereState |
         sunAngularRadius: clampFinite(a.sunAngularRadius, 0, 0.1, 0.004675),
         aerialPerspectiveStart: clampFinite(a.aerialPerspectiveStart, 0, 1e8, 0),
         aerialPerspectiveDistanceScale: clampFinite(a.aerialPerspectiveDistanceScale, 0, 10, 1),
+        ...(a.aerialPerspectiveShadows === false ? { aerialPerspectiveShadows: false } : {}),
+        ...(a.aerialPerspectiveFarShadowOnly === true
+          ? { aerialPerspectiveFarShadowOnly: true }
+          : {}),
+        ...(typeof a.skyCaptureMinAngleDeg === 'number' &&
+        Number.isFinite(a.skyCaptureMinAngleDeg) &&
+        a.skyCaptureMinAngleDeg > 0
+          ? { skyCaptureMinAngleDeg: clampFinite(a.skyCaptureMinAngleDeg, 0, 180, 0) }
+          : {}),
+        ...(typeof a.skyCaptureMaxDeferSeconds === 'number' &&
+        Number.isFinite(a.skyCaptureMaxDeferSeconds) &&
+        a.skyCaptureMaxDeferSeconds > 0
+          ? { skyCaptureMaxDeferSeconds: clampFinite(a.skyCaptureMaxDeferSeconds, 0, 3600, 0) }
+          : {}),
+        ...(a.cullSunShadowBelowHorizon === true ? { cullSunShadowBelowHorizon: true } : {}),
       };
     });
   }
@@ -973,9 +989,23 @@ export function applyAtmosphereDirectSolarToLights(
   const primary = lights[primaryIdx] as KernelStandardLightInput;
   if (primary.direction === undefined) return lights;
   const trans = groundSolarTransmittance(atmo.params, primary.direction, true);
+  let castShadow = primary.castShadow;
+  if (castShadow === true && atmo.params.cullSunShadowBelowHorizon === true) {
+    const dir = primary.direction;
+    const len = Math.hypot(dir[0] ?? 0, dir[1] ?? 0, dir[2] ?? 0);
+    if (len > 1e-6) {
+      const minDeg = atmo.params.transmittanceMinLightElevationDegrees ?? -90;
+      const minSin = Math.sin((minDeg * PI) / 180);
+      const sunElevSin = Math.max(-(dir[1] ?? 0) / len, minSin);
+      if (sunElevSin < ATMOSPHERE_NIGHT_SHADOW_EXTINCTION_SIN) {
+        castShadow = false;
+      }
+    }
+  }
   const out = lights.slice();
   out[primaryIdx] = {
     ...primary,
+    castShadow,
     color: [primary.color[0] * trans[0], primary.color[1] * trans[1], primary.color[2] * trans[2]],
   };
   return out;

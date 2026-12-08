@@ -35,6 +35,9 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'atmosphere',
   'subsurfaceQuality',
   'volumetricFog',
+  'surfaceFrameTimeClock',
+  'shaderFloat16',
+  'tsrQuality',
 ] as const;
 export type RenderingRequirements = Partial<
   Pick<RenderProfile, Exclude<(typeof RENDERING_REQUIREMENT_KEYS)[number], 'ambientOcclusion'>>

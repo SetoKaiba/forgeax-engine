@@ -118,6 +118,12 @@ export interface KernelStandardCustomShaderOptions {
   readonly primitiveTopology?: KernelPrimitiveTopology | undefined;
   /** Optional custom `@group(1)` layout entries (`binding >= 1`) replacing the fixed 5-texture PBR slots. */
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
+  /**
+   * Optional declarative 4-BGL custom surface specification. When provided, `KernelStandardSceneRenderer`
+   * generates and re-specializes WGSL automatically against active scene lighting/shadow/clip capabilities
+   * and opt-in `shaderFloat16`.
+   */
+  readonly customSurface?: import('./shaders.js').Kernel4BglCustomSurfaceOptions | undefined;
   readonly label?: string | undefined;
 }
 
@@ -755,6 +761,8 @@ export interface KernelStandardRendererOptions {
   readonly uiOverlayAlphaMode?: 'premultiplied' | 'straight' | undefined;
   /** When true, retains CPU asset inputs for lossless `recover()` replay after GPU device loss. */
   readonly retainForRecovery?: boolean | undefined;
+  /** Opt-in Class 2 half-precision (`enable f16;`) shader path when the GPU device enabled `shader-f16`. */
+  readonly shaderFloat16?: boolean | undefined;
 }
 
 export interface KernelStandardSceneStats {
@@ -864,6 +872,7 @@ export interface KernelStandardPipelineFrame {
     readonly shadow: ShaderProgramId;
     readonly shadowMasked: ShaderProgramId;
     readonly skinnedShadow: ShaderProgramId;
+    readonly skinnedShadowMasked: ShaderProgramId;
     readonly depthPrepass: ShaderProgramId;
     readonly depthPrepassSkinned: ShaderProgramId;
     readonly fallbackShadowDepth: ShaderProgramId;
@@ -890,7 +899,9 @@ export interface KernelStandardPipelineFrame {
     readonly depthResolveMsaa: ShaderProgramId;
     readonly shadowTileExtract: ShaderProgramId;
     readonly bloomExtractH: ShaderProgramId;
+    readonly bloomExtractCompute?: ShaderProgramId | undefined;
     readonly bloomBlurV: ShaderProgramId;
+    readonly bloomBlurMips?: readonly ShaderProgramId[] | undefined;
     readonly bloomComposite: ShaderProgramId;
     readonly tonemapLdr: ShaderProgramId;
     readonly tonemapLinearLdr: ShaderProgramId;

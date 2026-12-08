@@ -4,6 +4,7 @@
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
+import { syncMirroredWorldTime } from '@forgeax/engine-ecs/internal';
 import { createWorldReplica, type WorldReplica } from '@forgeax/engine-ecs/replica';
 import {
   MeshFilter,
@@ -17,9 +18,12 @@ import {
   applyReceivedActiveCamera,
   applyReceivedAssetPatch,
   decodeRenderPublication,
+  InstanceTransformReceiverStore,
   installPublicationPrograms,
+  markWorldTransformsPrePropagated,
   RENDER_WORLD_COMPONENTS,
   type RenderPublication,
+  ReplicaInstanceTransformRehydrator,
   receivedAssetRank,
   remapReceivedAsset,
 } from '@forgeax/engine-render/internal';
@@ -43,6 +47,9 @@ export class KernelCompatPublicationReceiver {
   private readonly assets: AssetRegistry;
   private readonly world: World;
   private readonly replica: WorldReplica;
+  private readonly instanceRehydrator = new ReplicaInstanceTransformRehydrator(
+    new InstanceTransformReceiverStore(),
+  );
   private acceptedMetadata: RenderPublicationMetadata | undefined;
   private lastIdentity: { readonly source: string; readonly epoch: number } | undefined;
   private lastPacket: RenderPublication | undefined;
@@ -75,6 +82,7 @@ export class KernelCompatPublicationReceiver {
     this.resolvePreparedMesh = options?.resolvePreparedMesh;
     this.onPreparedMeshAdopted = options?.onPreparedMeshAdopted;
     this.world = new World({ assets: this.assets });
+    markWorldTransformsPrePropagated(this.world);
     this.replica = createWorldReplica(this.world, RENDER_WORLD_COMPONENTS, {
       remapAsset: (handle) => (this.sourceAssets.get(handle) as number | undefined) ?? 0,
     });
@@ -217,12 +225,17 @@ export class KernelCompatPublicationReceiver {
     if (packet.replica === undefined) {
       return err(shapeError('publication carries no render World delta'));
     }
+    const rehydrated = this.instanceRehydrator.rehydrate(packet.replica, packet.instanceTransforms);
+    if (!rehydrated.ok) return err(rehydrated.error as unknown as RenderError);
     const applied = this.replica.apply(packet.replica);
     if (!applied.ok) return err(shapeError(applied.error.message));
     if (this.assetMappingChanged) {
       this.assetMappingChanged = false;
       const resolved = this.replica.resolveReferences();
       if (!resolved.ok) return err(shapeError(resolved.error.message));
+    }
+    if (packet.time !== undefined) {
+      syncMirroredWorldTime(this.world, packet.time);
     }
     if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
       setLightFunctionAtlasSettings(this.world, packet.metadata.lightFunctionAtlasSettings);
@@ -237,6 +250,7 @@ export class KernelCompatPublicationReceiver {
   }
 
   dispose(): void {
+    this.instanceRehydrator.clear();
     this.replica.clear();
     for (const h of this.sourceAssets.values()) this.assets.release(h);
     this.sourceAssets.clear();

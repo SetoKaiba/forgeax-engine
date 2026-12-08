@@ -7,6 +7,7 @@
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
+import { syncMirroredWorldTime } from '@forgeax/engine-ecs/internal';
 import { createSphereGeometry } from '@forgeax/engine-geometry';
 import {
   createRenderKernel,
@@ -141,6 +142,7 @@ describe('GPU in-place Atmosphere sky cubemap + PMREM IBL [dawn-metal-gpu]', () 
       const destroyTexSpy = vi.spyOn(kernelAssets, 'destroyTexture');
 
       // Frame 1: initializes persistent GPU Atmosphere IBL textures & renders in-place.
+      syncMirroredWorldTime(world, { elapsed: 1.0 });
       const firstReceipt = host
         .renderWorld(world, { width: 64, height: 64, elapsedSeconds: 1.0, readbackTicketId: 1 })
         .unwrap();
@@ -155,6 +157,7 @@ describe('GPU in-place Atmosphere sky cubemap + PMREM IBL [dawn-metal-gpu]', () 
       for (let i = 0; i < elevations.length; i++) {
         const el = elevations[i] as number;
         const t = 2.0 + i * 0.5;
+        syncMirroredWorldTime(world, { elapsed: t });
         world
           .set(sunEnt, DirectionalLight, {
             direction: new Float32Array(sunOutgoingFromElevation(el, 30 + i * 15)),

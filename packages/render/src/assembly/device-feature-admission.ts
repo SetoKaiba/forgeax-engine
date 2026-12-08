@@ -130,6 +130,8 @@ const OPTIONAL_ADAPTER_FEATURES: readonly GPUFeatureName[] = [
   'float32-filterable',
   'float32-blendable',
   'rg11b10ufloat-renderable',
+  'shader-f16',
+  'texture-formats-tier1',
   RAY_QUERY_FEATURE as GPUFeatureName,
 ];
 

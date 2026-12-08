@@ -15,7 +15,6 @@ import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const EXPECTED_BLOOM_TIMING_PASSES = Object.freeze([
   'bloom-prefilter',
-  'bloom-downsample',
   'bloom-horizontal-4',
   'bloom-vertical-4',
   'bloom-horizontal-3',
@@ -157,12 +156,15 @@ describe('Module 1 Wave M1-A: real Dawn GPU pass timing on KernelCompatRenderer'
           expect(frame.measuredPassCount).toBeGreaterThan(0);
           expect(Number.isFinite(frame.measuredPassNanoseconds)).toBe(true);
           expect(frame.measuredPassNanoseconds).toBeGreaterThanOrEqual(0);
-          const bloomNames = frame.passes
-            .filter((p) => p.status === 'measured' && p.passName.startsWith('bloom-'))
+          const measuredNames = frame.passes
+            .filter((p) => p.status === 'measured')
             .map((p) => p.passName);
+          const bloomNames = measuredNames.filter((name) => name.startsWith('bloom-'));
           for (const expectedName of EXPECTED_BLOOM_TIMING_PASSES) {
             expect(bloomNames).toContain(expectedName);
           }
+          // When no post-tonemap LDR pass exists, bloom composite is folded into standard-tonemap.
+          expect(measuredNames).toContain('standard-tonemap');
         }
         // Receipt 0 was evicted by retentionFrames: 4 after 6 frames.
         const evictedObs = (

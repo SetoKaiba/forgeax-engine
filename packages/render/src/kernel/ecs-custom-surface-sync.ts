@@ -226,46 +226,108 @@ function readNonLazyEntrySource(entry: {
   return undefined;
 }
 
+function resolveSurfaceEntryFallback(
+  moduleName: string,
+  shaderRegistry: ShaderSourceProviderLike,
+): string | undefined {
+  if (typeof shaderRegistry.entries !== 'function') return undefined;
+  for (const entry of shaderRegistry.entries()) {
+    if (entry.identifier === moduleName || entry.name === moduleName) {
+      const matched = entry.wgsl ?? entry.source;
+      if (typeof matched === 'string' && matched.length > 0) return matched;
+      continue;
+    }
+    // Never evaluate lazy ManifestEntry.wgsl getters on unmatched entries (triggers ~100ms
+    // naga_oil compilation per entry across ~100 engine shaders = ~10s draw0 stall).
+    const eager = readNonLazyEntrySource(entry);
+    if (eager !== undefined && hasExactImportPath(eager, moduleName)) return eager;
+  }
+  return undefined;
+}
+
 function resolveSurfaceModuleWgsl(
   moduleName: string,
   shaderRegistry: ShaderSourceProviderLike | undefined,
   definesKey = '',
 ): string | undefined {
   if (shaderRegistry === undefined) return undefined;
-  const templates = shaderRegistry.shaderTemplateSources?.();
-  if (templates !== undefined) {
-    const direct = templates[moduleName];
-    if (typeof direct === 'string' && direct.length > 0) return direct;
-  }
+  const direct = shaderRegistry.shaderTemplateSources?.()?.[moduleName];
+  if (typeof direct === 'string' && direct.length > 0) return direct;
   const projectModule = shaderRegistry.projectSourceModule?.(moduleName);
   if (typeof projectModule === 'string' && projectModule.length > 0) return projectModule;
   const manifestEntry = shaderRegistry.materialShaderManifestEntry?.(moduleName);
-  if (manifestEntry !== undefined) {
-    const wgsl = selectManifestVariantWgsl(manifestEntry, definesKey);
-    if (wgsl !== undefined) return wgsl;
-  }
+  const manifestWgsl =
+    manifestEntry !== undefined ? selectManifestVariantWgsl(manifestEntry, definesKey) : undefined;
+  if (manifestWgsl !== undefined) return manifestWgsl;
   const artifactRes = shaderRegistry.findMaterialArtifact?.(moduleName, 'optional');
-  if (artifactRes?.ok === true) {
-    const wgsl = readArtifactWgsl(artifactRes.value);
-    if (wgsl !== undefined) return wgsl;
-  }
-  const directArt = readArtifactWgsl(shaderRegistry.materialArtifact?.(moduleName));
-  if (directArt !== undefined) return directArt;
+  const artifactWgsl = artifactRes?.ok === true ? readArtifactWgsl(artifactRes.value) : undefined;
+  if (artifactWgsl !== undefined) return artifactWgsl;
+  return (
+    readArtifactWgsl(shaderRegistry.materialArtifact?.(moduleName)) ??
+    resolveSurfaceEntryFallback(moduleName, shaderRegistry)
+  );
+}
 
-  if (typeof shaderRegistry.entries === 'function') {
-    for (const entry of shaderRegistry.entries()) {
-      if (entry.identifier === moduleName || entry.name === moduleName) {
-        const matched = entry.wgsl ?? entry.source;
-        if (typeof matched === 'string' && matched.length > 0) return matched;
-        continue;
+const ZERO_FLOAT_LITERAL_RE = /^(?:0(?:\.0*)?|\.0+)f?$/;
+
+function splitTopLevelArgs(src: string, openParenIdx: number): string[] | undefined {
+  const args: string[] = [];
+  let depth = 0;
+  let start = openParenIdx + 1;
+  for (let i = openParenIdx + 1; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      if (depth === 0) {
+        args.push(src.slice(start, i).trim());
+        return args;
       }
-      // Never evaluate lazy ManifestEntry.wgsl getters on unmatched entries (triggers ~100ms
-      // naga_oil compilation per entry across ~100 engine shaders = ~10s draw0 stall).
-      const eager = readNonLazyEntrySource(entry);
-      if (eager !== undefined && hasExactImportPath(eager, moduleName)) return eager;
+      depth--;
+    } else if (ch === ',' && depth === 0) {
+      args.push(src.slice(start, i).trim());
+      start = i + 1;
     }
   }
   return undefined;
+}
+
+function wgslUsesNonZeroPositionalAlphaClip(wgsl: string): boolean {
+  const ctorRe = /\bSurfaceData\s*\(/g;
+  for (let m = ctorRe.exec(wgsl); m !== null; m = ctorRe.exec(wgsl)) {
+    const openIdx = m.index + m[0].length - 1;
+    const args = splitTopLevelArgs(wgsl, openIdx);
+    if (args === undefined || args.length < 8) continue;
+    const clipArg = args[7] ?? '';
+    if (clipArg.length > 0 && !ZERO_FLOAT_LITERAL_RE.test(clipArg)) return true;
+  }
+  return false;
+}
+
+function detectCustomSurfaceCaps(
+  vals: Readonly<Record<string, unknown>>,
+  renderState: MaterialRenderState | undefined,
+  rawWgsl: string,
+): { readonly hasPhysicalExt: boolean; readonly hasAlphaDiscard: boolean } {
+  const hasPhysicalExt =
+    (typeof vals.clearcoat === 'number' && vals.clearcoat > 0) ||
+    (typeof vals.sheen === 'number' && vals.sheen > 0) ||
+    (typeof vals.transmission === 'number' && vals.transmission > 0) ||
+    (typeof vals.anisotropy === 'number' && vals.anisotropy > 0);
+  const alphaModeVal = vals.alphaMode;
+  const hasAlphaVal =
+    alphaModeVal === 1 ||
+    alphaModeVal === 'mask' ||
+    (typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0) ||
+    vals.alphaHash === true ||
+    (typeof vals.alphaHash === 'number' && vals.alphaHash > 0.5) ||
+    vals.alphaToCoverage === true ||
+    (typeof vals.alphaToCoverage === 'number' && vals.alphaToCoverage > 0.5);
+  const hasAlphaDiscard =
+    hasAlphaVal ||
+    renderState?.alphaToCoverageEnabled === true ||
+    /\balphaClipThreshold\b/.test(rawWgsl) ||
+    wgslUsesNonZeroPositionalAlphaClip(rawWgsl);
+  return { hasPhysicalExt, hasAlphaDiscard };
 }
 
 function stripModuleDirectives(wgsl: string): string {
@@ -1016,6 +1078,10 @@ export class EcsCustomSurfaceSync {
   private readonly shaderTimeSlots = new Map<KernelResourceKey, number>();
   private spriteLitRegistered = false;
 
+  getTimeSlot(customShaderKey: KernelResourceKey): number | undefined {
+    return this.shaderTimeSlots.get(customShaderKey);
+  }
+
   repackExtraParams(
     customShaderKey: KernelResourceKey,
     values: Readonly<Record<string, MaterialValue | null | undefined>>,
@@ -1192,13 +1258,18 @@ export class EcsCustomSurfaceSync {
     const { options: baseShaderOpts, stateSig } = buildLegacyShaderRenderOptions(renderState);
     const timeSlot = usesTime ? slots.length : undefined;
     const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
-    const sig = `${surfaceModule}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}|o2w:${Number(usesObjectToWorld)}|r:${stateSig}`;
+    const { hasPhysicalExt, hasAlphaDiscard } = detectCustomSurfaceCaps(
+      asset.values ?? {},
+      renderState,
+      rawWgsl,
+    );
+    const sig = `${surfaceModule}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}|o2w:${Number(usesObjectToWorld)}|pe:${Number(hasPhysicalExt)}|ad:${Number(hasAlphaDiscard)}|r:${stateSig}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
       const cleaned = rewriteMaterialParamAccess(stripModuleDirectives(rawWgsl));
       const helperWgsl = `${SURFACE_V1_PREAMBLE_WGSL}\n${buildParamsStructAndUnpackerWgsl(slots)}\n${cleaned}`;
       const timeLet = `  let _fx_frame_time = ${timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0'};\n`;
-      const fullWgsl = buildKernel4BglCustomSurfaceWgsl({
+      const customSurface = {
         skinned: false,
         extraVec4Count,
         ...(usesObjectToWorld
@@ -1210,11 +1281,16 @@ export class EcsCustomSurfaceSync {
         ...(extraTex === undefined ? {} : { extraGroup1BindingsWgsl: extraTex.wgsl }),
         helperWgsl,
         fsSurfaceWgsl: timeLet + buildSurfaceV1FsHookWgsl(usesObjectToWorld),
-      });
+        skipStandardTextureSamples: true,
+        allowPhysicalExt: hasPhysicalExt,
+        allowDiscard: hasAlphaDiscard,
+      };
+      const fullWgsl = buildKernel4BglCustomSurfaceWgsl(customSurface);
       const key = `ecs.surface:${sig}`;
       const reg = source.registerCustomShader(key, fullWgsl, {
         ...baseShaderOpts,
         ...(extraTex === undefined ? {} : { customMaterialLayout: extraTex.layout }),
+        customSurface,
       });
       if (!reg.ok) return undefined;
       shaderKey = key;

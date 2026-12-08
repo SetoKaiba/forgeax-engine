@@ -1323,9 +1323,12 @@ const gpuStub = query.get('forgeax-gpu-stub') === '1' ? (await import('@forgeax/
 const renderBackendValue = query.get('forgeax-render-backend');
 const renderBackend = renderBackendValue === 'auto' || renderBackendValue === 'webgpu' || renderBackendValue === 'webgl2' ? renderBackendValue : undefined;
 if (query.has('forgeax-render-backend') && renderBackend === undefined) throw new EngineConfigurationError('configuration-invalid', { path: 'rendering.renderBackend', reason: 'unknown backend selector' });
+const resolutionScaleValue = query.get('forgeax-resolution-scale');
+const resolutionScale = resolutionScaleValue !== null && resolutionScaleValue.trim() !== '' ? Number(resolutionScaleValue) : undefined;
+if (query.has('forgeax-resolution-scale') && (resolutionScale === undefined || !Number.isFinite(resolutionScale) || resolutionScale < 0.25 || resolutionScale > 1)) throw new EngineConfigurationError('configuration-invalid', { path: 'rendering.qualityLimits.resolutionScale', reason: 'resolution scale must be between 0.25 and 1' });
 const configuration = withEngineSettings(${JSON.stringify(engineConfigurationForAppOptions(appOptions, 'browser'))}, {
   ...(animation === undefined ? {} : { simulation: { animation } }), ${previewSource.presentation}
-  rendering: { ...(query.has('forgeax-dynamic-mesh-budget-bytes') ? { resources: { dynamicGeometryMeshBudgetBytes } } : {}), ...(query.has('forgeax-texture-mip-skip') ? { qualityLimits: { textureMipSkip } } : {}), ...(renderBackend === undefined ? {} : { renderBackend }) },
+  rendering: { ...(query.has('forgeax-dynamic-mesh-budget-bytes') ? { resources: { dynamicGeometryMeshBudgetBytes } } : {}), ...(query.has('forgeax-texture-mip-skip') || query.has('forgeax-resolution-scale') ? { qualityLimits: { ...(query.has('forgeax-texture-mip-skip') ? { textureMipSkip } : {}), ...(query.has('forgeax-resolution-scale') ? { resolutionScale } : {}) } } : {}), ...(renderBackend === undefined ? {} : { renderBackend }) },
   execution: { ...(query.has('forgeax-render-pipeline-capacity') ? { renderPipelineCapacity } : {}), ...(executionWorkers === null || Object.keys(executionWorkers).length === 0 ? {} : { workers: executionWorkers }) },
 });
 const profiler = ${JSON.stringify(devMode)} || cpuProfileRequested ? createProfiler() : undefined;

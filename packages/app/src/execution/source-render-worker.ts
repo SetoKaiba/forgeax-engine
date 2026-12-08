@@ -15,6 +15,7 @@ import {
   type RenderPublicationCandidate,
   type RenderPublicationTargetOwner,
   type RenderSceneBounds,
+  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import {
   captureMeshPipelinePreparation,
@@ -276,6 +277,14 @@ export function renderFrameDeadlineMs(frameTimeoutMs: number | null | undefined)
   return frameTimeoutMs === null ? null : Math.max(30_000, frameTimeoutMs ?? 0);
 }
 
+function validReturnedBuffers(buffers: readonly unknown[], expectedCount: number): boolean {
+  if (buffers.length !== expectedCount) return false;
+  for (let index = 0; index < buffers.length; index++) {
+    if (!(buffers[index] instanceof ArrayBuffer)) return false;
+  }
+  return expectedCount < 2 || buffers[0] !== buffers[1];
+}
+
 export class SourceRenderWorker {
   private worker: RenderWorkerConnection | undefined;
   private publisher: ReturnType<typeof createRenderPublisher> | undefined;
@@ -329,6 +338,7 @@ export class SourceRenderWorker {
       readonly frameId: number;
       readonly fixedStep: number;
       readonly transferBytes: number;
+      readonly expectedBuffers: number;
       deviceGeneration?: number;
       graphGeneration?: number;
       featureIdentities?: readonly string[] | undefined;
@@ -837,6 +847,7 @@ export class SourceRenderWorker {
               (handle) => this.dynamicGeometry.pendingMeshPreparation(this.world, handle),
               (entity) => this.closedLevelEntities.has(entity),
               sourceMaterialProgramDemand(this.init.startup?.rendering.profile),
+              true,
             );
             ready = true;
             this.inspectionReady = true;
@@ -905,6 +916,7 @@ export class SourceRenderWorker {
             if (message.identity.source !== this.source || message.identity.epoch !== epoch) return;
             const submitted = this.publishedFrames.get(message.revision);
             const invalidCompletedIdentity = (submitted: {
+              readonly expectedBuffers: number;
               readonly deviceGeneration?: number;
               readonly graphGeneration?: number;
             }) =>
@@ -916,8 +928,7 @@ export class SourceRenderWorker {
                 message.completion.graphGeneration !== submitted.graphGeneration) ||
               (message.frame.graphGeneration !== undefined &&
                 message.frame.graphGeneration !== message.completion.graphGeneration) ||
-              message.buffers.length !== 1 ||
-              !(message.buffers[0] instanceof ArrayBuffer);
+              !validReturnedBuffers(message.buffers, submitted.expectedBuffers);
             if (
               submitted === undefined ||
               submitted.frameId !== message.frame.frameId ||
@@ -1256,6 +1267,7 @@ export class SourceRenderWorker {
       frameId: message.frameId,
       fixedStep: message.sourceFixedStep,
       transferBytes,
+      expectedBuffers: renderPublicationTransfers(message.publication).length,
     });
     this.inFlightTransferBytes += transferBytes;
     candidate.observation?.phase('send');

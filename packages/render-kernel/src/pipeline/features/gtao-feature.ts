@@ -1025,6 +1025,9 @@ export interface GtaoKernelFeatureOptions extends GtaoPassConfig {
 
 export interface GtaoKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  /** Returns true when the requested scale differs from the installed AO resolution scale. */
+  setScale?(scale: number): boolean;
+  setTuning?(radius: number, intensity: number): void;
   dispose(): void;
 }
 
@@ -1043,6 +1046,31 @@ export function createGtaoKernelFeature(
   const prefix = options.name ?? 'kernel.gtao';
   const applyUboF32 = new Float32Array(20); // inv_proj(16) + params(4) = 80 bytes
   const applyUboBytes = new Uint8Array(applyUboF32.buffer);
+  let aoScale =
+    typeof options.scale === 'number' && Number.isFinite(options.scale)
+      ? Math.max(0.25, Math.min(1, options.scale))
+      : 1;
+  const liveConfig: {
+    radius: number | undefined;
+    thickness: number | undefined;
+    intensity: number | undefined;
+    sliceCount: number | undefined;
+    stepsPerSide: number | undefined;
+    temporalBlend: number | undefined;
+    depthSensitivity: number | undefined;
+    scale: number;
+    normalEncoding: GtaoNormalEncoding | undefined;
+  } = {
+    radius: options.radius,
+    thickness: options.thickness,
+    intensity: options.intensity,
+    sliceCount: options.sliceCount,
+    stepsPerSide: options.stepsPerSide,
+    temporalBlend: options.temporalBlend,
+    depthSensitivity: options.depthSensitivity,
+    scale: aoScale,
+    normalEncoding: options.normalEncoding,
+  };
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
@@ -1051,9 +1079,13 @@ export function createGtaoKernelFeature(
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
       const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const sceneScale =
+        targets.sceneScale !== undefined && targets.sceneScale < 0.999 ? targets.sceneScale : 1;
+      const effectiveAoScale = Math.max(0.25, Math.min(1, aoScale * sceneScale));
+      liveConfig.scale = effectiveAoScale;
       const aoOutRes = builder.createTexture(`${prefix}.ao`, {
         format: 'rgba8unorm',
-        ...(options.scale !== undefined && options.scale !== 1 ? { scale: options.scale } : {}),
+        ...(effectiveAoScale < 0.999 ? { scale: effectiveAoScale } : {}),
       });
       if (!aoOutRes.ok) return aoOutRes;
 
@@ -1066,7 +1098,7 @@ export function createGtaoKernelFeature(
         fallbackTexture: colorIn,
         destination: aoOutRes.value,
         resources,
-        config: options,
+        config: liveConfig,
         getProjection: (frame) => frame.camera.proj,
         getView: (frame) => frame.camera.view,
         getScreenSize: (frame) => [frame.width, frame.height],
@@ -1080,7 +1112,10 @@ export function createGtaoKernelFeature(
       if (!gtaoRes.ok) return gtaoRes;
       const rawAoForApply = rawAoHandle ?? aoOutRes.value;
 
-      const colorOutRes = builder.createTexture(`${prefix}.lit`, { format: hdrFormat });
+      const colorOutRes = builder.createTexture(`${prefix}.lit`, {
+        format: hdrFormat,
+        ...(sceneScale < 0.999 ? { scale: sceneScale } : {}),
+      });
       if (!colorOutRes.ok) return colorOutRes;
 
       const gbufDiffuse = targets.extras?.gbufDiffuse;
@@ -1137,6 +1172,16 @@ export function createGtaoKernelFeature(
 
   return ok({
     feature,
+    setScale(scale: number): boolean {
+      const clamped = Number.isFinite(scale) ? Math.max(0.25, Math.min(1, scale)) : 1;
+      if (Math.abs(clamped - aoScale) < 1e-4) return false;
+      aoScale = clamped;
+      return true;
+    },
+    setTuning(radius: number, intensity: number): void {
+      if (Number.isFinite(radius)) liveConfig.radius = radius;
+      if (Number.isFinite(intensity)) liveConfig.intensity = intensity;
+    },
     dispose() {
       resources.dispose();
     },

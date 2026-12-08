@@ -600,7 +600,10 @@ const CAMERA_EFFECT_SPECS: readonly CameraEffectReadSpec[] = [
     nums: ['focusDistance', 'fStop', 'sensorHeight', 'maxRadiusPixels', 'quality', 'blurSide'],
   },
   { component: DynamicResolution, nums: ['targetGpuMs', 'minScale', 'maxScale'] },
-  { component: ScreenSpaceReflection, nums: ['maxDistance', 'thickness', 'maxRoughness'] },
+  {
+    component: ScreenSpaceReflection,
+    nums: ['maxDistance', 'thickness', 'maxRoughness', 'resolutionScale'],
+  },
   {
     component: AmbientOcclusion,
     nums: ['radius', 'bias', 'intensity', 'power', 'fadeDistance', 'fadeRadius', 'quality'],

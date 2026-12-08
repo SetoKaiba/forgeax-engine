@@ -2,9 +2,11 @@
 
 import type {
   BindGroup,
+  BindGroupLayout,
   BindGroupLayoutEntry,
   Buffer,
   ComputePipeline,
+  PipelineLayout,
   QuerySet,
   RenderPipeline,
   RhiDevice,
@@ -54,7 +56,7 @@ export interface RhiTexRecord {
 }
 
 export interface RhiShaderRecord {
-  readonly module: ShaderModule;
+  module: ShaderModule;
   readonly desc: KernelShaderProgramDesc;
   fullscreenPipeline?: RenderPipeline;
   fullscreenPipelineMsaa?: RenderPipeline;
@@ -133,11 +135,44 @@ export const GPU_SHADER_STAGE_VERTEX = 0x1;
 export const GPU_SHADER_STAGE_FRAGMENT = 0x2;
 export const GPU_SHADER_STAGE_COMPUTE = 0x4;
 
+function resolveTextureSampleType(
+  wgsl: string,
+  varName: string | undefined,
+  typeExpr: string,
+): GPUTextureSampleType {
+  if (typeExpr.includes('<u32>')) return 'uint';
+  if (typeExpr.includes('<i32>')) return 'sint';
+  if (varName === undefined || varName.length === 0) return 'float';
+  const identRe = new RegExp(`\\b${varName}\\b`, 'g');
+  let sawLoad = false;
+  let sawOtherUse = false;
+  let declarationSkipped = false;
+  for (let m = identRe.exec(wgsl); m !== null; m = identRe.exec(wgsl)) {
+    const idx = m.index;
+    const prefix = wgsl.slice(Math.max(0, idx - 32), idx);
+    if (!declarationSkipped && /\bvar\s+$/.test(prefix)) {
+      declarationSkipped = true;
+      continue;
+    }
+    if (/\btextureLoad\s*\(\s*$/.test(prefix)) {
+      sawLoad = true;
+      continue;
+    }
+    if (/\btexture(?:Dimensions|NumLevels|NumLayers)\s*\(\s*$/.test(prefix)) {
+      continue;
+    }
+    sawOtherUse = true;
+    break;
+  }
+  return sawLoad && !sawOtherUse ? 'unfilterable-float' : 'float';
+}
+
 export function parseWgslGroup0Entry(
   binding: number,
   addrSpace: string | undefined,
   typeExpr: string,
   visibility: number,
+  sampleType: GPUTextureSampleType = 'float',
 ): BindGroupLayoutEntry | undefined {
   if (addrSpace !== undefined) {
     if (addrSpace.startsWith('uniform')) {
@@ -164,22 +199,22 @@ export function parseWgslGroup0Entry(
     return { binding, visibility, texture: { sampleType: 'depth', viewDimension: '2d' } };
   }
   if (typeExpr.startsWith('texture_cube')) {
-    return { binding, visibility, texture: { sampleType: 'float', viewDimension: 'cube' } };
+    return { binding, visibility, texture: { sampleType, viewDimension: 'cube' } };
   }
   if (typeExpr.startsWith('texture_3d')) {
-    return { binding, visibility, texture: { sampleType: 'float', viewDimension: '3d' } };
+    return { binding, visibility, texture: { sampleType, viewDimension: '3d' } };
   }
   if (typeExpr.startsWith('texture_2d_array')) {
-    return { binding, visibility, texture: { sampleType: 'float', viewDimension: '2d-array' } };
+    return { binding, visibility, texture: { sampleType, viewDimension: '2d-array' } };
   }
   if (typeExpr.startsWith('texture_2d')) {
-    return { binding, visibility, texture: { sampleType: 'float', viewDimension: '2d' } };
+    return { binding, visibility, texture: { sampleType, viewDimension: '2d' } };
   }
   return undefined;
 }
 
 export const WGSL_GROUP_RE =
-  /@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var(?:\s*<\s*([^>]+)\s*>)?\s+[A-Za-z_]\w*\s*:\s*([^;]+);/g;
+  /@group\s*\(\s*(\d+)\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var(?:\s*<\s*([^>]+)\s*>)?\s+([A-Za-z_]\w*)\s*:\s*([^;]+);/g;
 
 export function collectFrameSetBindingSlots(
   words: Uint32Array,
@@ -212,11 +247,13 @@ export function parseGroupBindGroupLayoutEntries(
     const binding = Number.parseInt(match[2] ?? '', 10);
     if (!Number.isInteger(binding) || seen.has(binding)) continue;
     if (allowedBindings !== undefined && !allowedBindings.has(binding)) continue;
+    const typeExpr = (match[5] ?? '').trim();
     const entry = parseWgslGroup0Entry(
       binding,
       match[3]?.trim(),
-      (match[4] ?? '').trim(),
+      typeExpr,
       visibility,
+      resolveTextureSampleType(wgsl, match[4]?.trim(), typeExpr),
     );
     if (entry !== undefined) {
       seen.add(binding);
@@ -763,4 +800,48 @@ export function alignBufferBytes4(bytes: Uint8Array): Uint8Array {
   const padded = new Uint8Array(alignedLen);
   padded.set(bytes);
   return padded;
+}
+
+export interface ExplicitShaderGroupLayout {
+  readonly bgl0: BindGroupLayout;
+  readonly bgl1?: BindGroupLayout | undefined;
+  readonly pipelineLayout: PipelineLayout;
+}
+
+export function createExplicitShaderGroupLayout(
+  device: RhiDevice,
+  cacheKey: string,
+  wgsl: string,
+  isCompute: boolean,
+  allowedGroup0Bindings?: ReadonlySet<number>,
+): ExplicitShaderGroupLayout | undefined {
+  const entries0 = parseGroupBindGroupLayoutEntries(wgsl, 0, isCompute, allowedGroup0Bindings);
+  const entries1 = parseGroupBindGroupLayoutEntries(wgsl, 1, isCompute);
+  if (entries0.length === 0 && entries1.length === 0) return undefined;
+  const bgl0Res = device.createBindGroupLayout({
+    label: `kernel.explicit.bgl0.${cacheKey}`,
+    entries: entries0,
+  });
+  if (!bgl0Res.ok) return undefined;
+  let bgl1: BindGroupLayout | undefined;
+  const layouts: BindGroupLayout[] = [bgl0Res.value];
+  if (entries1.length > 0) {
+    const bgl1Res = device.createBindGroupLayout({
+      label: `kernel.explicit.bgl1.${cacheKey}`,
+      entries: entries1,
+    });
+    if (!bgl1Res.ok) return undefined;
+    bgl1 = bgl1Res.value;
+    layouts.push(bgl1);
+  }
+  const plRes = device.createPipelineLayout({
+    label: `kernel.explicit.pl.${cacheKey}`,
+    bindGroupLayouts: layouts,
+  });
+  if (!plRes.ok) return undefined;
+  return {
+    bgl0: bgl0Res.value,
+    ...(bgl1 === undefined ? {} : { bgl1 }),
+    pipelineLayout: plRes.value,
+  };
 }

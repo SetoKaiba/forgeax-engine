@@ -8,7 +8,7 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { createRenderKernel } from '@forgeax/engine-render-kernel';
 import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AmbientOcclusion } from '../../components/ambient-occlusion';
 import { Atmosphere } from '../../components/atmosphere';
 import {
@@ -24,6 +24,7 @@ import { MeshRenderer } from '../../components/mesh-renderer';
 import { ScreenSpaceReflection } from '../../components/screen-space-reflection';
 import { Materials } from '../../materials';
 import { VolumetricFog } from '../../volume/component';
+import { EcsAutowireSync } from '../ecs-autowire-sync';
 import { KernelRenderHost } from '../kernel-render-host';
 
 async function createDawnKernel() {
@@ -234,6 +235,88 @@ describe('KernelRenderHost Wave M2B-1 ECS auto-wiring [dawn-metal-gpu]', () => {
     } finally {
       host.dispose();
       kernel.dispose();
+    }
+  });
+
+  it('preserves TAA history across incremental entity upserts and removals (resets only on fullScan)', async () => {
+    const kernel = await createDawnKernel();
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 256,
+    }).unwrap();
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const notifySpy = vi.spyOn(EcsAutowireSync.prototype, 'notifyTopologyChanged');
+    try {
+      const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+      const mat = assets.create(Materials.standard({ baseColor: [0.8, 0.7, 0.6, 1] })).unwrap();
+      world
+        .spawn({
+          component: DirectionalLight,
+          data: { direction: new Float32Array([0.3, -1, 0.2]), intensity: 2 },
+        })
+        .unwrap();
+      const firstBox = world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([-0.8, 0, 0]) } },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [mat] } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 1, 4]) } },
+          {
+            component: Camera,
+            data: {
+              ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+              antialias: ANTIALIAS_TAA,
+            },
+          },
+        )
+        .unwrap();
+
+      // Frame 1: initial fullScan resets topology once.
+      host
+        .renderWorld(world, { width: 64, height: 64, deltaSeconds: 1 / 60, elapsedSeconds: 0 })
+        .unwrap();
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+
+      // Frame 2: steady frame does not reset TAA history.
+      notifySpy.mockClear();
+      host
+        .renderWorld(world, { width: 64, height: 64, deltaSeconds: 1 / 60, elapsedSeconds: 1 / 60 })
+        .unwrap();
+      expect(notifySpy).toHaveBeenCalledTimes(0);
+
+      // Frame 3: incremental spawn + despawn (upserts > 0 && removed > 0, fullScan === false)
+      // must NOT call notifyTopologyChanged and wipe TAA history every frame.
+      world.despawn(firstBox).unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0.8, 0, 0]) } },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [mat] } },
+        )
+        .unwrap();
+      host
+        .renderWorld(world, {
+          width: 64,
+          height: 64,
+          deltaSeconds: 1 / 60,
+          elapsedSeconds: 2 / 60,
+          readbackTicketId: 4104,
+        })
+        .unwrap();
+      expect(notifySpy).toHaveBeenCalledTimes(0);
+      const rb = (await host.readbackTicket(4104)).unwrap();
+      expect(rb.pixels.length).toBe(64 * 64 * 4);
+    } finally {
+      notifySpy.mockRestore();
+      host.dispose();
+      kernel.dispose();
+      assets.dispose();
     }
   });
 });

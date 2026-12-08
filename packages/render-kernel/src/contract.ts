@@ -477,6 +477,10 @@ export interface RenderKernelExecutionTarget {
   readonly supportsSceneAccel?: boolean | (() => boolean);
   /** Optional device capabilities when backed by an `RhiDevice`. */
   readonly caps?: Readonly<RhiCaps> | undefined;
+  /** Whether this backend supports compute passes with `rgba16float` storage textures. */
+  readonly supportsCompute?: boolean | (() => boolean);
+  /** Whether the underlying GPU device has the WGSL `shader-f16` feature enabled. */
+  readonly supportsShaderF16?: boolean | (() => boolean);
   /** Physical extent of a backend-owned window, independent of the scene render extent. */
   getWindowPhysicalSize?(): Result<readonly [number, number], KernelError>;
   beginSceneDelta?(minBytes?: number): SceneDeltaWriter;

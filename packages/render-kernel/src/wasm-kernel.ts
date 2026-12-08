@@ -354,6 +354,14 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
     return this.executor.supportsScene4Bgl;
   }
 
+  get supportsCompute(): boolean {
+    return this.executor.supportsCompute;
+  }
+
+  get supportsShaderF16(): boolean {
+    return this.executor.supportsShaderF16;
+  }
+
   protected mem(): ArrayBuffer {
     return this.mod.wasm_memory().buffer;
   }
