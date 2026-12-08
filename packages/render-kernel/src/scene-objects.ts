@@ -99,9 +99,11 @@ type SceneObjectRecord = {
     stamp: number;
     skinned: boolean;
     params: Float32Array;
+    paramsU32: Uint32Array;
   };
 
 const NO_DRAW_PARAMS = new Float32Array(8);
+const NO_DRAW_PARAMS_U32 = new Uint32Array(NO_DRAW_PARAMS.buffer, NO_DRAW_PARAMS.byteOffset, 8);
 const VISIBLE_TRANSPARENT = OBJ_FLAG_VISIBLE | OBJ_FLAG_TRANSPARENT;
 
 function copyWorldIfChanged(row: SceneTransformRow, src: ArrayLike<number>): boolean {
@@ -220,6 +222,7 @@ export class KernelSceneObjects {
         skinned,
         stamp: this.stamp,
         params: NO_DRAW_PARAMS,
+        paramsU32: NO_DRAW_PARAMS_U32,
       });
       this.seen++;
       this.rows.set(entityId, row);
@@ -298,13 +301,14 @@ export class KernelSceneObjects {
     if (values === undefined && affine === 0 && slot === 0 && invMask === 0 && paramX === 0) {
       if (last !== NO_DRAW_PARAMS) {
         row.params = NO_DRAW_PARAMS;
+        row.paramsU32 = NO_DRAW_PARAMS_U32;
         this.drawParams.push(row);
       }
       return;
     }
     this.packParamScratch(values, affine, slot, invMask, paramX);
     const nextU = this.paramScratchU32;
-    const lastU = new Uint32Array(last.buffer, last.byteOffset, 8);
+    const lastU = row.paramsU32;
     let changed = false;
     for (let i = 0; i < 8; i++) {
       if (lastU[i] !== nextU[i]) {
@@ -313,9 +317,12 @@ export class KernelSceneObjects {
       }
     }
     if (!changed) return;
-    if (last === NO_DRAW_PARAMS) row.params = new Float32Array(8);
-    const dstU = new Uint32Array(row.params.buffer, row.params.byteOffset, 8);
-    dstU.set(nextU);
+    if (last === NO_DRAW_PARAMS) {
+      const owned = new Float32Array(8);
+      row.params = owned;
+      row.paramsU32 = new Uint32Array(owned.buffer, owned.byteOffset, 8);
+    }
+    row.paramsU32.set(nextU);
     this.drawParams.push(row);
   }
 

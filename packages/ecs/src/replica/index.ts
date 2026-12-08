@@ -156,15 +156,35 @@ class ReplicaSource implements WorldReplicaSource {
   private readonly emptied = new Set<number>();
   private invalid = true;
 
+  private readonly copyField:
+    | ((
+        component: Component,
+        entity: EntityHandle,
+        field: string,
+        value: unknown,
+        baseline: boolean,
+      ) => { readonly handled: true; readonly value: unknown } | undefined)
+    | undefined;
+
   constructor(
     private readonly world: World,
     components: readonly Component[],
+    options?: {
+      readonly copyField?: (
+        component: Component,
+        entity: EntityHandle,
+        field: string,
+        value: unknown,
+        baseline: boolean,
+      ) => { readonly handled: true; readonly value: unknown } | undefined;
+    },
   ) {
     this.declared = declaredComponents(components);
     this.fields = this.declared.map(replicableFields);
     this.localFields = this.declared.map(processLocalFields);
     this.indexOf = new Map(this.declared.map((component, index) => [component, index]));
     this.projection = createStateProjection(world, this.declared);
+    this.copyField = options?.copyField;
   }
 
   invalidate(): void {
@@ -211,13 +231,13 @@ class ReplicaSource implements WorldReplicaSource {
       return;
     }
     if (previous !== entity || batch.hasStructuralChange(slot)) {
-      this.readMembership(slot, entity, previous, work);
+      this.readMembership(slot, entity, previous, baseline, work);
       return;
     }
     for (const component of batch.changedComponents) {
       if (!this.projection.changed(entity, component)) continue;
       const index = this.indexOf.get(component) as number;
-      this.pushValue(entity, index, work);
+      this.pushValue(entity, index, baseline, work);
     }
     work.publish(slot, entity, false);
   }
@@ -227,12 +247,13 @@ class ReplicaSource implements WorldReplicaSource {
     slot: number,
     entity: EntityHandle,
     previous: number,
+    baseline: boolean,
     work: ReplicaReadWork,
   ): void {
     let present = 0;
     for (let component = 0; component < this.declared.length; component++) {
       if (this.world.hasComponent(entity, this.declared[component] as Component)) {
-        this.pushValue(entity, component, work);
+        this.pushValue(entity, component, baseline, work);
         present++;
       } else if (previous === entity) {
         work.section(component).absent.push(entity);
@@ -258,13 +279,20 @@ class ReplicaSource implements WorldReplicaSource {
     }
   }
 
-  private pushValue(entity: EntityHandle, component: number, work: ReplicaReadWork): void {
-    const row = this.world.get(entity, this.declared[component] as Component);
+  private pushValue(
+    entity: EntityHandle,
+    component: number,
+    baseline: boolean,
+    work: ReplicaReadWork,
+  ): void {
+    const comp = this.declared[component] as Component;
+    const row = this.world.get(entity, comp);
     if (!row.ok) throw row.error;
     const source = row.value as Record<string, unknown>;
     const value: Record<string, unknown> = {};
     for (const name of this.fields[component] as readonly string[]) {
-      value[name] = copyFieldValue(source[name]);
+      const override = this.copyField?.(comp, entity, name, source[name], baseline);
+      value[name] = override !== undefined ? override.value : copyFieldValue(source[name]);
     }
     const section = work.section(component);
     for (const name of this.localFields[component] as readonly string[]) {
@@ -302,8 +330,17 @@ class ReplicaSource implements WorldReplicaSource {
 export function createWorldReplicaSource(
   world: World,
   components: readonly Component[],
+  options?: {
+    readonly copyField?: (
+      component: Component,
+      entity: EntityHandle,
+      field: string,
+      value: unknown,
+      baseline: boolean,
+    ) => { readonly handled: true; readonly value: unknown } | undefined;
+  },
 ): WorldReplicaSource {
-  return new ReplicaSource(world, components);
+  return new ReplicaSource(world, components, options);
 }
 
 export type WorldReplicaErrorCode = 'replica-component-set-mismatch' | 'replica-write-failed';

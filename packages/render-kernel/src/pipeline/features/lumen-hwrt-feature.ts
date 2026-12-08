@@ -160,6 +160,7 @@ interface LumenMutableState {
   rcPrevOrigin0: [number, number, number];
   rcPrevOrigin1: [number, number, number];
   hasPrevRcOrigin: boolean;
+  installedSceneScale: number;
 }
 
 interface LumenHistorySlots {
@@ -325,14 +326,24 @@ function ensureProbeScratch(
   atlas.spShFilt = mk(gridW * 4, gridH, 'sp-sh-filt');
 }
 
-function resolveRenderDims(frame: KernelStandardPipelineFrame): { rw: number; rh: number } {
-  const sc =
-    frame.renderScale !== undefined && frame.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, frame.renderScale))
-      : 1;
+function clampLumenRenderScale(scale: number | undefined): number {
+  if (scale === undefined || !Number.isFinite(scale) || scale >= 0.999) {
+    return 1;
+  }
+  return Math.max(0.25, Math.min(1, scale));
+}
+
+function resolveRenderDims(
+  frame: KernelStandardPipelineFrame,
+  fallbackScale = 1,
+): { readonly rw: number; readonly rh: number; readonly hw: number; readonly hh: number } {
+  const sc = clampLumenRenderScale(frame.renderScale ?? fallbackScale);
+  const halfScale = sc * 0.5;
   return {
     rw: Math.max(1, Math.round(frame.width * sc)),
     rh: Math.max(1, Math.round(frame.height * sc)),
+    hw: Math.max(1, Math.round(frame.width * halfScale)),
+    hh: Math.max(1, Math.round(frame.height * halfScale)),
   };
 }
 
@@ -496,7 +507,7 @@ function packLumenUniforms(
     uboF32[79] = frame.fallbackAmbient[3];
   }
 
-  const { rw, rh } = resolveRenderDims(frame);
+  const { rw, rh } = resolveRenderDims(frame, state.installedSceneScale);
   const nMode =
     frame.gbufferNormalMode === 'view-packed' ? 1 : frame.gbufferNormalMode === 'world' ? 2 : 0;
   uboF32[80] = rw;
@@ -689,10 +700,7 @@ function importLumenHandles(
   ) {
     return ok(undefined);
   }
-  const sceneScale =
-    targets.sceneScale !== undefined && targets.sceneScale < 0.999
-      ? Math.max(0.5, Math.min(1, targets.sceneScale))
-      : 1;
+  const sceneScale = clampLumenRenderScale(targets.sceneScale);
   const srcColor = targets.currentColor ?? targets.sceneColor;
   const depthView = builder.view(depthSource, { aspect: 'depth-only' });
 
@@ -775,9 +783,7 @@ function addLumenGraphPasses(
     },
     encode(pass, frame) {
       if (hzbBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
+      const { hw, hh } = resolveRenderDims(frame, state.installedSceneScale);
       pass.dispatch(shaders.hzb, hzbBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
     },
   });
@@ -961,7 +967,7 @@ function addLumenGraphPasses(
     },
     encode(pass, frame) {
       if (giResBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
+      const { rw, rh } = resolveRenderDims(frame, state.installedSceneScale);
       pass.dispatch(shaders.giResolve, giResBg, 0, 0, Math.ceil(rw / 8), Math.ceil(rh / 8), 1);
     },
   });
@@ -1012,16 +1018,14 @@ function addLumenGraphPasses(
     },
     encode(pass, frame) {
       if (reflTrBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
+      const { hw, hh } = resolveRenderDims(frame, state.installedSceneScale);
       pass.dispatch(shaders.reflTrace, reflTrBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
     },
   });
   if (!p8.ok) return p8;
 
   // Pass 9A & 9B: UE 5.8.1 Temporal (dual reprojection + YCoCg + NumFrames + M2) -> Post-Temporal Spatial
-  const p9 = addLumenReflDenoiserPasses(builder, name, h, shaders, () => ({
+  const p9 = addLumenReflDenoiserPasses(builder, name, h, shaders, state, () => ({
     offset: uboOffset,
     length: uboLength,
   }));
@@ -1114,6 +1118,7 @@ function addLumenReflDenoiserPasses(
   name: string,
   h: LumenGraphHandles,
   shaders: LumenShaderSet,
+  state: LumenMutableState,
   getUbo: () => { readonly offset: number; readonly length: number },
 ): Result<void, KernelError> {
   let tempBg: BindingSetId | 0 = 0;
@@ -1146,9 +1151,7 @@ function addLumenReflDenoiserPasses(
     },
     encode(pass, frame) {
       if (tempBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
+      const { hw, hh } = resolveRenderDims(frame, state.installedSceneScale);
       pass.dispatch(shaders.reflDenoise, tempBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
     },
   });
@@ -1170,9 +1173,7 @@ function addLumenReflDenoiserPasses(
     },
     encode(pass, frame) {
       if (spatBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
+      const { hw, hh } = resolveRenderDims(frame, state.installedSceneScale);
       pass.dispatch(shaders.reflSpatial, spatBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
     },
   });
@@ -1220,6 +1221,7 @@ export function createLumenHwrtKernelFeature(
     rcPrevOrigin0: [0, 0, 0],
     rcPrevOrigin1: [0, 0, 0],
     hasPrevRcOrigin: false,
+    installedSceneScale: 1,
   };
 
   const slots: LumenHistorySlots = {
@@ -1253,9 +1255,7 @@ export function createLumenHwrtKernelFeature(
   const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
   function ensureFrameResources(frame: KernelStandardPipelineFrame): void {
-    const { rw, rh } = resolveRenderDims(frame);
-    const hw = Math.max(1, (rw + 1) >>> 1);
-    const hh = Math.max(1, (rh + 1) >>> 1);
+    const { rw, rh, hw, hh } = resolveRenderDims(frame, state.installedSceneScale);
     const gridW = Math.max(1, Math.ceil(rw / SP_TILE_SIZE));
     const gridH = Math.max(1, Math.ceil(rh / SP_TILE_SIZE));
     state.probeGridW = gridW;
@@ -1318,6 +1318,7 @@ export function createLumenHwrtKernelFeature(
     name,
     stage,
     install(builder, targets) {
+      state.installedSceneScale = clampLumenRenderScale(targets.sceneScale);
       const handlesRes = importLumenHandles(
         builder,
         targets,

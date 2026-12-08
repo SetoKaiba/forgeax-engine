@@ -18,6 +18,15 @@ export const ScreenSpaceReflection = defineComponent('ScreenSpaceReflection', {
   // Glossy SSR fades from half this value to zero at the limit. The
   // deterministic mirror path uses half of that roughness range.
   maxRoughness: { type: 'f32', default: 0.6 },
+  // Optional spatial trace resolution scale in (0, 1]; default 1 traces at full resolution.
+  resolutionScale: { type: 'f32', default: 1 },
 });
 
-export type ScreenSpaceReflectionData = ShapeOf<SchemaOf<typeof ScreenSpaceReflection>>;
+type ScreenSpaceReflectionSchemaData = ShapeOf<SchemaOf<typeof ScreenSpaceReflection>>;
+
+export type ScreenSpaceReflectionData = {
+  readonly maxDistance: ScreenSpaceReflectionSchemaData['maxDistance'];
+  readonly thickness: ScreenSpaceReflectionSchemaData['thickness'];
+  readonly maxRoughness: ScreenSpaceReflectionSchemaData['maxRoughness'];
+  readonly resolutionScale?: ScreenSpaceReflectionSchemaData['resolutionScale'];
+};

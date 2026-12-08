@@ -1,7 +1,7 @@
 // Automatic ECS `Skylight.equirect` (PMREM IBL cubemap) and `SkyboxBackground` (cubemap skybox
 // KernelRenderFeature) synchronization onto `KernelRenderHost`.
 
-import type { World } from '@forgeax/engine-ecs';
+import { Time, type World } from '@forgeax/engine-ecs';
 import {
   type BindingSetId,
   type EnvironmentCubemapTint,
@@ -24,6 +24,7 @@ import type { AssetHandle, EquirectAsset } from '@forgeax/engine-types';
 import { SkyboxBackground } from '../components/skybox-background';
 import { Skylight } from '../components/skylight';
 import {
+  atmosphereMediumKey,
   atmosphereQuantizedKey,
   atmosphereSunLuminance,
   type ExtractedAtmosphereState,
@@ -61,9 +62,87 @@ interface CachedEnvCube {
 
 interface CachedAtmoEnvCube {
   readonly key: string;
+  readonly mediumKey: string;
+  readonly towardSun: readonly [number, number, number];
+  readonly skyLight: readonly [number, number, number];
+  readonly capturedAtSeconds: number | undefined;
   readonly textureId: TextureId;
   readonly mipCount: number;
   readonly faceSize: number;
+}
+
+const SKY_CAPTURE_COLOR_REL_TOLERANCE = 0.02;
+
+function readWorldElapsedSeconds(world: World, provided?: number): number | undefined {
+  try {
+    if (world.hasResource(Time)) {
+      const elapsed = world.getResource(Time).elapsed;
+      if (typeof elapsed === 'number' && Number.isFinite(elapsed)) return elapsed;
+    }
+  } catch {
+    // Fall through to caller-supplied elapsedSeconds.
+  }
+  return typeof provided === 'number' && Number.isFinite(provided) ? provided : undefined;
+}
+
+function sunDirectionCos(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  const al = Math.hypot(a[0], a[1], a[2]);
+  const bl = Math.hypot(b[0], b[1], b[2]);
+  if (al <= 1e-6 || bl <= 1e-6) return -1;
+  return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (al * bl);
+}
+
+function sameEffectiveSkyLight(
+  previous: readonly [number, number, number],
+  next: readonly [number, number, number],
+): boolean {
+  let prevMax = 0;
+  let nextMax = 0;
+  let maxDiff = 0;
+  for (let i = 0; i < 3; i++) {
+    const p = previous[i] ?? 0;
+    const n = next[i] ?? 0;
+    prevMax = Math.max(prevMax, Math.abs(p));
+    nextMax = Math.max(nextMax, Math.abs(n));
+    maxDiff = Math.max(maxDiff, Math.abs(n - p));
+  }
+  const scale = Math.max(prevMax, nextMax);
+  if (scale <= 1e-6) return maxDiff <= 1e-6;
+  return maxDiff / scale < SKY_CAPTURE_COLOR_REL_TOLERANCE;
+}
+
+function canDeferAtmosphereSkyCapture(
+  existing: CachedAtmoEnvCube,
+  mediumKey: string,
+  atmo: ExtractedAtmosphereState,
+  skyLight: readonly [number, number, number],
+  elapsedSeconds: number | undefined,
+): boolean {
+  const minAngleDeg = atmo.params.skyCaptureMinAngleDeg ?? 0;
+  const maxDeferSeconds = atmo.params.skyCaptureMaxDeferSeconds ?? 0;
+  if (
+    !Number.isFinite(minAngleDeg) ||
+    !Number.isFinite(maxDeferSeconds) ||
+    minAngleDeg <= 0 ||
+    maxDeferSeconds <= 0
+  ) {
+    return false;
+  }
+  if (
+    elapsedSeconds === undefined ||
+    existing.capturedAtSeconds === undefined ||
+    elapsedSeconds < existing.capturedAtSeconds ||
+    elapsedSeconds - existing.capturedAtSeconds >= maxDeferSeconds
+  ) {
+    return false;
+  }
+  if (existing.mediumKey !== mediumKey) return false;
+  const minSunCos = Math.cos((Math.min(minAngleDeg, 180) * Math.PI) / 180);
+  if (sunDirectionCos(existing.towardSun, atmo.towardSun) < minSunCos) return false;
+  return sameEffectiveSkyLight(existing.skyLight, skyLight);
 }
 
 function buildSkylightTint(
@@ -294,7 +373,7 @@ fn inverse_rotate_env(v: vec3<f32>, q: vec4<f32>) -> vec3<f32> {
 @fragment
 fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(t_color, 0));
-  let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
+  let cp = clamp(vec2<i32>(in.uv * vec2<f32>(c_dims)), vec2<i32>(0), c_dims - vec2<i32>(1));
   let scene_col = textureLoad(t_color, cp, 0);
 
   let d_dims = ${depthDims};
@@ -345,9 +424,17 @@ export class EcsEnvSync {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
     atmosphere?: ExtractedAtmosphereState | undefined,
+    elapsedSeconds?: number | undefined,
   ): EcsEnvFrameBinding {
     const registry = getWorldAssetRegistry(world);
-    const skylightEnv = this.syncSkylightEnv(world, registry, assets, host, atmosphere);
+    const skylightEnv = this.syncSkylightEnv(
+      world,
+      registry,
+      assets,
+      host,
+      atmosphere,
+      readWorldElapsedSeconds(world, elapsedSeconds),
+    );
     this.syncSkyboxBackground(world, registry, assets, host);
     return skylightEnv;
   }
@@ -364,6 +451,7 @@ export class EcsEnvSync {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
     providedAtmosphere?: ExtractedAtmosphereState | undefined,
+    elapsedSeconds?: number | undefined,
   ): EcsEnvFrameBinding {
     let foundSkylight = false;
     let handleVal = 0;
@@ -424,9 +512,10 @@ export class EcsEnvSync {
       tint,
       tintKey,
       intensity,
+      elapsedSeconds,
     );
     if (gpuBinding !== undefined) return gpuBinding;
-    const cube = this.ensureAtmosphereSkyCube(assets, atmo, tint, tintKey);
+    const cube = this.ensureAtmosphereSkyCube(assets, atmo, tint, tintKey, elapsedSeconds);
     if (cube === undefined) return {};
     return {
       envCubeTextureId: cube.textureId,
@@ -443,6 +532,7 @@ export class EcsEnvSync {
     tint: EnvironmentCubemapTint | undefined,
     tintKey: string,
     intensity: number,
+    elapsedSeconds: number | undefined,
   ): EcsEnvFrameBinding | undefined {
     if (
       this.atmoIblGpuUnavailable ||
@@ -475,8 +565,32 @@ export class EcsEnvSync {
             atmo.sunColor[2] * atmo.sunIntensity,
           ])
         : ([0, 0, 0] as const);
+    const mediumKey = `${atmosphereMediumKey(atmo.params)}#${tintKey}`;
     const gpu = this.atmoIblGpu;
-    gpu.update(atmo, skyLight, tint, tintKey, undefined, () => false);
+    gpu.update(
+      atmo,
+      skyLight,
+      tint,
+      tintKey,
+      elapsedSeconds,
+      (prevMediumKey, prevTowardSun, prevSkyLight, prevCapturedAtSeconds) =>
+        canDeferAtmosphereSkyCapture(
+          {
+            key: '',
+            mediumKey: prevMediumKey,
+            towardSun: prevTowardSun,
+            skyLight: prevSkyLight,
+            capturedAtSeconds: prevCapturedAtSeconds,
+            textureId: gpu.pmremTextureId,
+            mipCount: ATMO_IBL_MIP_COUNT,
+            faceSize: ATMO_IBL_FACE_SIZE,
+          },
+          mediumKey,
+          atmo,
+          skyLight,
+          elapsedSeconds,
+        ),
+    );
     this.setAtmosphereIblEnabled(host, true);
     return {
       envCubeTextureId: gpu.pmremTextureId,
@@ -491,8 +605,9 @@ export class EcsEnvSync {
     atmo: ExtractedAtmosphereState,
     tint: EnvironmentCubemapTint | undefined,
     tintKey: string,
+    elapsedSeconds?: number | undefined,
   ): CachedAtmoEnvCube | undefined {
-    const skyLight =
+    const skyLight: readonly [number, number, number] =
       atmo.hasSun && atmo.sunIntensity > 0
         ? atmosphereSunLuminance([
             atmo.sunColor[0] * atmo.sunIntensity,
@@ -500,9 +615,15 @@ export class EcsEnvSync {
             atmo.sunColor[2] * atmo.sunIntensity,
           ])
         : ([0, 0, 0] as const);
+    const mediumKey = `${atmosphereMediumKey(atmo.params)}#${tintKey}`;
     const key = `${atmosphereQuantizedKey(atmo.params, atmo.towardSun, skyLight)}#${tintKey}`;
-    if (this.atmoCube !== undefined && this.atmoCube.key === key) {
-      return this.atmoCube;
+    if (this.atmoCube !== undefined) {
+      if (this.atmoCube.key === key) {
+        return this.atmoCube;
+      }
+      if (canDeferAtmosphereSkyCapture(this.atmoCube, mediumKey, atmo, skyLight, elapsedSeconds)) {
+        return this.atmoCube;
+      }
     }
     const baseCube = evaluateAtmosphereSkyCubemapRgb32f(
       atmo.params,
@@ -529,6 +650,10 @@ export class EcsEnvSync {
     }
     this.atmoCube = {
       key,
+      mediumKey,
+      towardSun: [atmo.towardSun[0], atmo.towardSun[1], atmo.towardSun[2]],
+      skyLight: [skyLight[0], skyLight[1], skyLight[2]],
+      capturedAtSeconds: elapsedSeconds,
       textureId: texRes.value,
       mipCount: pmrem.mipCount,
       faceSize: pmrem.faceSize,
@@ -688,6 +813,9 @@ export class EcsEnvSync {
         const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
         const outRes = builder.createTexture(`${FEATURE_CUBEMAP_SKYBOX}.output`, {
           format: this.hdrFormat,
+          ...(targets.sceneScale !== undefined && targets.sceneScale < 0.999
+            ? { scale: targets.sceneScale }
+            : {}),
         });
         if (!outRes.ok) return outRes;
 

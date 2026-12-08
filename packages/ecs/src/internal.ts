@@ -23,6 +23,7 @@ import type { EntityHandle } from './entity-handle';
 import { type QuerySpanUnavailableError, worldPoisonedError } from './errors';
 import type { DerivedRangeWriter } from './query/derived-range-writer';
 import type { Query } from './query/query';
+import type { TimeResource } from './time';
 import type { EcsError, World } from './world';
 import { worldInternal } from './world-internal';
 
@@ -105,6 +106,29 @@ export function releaseUnadoptedUniqueRef(
     ? world[worldInternal].releaseUnadoptedUniqueRef(handle)
     : err(poisoned);
 }
+/** Synchronizes a publication-mirror World's Time snapshot from the authoritative source realm. */
+export function syncMirroredWorldTime(
+  world: World,
+  snapshot: Partial<
+    Pick<TimeResource, 'delta' | 'elapsed' | 'unscaledDelta' | 'unscaledElapsed' | 'scale'>
+  >,
+): void {
+  const t = world[worldInternal].clockWriter.time;
+  if (typeof snapshot.delta === 'number' && Number.isFinite(snapshot.delta))
+    t.delta = snapshot.delta;
+  if (typeof snapshot.elapsed === 'number' && Number.isFinite(snapshot.elapsed)) {
+    t.elapsed = snapshot.elapsed;
+  }
+  if (typeof snapshot.unscaledDelta === 'number' && Number.isFinite(snapshot.unscaledDelta)) {
+    t.unscaledDelta = snapshot.unscaledDelta;
+  }
+  if (typeof snapshot.unscaledElapsed === 'number' && Number.isFinite(snapshot.unscaledElapsed)) {
+    t.unscaledElapsed = snapshot.unscaledElapsed;
+  }
+  if (typeof snapshot.scale === 'number' && Number.isFinite(snapshot.scale))
+    t.scale = snapshot.scale;
+}
+
 export type {
   DerivedColumnBinding,
   DerivedRangeCursor,

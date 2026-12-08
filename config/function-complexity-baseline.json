@@ -395,7 +395,7 @@
     "packages/render/src/publication/draw-parameters.ts::DrawParameterPublisher.prepare": 22,
     "packages/render/src/publication/mesh.ts::sameValue": 23,
     "packages/render/src/publication/publisher.ts::createRenderPublisher.PublicationPreparation.keyToken": 23,
-    "packages/render/src/publication/publisher.ts::createRenderPublisher.PublicationPreparation.prepare": 26,
+    "packages/render/src/publication/publisher.ts::createRenderPublisher.PublicationPreparation.prepare": 22,
     "packages/render/src/publication/publisher.ts::createRenderPublisher.PublicationPreparation.prepareJointUpdates": 24,
     "packages/render/src/publication/record.ts::decodeRenderPublication": 30,
     "packages/render/src/publication/skin-joints.ts::SkinJointReferences.prepare": 22,

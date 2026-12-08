@@ -101,6 +101,9 @@ export function projectSsrSpatialInspection(
             maxDistance: config.maxDistance,
             thickness: config.thickness,
             maxRoughness: config.maxRoughness,
+            ...(config.resolutionScale === undefined
+              ? {}
+              : { resolutionScale: config.resolutionScale }),
           }),
     viewRange: admission.viewRange,
     coverage: copyCoverage(projection.coverage),

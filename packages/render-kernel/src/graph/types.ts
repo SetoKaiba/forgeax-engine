@@ -58,6 +58,8 @@ export interface KernelGraphImportedTextureDesc {
   readonly format: GPUTextureFormat;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
+  /** Resolution scale relative to `surfaceSize` when `width`/`height` are omitted (default 1). */
+  readonly scale?: number | undefined;
   readonly depth?: number | undefined;
   readonly dimension?: '2d' | '3d' | undefined;
   readonly arrayLayerCount?: number | undefined;
@@ -356,6 +358,10 @@ export interface KernelPipelineTargets {
   readonly outputTarget: KernelGraphTextureHandle;
   /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TSR). */
   readonly sceneScale?: number;
+  /** Active MSAA sample count of `sceneColor` / `sceneDepth` (`1` or `4`). */
+  readonly sampleCount?: 1 | 4;
+  /** Whether the backing kernel supports compute passes with `rgba16float` storage textures. */
+  readonly supportsCompute?: boolean;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
   /** Advance the active color texture so subsequent features and output passes read `next`. */
   setCurrentColor?(next: KernelGraphTextureHandle): void;
@@ -372,6 +378,8 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   currentColor: KernelGraphTextureHandle;
   outputTarget: KernelGraphTextureHandle;
   readonly sceneScale?: number;
+  readonly sampleCount?: 1 | 4;
+  readonly supportsCompute?: boolean;
   readonly extras: Record<string, KernelGraphTextureHandle>;
   setCurrentColor(next: KernelGraphTextureHandle): void;
   setExtra(name: string, handle: KernelGraphTextureHandle): void;

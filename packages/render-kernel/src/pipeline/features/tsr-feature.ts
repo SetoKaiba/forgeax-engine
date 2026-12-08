@@ -1,7 +1,7 @@
 // Temporal Super Resolution (TSR) KernelRenderFeature for `@forgeax/engine-render-kernel`.
 // Ported from ForgeaX Direct-RHI TSR (`packages/shader/src/tsr-reconstruct-common.wgsl` &
 // `packages/render/src/temporal/view.ts`):
-//   - Prime-period Halton(2, 3) subpixel jitter (`11` @ 100%, up to `37` @ 50%)
+//   - Prime-period Halton(2, 3) subpixel jitter (`11` @ 100%, up to `131` @ 25%)
 //   - Pass 1 (Compute @ render res): Closest-depth 3x3 velocity dilation + camera reprojection
 //   - Pass 2 (Compute @ full output res): 5-tap Stubbe Catmull-Rom history + 5-tap PLUS_MOVE_FAR
 //     jitter-aware upscaling + Karis HDR weighting + YCoCg variance/disocclusion rejection +
@@ -26,7 +26,18 @@ import type {
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../types.js';
 
-const FIRST_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61] as const;
+const FIRST_PRIMES = [
+  2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+  101, 103, 107, 109, 113, 127, 131,
+] as const;
+
+const TSR_MIN_RENDER_SCALE = 0.25;
+
+function clampTsrRenderScale(renderScale: number): number {
+  return Number.isFinite(renderScale)
+    ? Math.max(TSR_MIN_RENDER_SCALE, Math.min(1.0, renderScale))
+    : 1.0;
+}
 
 export function tsrHalton(index: number, base: number): number {
   let result = 0;
@@ -42,12 +53,12 @@ export function tsrHalton(index: number, base: number): number {
 
 /** Matches `packages/render/src/temporal/view.ts::temporalJitterSampleCount('tsr', scale)`. */
 export function tsrJitterSampleCount(renderScale: number): number {
-  const frac = Math.max(0.5, Math.min(1.0, renderScale));
+  const frac = clampTsrRenderScale(renderScale);
   const target = Math.round(8 * Math.max(1, 1 / (frac * frac)));
   for (const p of FIRST_PRIMES) {
     if (p >= target) return p;
   }
-  return 61;
+  return 131;
 }
 
 /** Computes Halton(2, 3) subpixel jitter in input pixels `[-0.5, +0.5]` and NDC `[-1/W, +1/W]`. */
@@ -420,7 +431,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Jitter-compensated input position for super-resolution sample kernel
   let unjittered_in_pos = (out_uv + u_tsr.jitter_scale.xy) * in_size;
   let base_px = clamp(vec2<i32>(floor(unjittered_in_pos)), vec2<i32>(0), in_dims - vec2<i32>(1));
-  let input_to_hist = clamp(u_tsr.jitter_scale.z, 1.0, 2.0);
+  let input_to_hist = clamp(u_tsr.jitter_scale.z, 1.0, 4.0);
   // UE 5.8.1 TSRUpdateHistory.usf:1107-1164: distance from input pixel center K to jittered output O.
   let d_ko = clamp(unjittered_in_pos - (vec2<f32>(base_px) + vec2<f32>(0.5)), vec2<f32>(-0.5), vec2<f32>(0.5));
 
@@ -831,7 +842,7 @@ export interface TsrKernelFeatureOptions {
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly historyPool?: TemporalHistoryPool | undefined;
-  /** Internal render scale in `[0.5, 1.0]` (default `1.0`). */
+  /** Internal render scale in `[0.25, 1.0]` (default `1.0`). */
   readonly renderScale?: number | undefined;
   /** Maximum accumulated sample count (default `16`, matching Direct-RHI `TSR_HISTORY_SAMPLE_COUNT`). */
   readonly historySamples?: number | undefined;
@@ -1035,6 +1046,8 @@ export function createTsrKernelFeature(
     }
     snapshotWidth = 0;
     snapshotHeight = 0;
+    snapshotInWidth = 0;
+    snapshotInHeight = 0;
     framesSinceReset = 0;
     captureSlot = -1;
   };
@@ -1088,7 +1101,7 @@ export function createTsrKernelFeature(
   let opaqueCopy: KernelGraphTextureHandle | undefined;
   const STORAGE_HISTORY_USAGE = 0x01 | 0x02 | 0x04 | 0x08 | 0x10; // COPY_SRC|COPY_DST|TEXTURE|STORAGE|RENDER
 
-  let renderScale = Math.max(0.5, Math.min(1.0, options.renderScale ?? 1.0));
+  let renderScale = clampTsrRenderScale(options.renderScale ?? 1.0);
   const historySamples = Math.max(4, Math.min(32, options.historySamples ?? 16));
   const varianceGamma = Math.max(0.5, options.varianceGamma ?? 1.35);
   let exposureHint = Math.max(0.1, options.exposureHint ?? 1.0);
@@ -1135,15 +1148,21 @@ export function createTsrKernelFeature(
       const depthSource = targets.extras?.gbufDepth ?? targets.sceneDepth;
       const depthView = builder.view(depthSource, { aspect: 'depth-only' });
 
+      const graphScale = clampTsrRenderScale(targets.sceneScale ?? 1.0);
+      const renderScaleDesc = graphScale < 0.999 ? { scale: graphScale } : {};
+      const resolveEffScale = (frame: KernelStandardPipelineFrame): number =>
+        clampTsrRenderScale(frame.renderScale ?? graphScale);
+
       let colorSlot: TemporalHistorySlot | undefined;
       let stabSlot: TemporalHistorySlot | undefined;
       let dilateSlot: TemporalHistorySlot | undefined;
       let responseSlot: TemporalHistorySlot | undefined;
+      let snapshotsUsable = false;
       const opaqueColor = opaqueCopy ?? srcColor;
       opaqueCopy = undefined;
 
       const ensureSlots = (frame: KernelStandardPipelineFrame): void => {
-        const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
+        const effScale = resolveEffScale(frame);
         const inW = Math.max(1, Math.round(frame.width * effScale));
         const inH = Math.max(1, Math.round(frame.height * effScale));
         const cRes = historyPool.acquire(colorKey, {
@@ -1174,6 +1193,7 @@ export function createTsrKernelFeature(
           usage: STORAGE_HISTORY_USAGE,
         });
         responseSlot = rRes.ok ? rRes.value : undefined;
+        snapshotsUsable = ensureSnapshots(frame.width, frame.height, inW, inH);
       };
 
       // Every history side is imported; the first failure, if any, ends the install below.
@@ -1181,24 +1201,49 @@ export function createTsrKernelFeature(
       const history = (
         label: string,
         format: GPUTextureFormat,
+        scaleDesc: { readonly scale?: number },
         pick: () => TextureId | undefined,
       ): KernelGraphTextureHandle => {
-        const imported = builder.importTexture(`${name}.${label}`, { format }, (f) => {
-          ensureSlots(f);
-          return pick() ?? (0 as never);
-        });
+        const imported = builder.importTexture(
+          `${name}.${label}`,
+          { format, ...scaleDesc },
+          (f) => {
+            ensureSlots(f);
+            return pick() ?? (0 as never);
+          },
+        );
         if (imported.ok) return imported.value;
         importFailure ??= imported;
         return srcColor;
       };
-      const dilatedRead = history('dilated-read', 'rgba16float', () => dilateSlot?.read);
-      const dilatedWrite = history('dilated-write', 'rgba16float', () => dilateSlot?.write);
-      const responseRead = history('response-read', 'rgba8unorm', () => responseSlot?.read);
-      const responseWrite = history('response-write', 'rgba8unorm', () => responseSlot?.write);
-      const histColorRead = history('hist-color-read', hdrFormat, () => colorSlot?.read);
-      const histColorWrite = history('hist-color-write', hdrFormat, () => colorSlot?.write);
-      const histStabRead = history('hist-stab-read', 'rgba8unorm', () => stabSlot?.read);
-      const histStabWrite = history('hist-stab-write', 'rgba8unorm', () => stabSlot?.write);
+      const dilatedRead = history(
+        'dilated-read',
+        'rgba16float',
+        renderScaleDesc,
+        () => dilateSlot?.read,
+      );
+      const dilatedWrite = history(
+        'dilated-write',
+        'rgba16float',
+        renderScaleDesc,
+        () => dilateSlot?.write,
+      );
+      const responseRead = history(
+        'response-read',
+        'rgba8unorm',
+        renderScaleDesc,
+        () => responseSlot?.read,
+      );
+      const responseWrite = history(
+        'response-write',
+        'rgba8unorm',
+        renderScaleDesc,
+        () => responseSlot?.write,
+      );
+      const histColorRead = history('hist-color-read', hdrFormat, {}, () => colorSlot?.read);
+      const histColorWrite = history('hist-color-write', hdrFormat, {}, () => colorSlot?.write);
+      const histStabRead = history('hist-stab-read', 'rgba8unorm', {}, () => stabSlot?.read);
+      const histStabWrite = history('hist-stab-write', 'rgba8unorm', {}, () => stabSlot?.write);
       if (importFailure !== undefined) return importFailure;
       const eyeAdaptBufRes = builder.importBuffer(`${name}.eye-adapt`, () =>
         useEyeAdaptThisFrame ? (eyeAdaptationSource?.() ?? fallbackEyeBuf) : fallbackEyeBuf,
@@ -1216,19 +1261,26 @@ export function createTsrKernelFeature(
       }[] = [];
       for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
         const snapshot = snapshots[slot] as Snapshot;
-        const imported = (label: string, pick: () => TextureId | undefined) =>
+        const imported = (
+          label: string,
+          scaleDesc: { readonly scale?: number },
+          pick: () => TextureId | undefined,
+        ) =>
           builder.importTexture(
             `${name}.resurrect${slot}-${label}`,
-            { format: 'rgba16float' },
-            (f) => pick() ?? f.defaultWhiteTexture,
+            { format: 'rgba16float', ...scaleDesc },
+            (f) => {
+              ensureSlots(f);
+              return pick() ?? f.defaultWhiteTexture;
+            },
           );
-        const colorRead = imported('color-read', () => snapshot.color);
+        const colorRead = imported('color-read', {}, () => snapshot.color);
         if (!colorRead.ok) return colorRead;
-        const guideRead = imported('guide-read', () => snapshot.guide);
+        const guideRead = imported('guide-read', renderScaleDesc, () => snapshot.guide);
         if (!guideRead.ok) return guideRead;
-        const colorWrite = imported('color-write', () => snapshot.color);
+        const colorWrite = imported('color-write', {}, () => snapshot.color);
         if (!colorWrite.ok) return colorWrite;
-        const guideWrite = imported('guide-write', () => snapshot.guide);
+        const guideWrite = imported('guide-write', renderScaleDesc, () => snapshot.guide);
         if (!guideWrite.ok) return guideWrite;
         snapshotRefs.push({
           colorRead: colorRead.value,
@@ -1253,7 +1305,7 @@ export function createTsrKernelFeature(
           uboF32.set(invCurrVp, 0);
           uboF32.set(hasPrevVp ? prevVp : unjittered, 16);
 
-          const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
+          const effScale = resolveEffScale(frame);
           const inW = Math.max(1, Math.round(frame.width * effScale));
           const inH = Math.max(1, Math.round(frame.height * effScale));
           uboF32[32] = inW;
@@ -1287,8 +1339,7 @@ export function createTsrKernelFeature(
           uboF32[49] = hasPrevVp ? prevCamPos[1] : frame.camera.position[1];
           uboF32[50] = hasPrevVp ? prevCamPos[2] : frame.camera.position[2];
           uboF32[51] = hasPrevVp ? prevJitterUv[1] : 0;
-          const usable = ensureSnapshots(frame.width, frame.height, inW, inH);
-          scheduleSnapshots(usable, valid);
+          scheduleSnapshots(snapshotsUsable, valid);
 
           const slice = res.writeUniform(uboBytes);
           uboOffset = slice.offset;
@@ -1303,7 +1354,7 @@ export function createTsrKernelFeature(
         },
         encode(pass, frame) {
           if (dilateBg === 0) return;
-          const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
+          const effScale = resolveEffScale(frame);
           const inW = Math.max(1, Math.round(frame.width * effScale));
           const inH = Math.max(1, Math.round(frame.height * effScale));
           pass.dispatch(dilateShader, dilateBg, 0, 0, Math.ceil(inW / 8), Math.ceil(inH / 8), 1);
@@ -1327,7 +1378,7 @@ export function createTsrKernelFeature(
         },
         encode(pass, frame) {
           if (responseBg === 0) return;
-          const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
+          const effScale = resolveEffScale(frame);
           const inW = Math.max(1, Math.round(frame.width * effScale));
           const inH = Math.max(1, Math.round(frame.height * effScale));
           pass.dispatch(
@@ -1455,7 +1506,7 @@ export function createTsrKernelFeature(
       const source = targets.currentColor ?? targets.sceneColor;
       const copy = builder.createTexture(`${name}.opaque-color`, {
         format: hdrFormat,
-        scale: targets.sceneScale ?? 1,
+        scale: clampTsrRenderScale(targets.sceneScale ?? 1.0),
       });
       if (!copy.ok) return copy;
       let bindings: BindingSetId | 0 = 0;
@@ -1482,13 +1533,14 @@ export function createTsrKernelFeature(
     feature,
     opaqueFeature,
     setRenderScale(scale: number): void {
-      const clamped = Math.max(0.5, Math.min(1.0, scale));
+      const clamped = clampTsrRenderScale(scale);
       if (Math.abs(clamped - renderScale) > 1e-4) {
         renderScale = clamped;
         hasPrevVp = false;
         historyPool.invalidate(colorKey);
         historyPool.invalidate(stabKey);
         historyPool.invalidate(dilateKey);
+        historyPool.invalidate(responseKey);
       }
     },
     getRenderScale(): number {
@@ -1520,6 +1572,7 @@ export function createTsrKernelFeature(
       historyPool.invalidate(colorKey);
       historyPool.invalidate(stabKey);
       historyPool.invalidate(dilateKey);
+      historyPool.invalidate(responseKey);
     },
     dispose(): void {
       if (disposed) return;

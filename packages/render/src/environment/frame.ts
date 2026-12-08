@@ -1,10 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
-  type AtmosphereInvalidParameterError,
+  AtmosphereInvalidParameterError,
   EnvironmentSourceConflictError,
   FogCardinalityError,
 } from '../errors/render';
 import type {
+  AtmosphereParameters,
   EnvironmentCandidate,
   EnvironmentFrame,
   EnvironmentSource,
@@ -151,6 +152,41 @@ export function forwardVertexFogIsActive(
   );
 }
 
+const ATMOSPHERE_OPT_IN_BOOLEANS = [
+  'aerialPerspectiveShadows',
+  'aerialPerspectiveFarShadowOnly',
+  'cullSunShadowBelowHorizon',
+] as const;
+
+const ATMOSPHERE_OPT_IN_NON_NEGATIVE = [
+  'skyCaptureMinAngleDeg',
+  'skyCaptureMaxDeferSeconds',
+] as const;
+
+function validateAtmosphereOptIns(
+  atmosphere: AtmosphereParameters,
+): AtmosphereInvalidParameterError | undefined {
+  const extended = atmosphere as unknown as Record<string, unknown>;
+  for (const field of ATMOSPHERE_OPT_IN_BOOLEANS) {
+    const value = extended[field];
+    if (value !== undefined && typeof value !== 'boolean') {
+      return new AtmosphereInvalidParameterError(field, Number.NaN, { min: 0, max: 1 });
+    }
+  }
+  for (const field of ATMOSPHERE_OPT_IN_NON_NEGATIVE) {
+    const value = extended[field];
+    if (value === undefined) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      return new AtmosphereInvalidParameterError(
+        field,
+        typeof value === 'number' ? value : Number.NaN,
+        { min: 0, max: Number.POSITIVE_INFINITY },
+      );
+    }
+  }
+  return undefined;
+}
+
 /** Select one immutable frame fact set for every Standard lighting path. */
 export function selectEnvironment(
   input: EnvironmentSelectionInput,
@@ -169,7 +205,9 @@ export function selectEnvironment(
   const selectedFog = fogSelection.value;
   const selected = input.environments[0];
   if (selected?.kind === 'atmosphere') {
-    const invalid = validateAtmosphereParameters(selected.atmosphere);
+    const invalid =
+      validateAtmosphereParameters(selected.atmosphere) ??
+      validateAtmosphereOptIns(selected.atmosphere);
     if (invalid !== undefined) return err(invalid);
   }
   if (selected?.kind === 'atmosphere' && input.suns.length !== 1) {

@@ -50,6 +50,8 @@ export function createPipelineTargets(init: {
   readonly shadowMap?: KernelGraphTextureHandle;
   readonly ldrColor?: KernelGraphTextureHandle;
   readonly sceneScale?: number;
+  readonly sampleCount?: 1 | 4;
+  readonly supportsCompute?: boolean;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
 }): MutableKernelPipelineTargets {
   const extras: Record<string, KernelGraphTextureHandle> = { ...(init.extras ?? {}) };
@@ -59,6 +61,8 @@ export function createPipelineTargets(init: {
     ...(init.shadowMap === undefined ? {} : { shadowMap: init.shadowMap }),
     ...(init.ldrColor === undefined ? {} : { ldrColor: init.ldrColor }),
     ...(init.sceneScale === undefined ? {} : { sceneScale: init.sceneScale }),
+    ...(init.sampleCount === undefined ? {} : { sampleCount: init.sampleCount }),
+    ...(init.supportsCompute === undefined ? {} : { supportsCompute: init.supportsCompute }),
     currentColor: init.sceneColor,
     outputTarget: init.outputTarget,
     extras,
@@ -381,7 +385,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       format: desc.format,
       ...(desc.width === undefined ? {} : { width: desc.width }),
       ...(desc.height === undefined ? {} : { height: desc.height }),
-      scale: 1,
+      scale: desc.scale ?? 1,
       sampleCount: 1,
       mipLevelCount: Math.max(1, desc.mipLevelCount ?? 1),
       arrayLayerCount: Math.max(1, desc.depth ?? desc.arrayLayerCount ?? 1),

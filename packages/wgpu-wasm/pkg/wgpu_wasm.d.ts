@@ -750,10 +750,10 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_update_mesh_vertices: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmwgpurenderkernel_upload_dynamic_texture: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h27377251ab6b48ab: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h3aa46f726fde6c96: (a: number, b: number) => number;
+    readonly wasm_bindgen_996906e675ec75c3___convert__closures_____invoke___js_sys_f4f5a3199ae97547___Function_fn_wasm_bindgen_996906e675ec75c3___JsValue_____wasm_bindgen_996906e675ec75c3___sys__Undefined___js_sys_f4f5a3199ae97547___Function_fn_wasm_bindgen_996906e675ec75c3___JsValue_____wasm_bindgen_996906e675ec75c3___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_996906e675ec75c3___convert__closures_____invoke___wasm_bindgen_996906e675ec75c3___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_996906e675ec75c3___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_996906e675ec75c3___convert__closures_____invoke___web_sys_8487302d69d7dc84___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_996906e675ec75c3___convert__closures_____invoke___wgpu_wasm_683ca0df19a06d41___rhi__RhiWgpuCompletionRequest__true_: (a: number, b: number) => number;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

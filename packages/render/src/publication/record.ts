@@ -6,6 +6,7 @@ import {
   type RenderPublicationMetadata,
 } from './contract';
 import { OwnedDrawParameterColumns } from './draw-parameters';
+import { instanceTransformsByteLength } from './instance-transforms';
 
 /**
  * Wire protocol of one source publication. Per-frame facts live in one
@@ -30,6 +31,7 @@ export type RenderPublicationSide = {
   readonly [K in SideKey]?: RenderPublication[K];
 } & {
   readonly drawParameters?: RenderPublication['drawParameters'];
+  readonly instanceTransforms?: RenderPublication['instanceTransforms'];
   readonly replica?: RenderPublication['replica'];
   /** Top-level frame metadata entries that differ from the last accepted publication. */
   readonly metadata?: Partial<RenderPublicationMetadata>;
@@ -292,6 +294,10 @@ export function encodeRenderPublication(
     side ??= {};
     side.drawParameters = packet.drawParameters;
   }
+  if (packet.instanceTransforms !== undefined) {
+    side ??= {};
+    side.instanceTransforms = packet.instanceTransforms;
+  }
   if (packet.replica !== undefined) {
     side ??= {};
     side.replica = packet.replica;
@@ -408,20 +414,24 @@ export function decodeRenderPublication(
     metadata,
     ...renderPublicationRecordColumns(message.record, counts),
     drawParameters: side.drawParameters,
+    instanceTransforms: side.instanceTransforms,
     replica: side.replica,
     ...(decodedSide as Pick<RenderPublication, SideKey>),
   });
 }
 
-/** The record returns to its publisher with the frame completion. */
+/** The record and pooled instance-transform buffer return to their publisher on completion. */
 export function renderPublicationTransfers(message: RenderPublicationMessage): ArrayBuffer[] {
-  return [message.record];
+  const instanceBuffer = message.side?.instanceTransforms?.buffer;
+  return instanceBuffer instanceof ArrayBuffer && instanceBuffer !== message.record
+    ? [message.record, instanceBuffer]
+    : [message.record];
 }
 
 /**
- * Bytes one publication carries across the Worker boundary: the logical record
- * and draw parameter columns, plus transferred asset buffers. Other
- * structured-cloned side rows are not counted.
+ * Bytes one publication carries across the Worker boundary: the logical record,
+ * draw parameter columns, and instance transform ranges, plus transferred asset buffers.
+ * Other structured-cloned side rows are not counted.
  */
 export function renderPublicationBytes(message: RenderPublicationMessage): {
   readonly columns: number;
@@ -438,7 +448,19 @@ export function renderPublicationBytes(message: RenderPublicationMessage): {
       : parameters.entities.byteLength +
         parameters.values.byteLength +
         parameters.removed.byteLength;
-  return { columns: renderPublicationRecordLength(message) + parameterBytes, assets };
+  const instances = message.side?.instanceTransforms;
+  const instanceBytes =
+    instances === undefined ||
+    !Number.isSafeInteger(instances.entryCount) ||
+    !Number.isSafeInteger(instances.floatCount) ||
+    instances.entryCount < 0 ||
+    instances.floatCount < 0
+      ? 0
+      : instanceTransformsByteLength(instances.entryCount, instances.floatCount);
+  return {
+    columns: renderPublicationRecordLength(message) + parameterBytes + instanceBytes,
+    assets,
+  };
 }
 
 function collectPublicationBuffers(value: unknown, buffers: Set<ArrayBuffer>): void {
@@ -517,38 +539,53 @@ export function prepareRenderPublicationTransfer(
   };
 }
 
+function columnTransferBuffers(
+  message: RenderPublicationMessage,
+  includeRecord: boolean,
+): ArrayBuffer[] {
+  if (!includeRecord) return [];
+  const side = message.side;
+  const out: ArrayBuffer[] = [message.record];
+  const instanceBuffer = side?.instanceTransforms?.buffer;
+  if (instanceBuffer instanceof ArrayBuffer && instanceBuffer !== message.record)
+    out.push(instanceBuffer);
+  const parameters =
+    side?.drawParameters instanceof OwnedDrawParameterColumns
+      ? side.drawParameters.entities.buffer
+      : undefined;
+  if (parameters !== undefined && !out.includes(parameters)) out.push(parameters);
+  return out;
+}
+
+function hasPublishedAssetPayloads(side: RenderPublicationSide | undefined): boolean {
+  return (
+    side?.assets !== undefined ||
+    side?.assetVersions !== undefined ||
+    side?.assetPatches !== undefined
+  );
+}
+
 function collectAssetTransfers(
   message: RenderPublicationMessage,
   includeRecord: boolean,
 ): ArrayBuffer[] {
   const side = message.side;
-  const parameters =
-    includeRecord && side?.drawParameters instanceof OwnedDrawParameterColumns
-      ? side.drawParameters.entities.buffer
-      : undefined;
-  if (
-    side?.assets === undefined &&
-    side?.assetVersions === undefined &&
-    side?.assetPatches === undefined
-  )
-    return parameters !== undefined
-      ? [message.record, parameters]
-      : includeRecord
-        ? [message.record]
-        : [];
-  const buffers = new Set<ArrayBuffer>();
-  if (includeRecord) buffers.add(message.record);
-  if (parameters !== undefined) buffers.add(parameters);
-  for (const row of side.assets ?? EMPTY) collectPublicationBuffers(row.value, buffers);
-  for (const row of side.assetVersions ?? EMPTY) {
+  if (!hasPublishedAssetPayloads(side)) return columnTransferBuffers(message, includeRecord);
+  const buffers = new Set<ArrayBuffer>(columnTransferBuffers(message, includeRecord));
+  for (const row of side?.assets ?? EMPTY) collectPublicationBuffers(row.value, buffers);
+  for (const row of side?.assetVersions ?? EMPTY) {
     if (row.value?.kind === 'mesh') collectPublicationBuffers(row.value, buffers);
   }
-  for (const patch of side.assetPatches ?? EMPTY) {
+  for (const patch of side?.assetPatches ?? EMPTY) {
     collectPublicationBuffers(patch.fields, buffers);
     for (const range of patch.ranges) collectPublicationBuffers(range.bytes, buffers);
   }
-  // The record is recycled separately and is never an asset buffer.
-  if (!includeRecord) buffers.delete(message.record);
+  // The record and pooled instance-transform buffers are recycled separately, never asset buffers.
+  if (!includeRecord) {
+    buffers.delete(message.record);
+    const instanceBuffer = side?.instanceTransforms?.buffer;
+    if (instanceBuffer instanceof ArrayBuffer) buffers.delete(instanceBuffer);
+  }
   return [...buffers];
 }
 

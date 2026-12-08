@@ -473,6 +473,10 @@ export interface RenderKernelExecutionTarget {
   readonly assets?: Partial<KernelAssetApi>;
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Whether this backend supports compute passes with `rgba16float` storage textures. */
+  readonly supportsCompute?: boolean | (() => boolean);
+  /** Whether the underlying GPU device has the WGSL `shader-f16` feature enabled. */
+  readonly supportsShaderF16?: boolean | (() => boolean);
   /** Physical extent of a backend-owned window, independent of the scene render extent. */
   getWindowPhysicalSize?(): Result<readonly [number, number], KernelError>;
   beginSceneDelta?(minBytes?: number): SceneDeltaWriter;

@@ -75,6 +75,7 @@ export interface KernelSceneSourceHost {
   releaseSkinRange(offset: number, jointCount: number): void;
   getSceneRevision(): number;
   bumpShadowCastersRevision(): void;
+  markLodFadeUsed?(): void;
   commitPartitionedDelta(
     write: (writer: SceneDeltaWriter) => void,
     options?: {
@@ -126,6 +127,26 @@ export interface KernelSceneSourceHost {
   removeTexture(key: KernelResourceKey): void;
   removeSampler(key: KernelResourceKey): void;
   unregisterSceneSource(namespace: string): void;
+}
+
+function resolveIncrementalQueue(
+  skinned: boolean,
+  masked: boolean,
+  baseQueue: number,
+  transparent: boolean,
+): number {
+  if (!skinned || transparent) return baseQueue;
+  if (baseQueue >= 2471 && baseQueue <= 2490) return baseQueue;
+  return masked ? 2470 : Math.max(2451, Math.min(2469, baseQueue));
+}
+
+function resolveIncrementalObjectDrawParams(
+  obj: KernelStandardRenderObjectInput,
+  skinSlot: number,
+): { readonly params: readonly number[] | undefined; readonly slot: number } {
+  return obj.drawParams !== undefined
+    ? { params: obj.drawParams, slot: skinSlot || (obj.drawParams[7] ?? 0) }
+    : { params: obj.tint, slot: skinSlot };
 }
 
 /**
@@ -475,8 +496,7 @@ export class KernelSceneSource {
     const skinSlot = obj.skinSlot ?? binding.skinSlotFromKey;
     const baseQueue = obj.queue ?? binding.queue;
     const transparent = binding.transparent || baseQueue > 2500;
-    const queue =
-      binding.skinned && !transparent ? Math.max(2451, Math.min(2490, baseQueue)) : baseQueue;
+    const queue = resolveIncrementalQueue(binding.skinned, binding.masked, baseQueue, transparent);
     const row = this.objects.update(
       obj,
       binding.meshId,
@@ -491,18 +511,9 @@ export class KernelSceneSource {
     const invChannels =
       obj.lightingChannels === undefined ? 0 : ~(obj.lightingChannels >>> 0) >>> 0;
     const paramX = obj.lodFade ?? 0;
-    if (obj.drawParams !== undefined) {
-      this.objects.updateParams(
-        row,
-        obj.drawParams,
-        paramZ,
-        skinSlot || (obj.drawParams[7] ?? 0),
-        invChannels,
-        paramX,
-      );
-    } else {
-      this.objects.updateParams(row, obj.tint, paramZ, skinSlot, invChannels, paramX);
-    }
+    if (paramX !== 0) this.host.markLodFadeUsed?.();
+    const { params, slot } = resolveIncrementalObjectDrawParams(obj, skinSlot);
+    this.objects.updateParams(row, params, paramZ, slot, invChannels, paramX);
   }
 
   private syncIncrementalFallback(

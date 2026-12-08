@@ -3,6 +3,7 @@
 
 export const BLOOM_MIP_SCALES = [0.5, 0.25, 0.125, 0.0625, 0.03125] as const;
 const BLOOM_KERNEL_RADII = [6, 10, 14, 18, 22] as const;
+export const BLOOM_MIP_PAIR_COUNTS = [3, 5, 7, 9, 11] as const;
 const BLOOM_BLUR_UBO_FLOATS = 28; // vec4 step_meta + array<vec4<f32>, 6> pairs = 112 bytes
 
 export interface BloomBlurUboBank {

@@ -216,6 +216,7 @@ export function buildStandardTopologyKey(
     readonly outputFormat: GPUTextureFormat;
     readonly headless: boolean;
     readonly supportsScene4Bgl: boolean;
+    readonly supportsCompute?: boolean | undefined;
     readonly hasShadowLight: boolean;
     readonly shadowAtlasDim: number;
     readonly shadowAtlasHeight: number;
@@ -246,7 +247,7 @@ export function buildStandardTopologyKey(
     !base.directTargetOutput && base.supportsScene4Bgl && input.mrtGBuffer === true;
   const renderScale =
     !base.directTargetOutput && input.renderScale !== undefined && input.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
+      ? Math.max(0.25, Math.min(1, Math.round(input.renderScale * 100) / 100))
       : undefined;
   const lensTopo = resolveLensPostTopology(input, base.directTargetOutput);
   const topology: KernelStandardGraphTopology = {
@@ -282,6 +283,7 @@ export function buildStandardTopologyKey(
     Number(base.hasOpaqueDepthSnapshot),
     Number(base.hasOpaqueColorSnapshot),
     Number(topology.supportsScene4Bgl),
+    Number(topology.supportsCompute === true),
     topology.hasShadowLight
       ? `${topology.shadowAtlasDim}x${topology.shadowAtlasHeight ?? topology.shadowAtlasDim}:${topology.primaryShadowTileDim ?? 0}`
       : 0,
@@ -1081,6 +1083,102 @@ export function computePointShadowFaces(
     cUbo.set(vpOut, 16);
   }
   return { near, far, pos };
+}
+
+export function computeSpotOrPointShadowMatrix(
+  slot: number,
+  camera: KernelStandardCameraInput,
+  light: KernelStandardLightInput,
+  cascadeLayerMasks: Uint32Array,
+  cascadeVps: readonly Float32Array[],
+  cascadeCamPositions: readonly [number, number, number][],
+  cascadeViewUboF32: readonly Float32Array[],
+  shadowViewScratch: Float32Array,
+  shadowOrthoScratch: Float32Array,
+): void {
+  cascadeLayerMasks[slot] = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
+  const vpOut = cascadeVps[slot] as Float32Array;
+  const pos = light.position ?? [0, 5, 0];
+  const camPos = cascadeCamPositions[slot] as [number, number, number];
+  camPos[0] = pos[0];
+  camPos[1] = pos[1];
+  camPos[2] = pos[2];
+  if (light.shadowViewProj !== undefined) {
+    vpOut.set(light.shadowViewProj.subarray(0, 16), 0);
+  } else {
+    const dir = light.direction ?? [0, -1, 0];
+    const dLen = Math.hypot(dir[0], dir[1], dir[2]);
+    let dx = 0;
+    let dy = -1;
+    let dz = 0;
+    if (dLen > 1e-5) {
+      dx = dir[0] / dLen;
+      dy = dir[1] / dLen;
+      dz = dir[2] / dLen;
+    }
+    const target: readonly [number, number, number] = light.shadowTarget ?? [
+      pos[0] + dx,
+      pos[1] + dy,
+      pos[2] + dz,
+    ];
+    const up: readonly [number, number, number] = Math.abs(dy) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+    if (light.kind === 'directional') {
+      const baseDist = Math.max(2, light.shadowDistance ?? 24);
+      const halfExtent = baseDist * 0.5;
+      camPos[0] = target[0] - dx * baseDist;
+      camPos[1] = target[1] - dy * baseDist;
+      camPos[2] = target[2] - dz * baseDist;
+      kernelMat4Ortho(
+        -halfExtent,
+        halfExtent,
+        -halfExtent,
+        halfExtent,
+        0.5,
+        baseDist * 2.5,
+        shadowOrthoScratch,
+      );
+      kernelMat4LookAt(camPos, target, up, shadowViewScratch);
+      kernelMat4Multiply(shadowOrthoScratch, shadowViewScratch, vpOut);
+    } else {
+      const outerCos = Math.max(-0.99, Math.min(0.99, light.outerConeCos ?? 0.5));
+      const fov =
+        light.kind === 'spot'
+          ? Math.max(0.15, Math.min(Math.PI * 0.92, Math.acos(outerCos) * 2))
+          : Math.PI * 0.65;
+      const far = Math.max(
+        2,
+        light.shadowDistance ?? (light.range && light.range < 1e7 ? light.range : 40),
+      );
+      const near = Math.max(0.05, Math.min(far * 0.9, light.shadowNear ?? 0.25));
+      kernelMat4Perspective(fov, 1.0, near, far, shadowOrthoScratch);
+      kernelMat4LookAt(pos, target, up, shadowViewScratch);
+      kernelMat4Multiply(shadowOrthoScratch, shadowViewScratch, vpOut);
+    }
+  }
+  const cUbo = cascadeViewUboF32[slot] as Float32Array;
+  cUbo.set(camera.viewProj, 0);
+  cUbo.set(vpOut, 16);
+}
+
+export function packSkyboxUniform(
+  out: Float32Array,
+  invViewProj: Float32Array,
+  skybox: NonNullable<KernelStandardFrameInput['skybox']>,
+): void {
+  out.set(invViewProj, 0);
+  out[16] = skybox.zenithColor[0];
+  out[17] = skybox.zenithColor[1];
+  out[18] = skybox.zenithColor[2];
+  out[19] = skybox.intensity ?? 1.0;
+  out[20] = skybox.horizonColor[0];
+  out[21] = skybox.horizonColor[1];
+  out[22] = skybox.horizonColor[2];
+  out[23] = 0;
+  const g = skybox.groundColor ?? skybox.horizonColor;
+  out[24] = g[0];
+  out[25] = g[1];
+  out[26] = g[2];
+  out[27] = 0;
 }
 
 export function selectVisibleFallbackDraws(

@@ -2289,12 +2289,69 @@ function resolveDrawTimingStep(
   return [sampleTime, dt];
 }
 
+function resolveProfileGtaoScale(profile: RenderProfile): number {
+  const qScale = profile.quality?.ambientOcclusion?.resolutionScale;
+  if (typeof qScale === 'number' && Number.isFinite(qScale) && qScale > 0 && qScale <= 1) {
+    return Math.max(0.25, Math.min(1, qScale));
+  }
+  if (profile.ambientOcclusion?.gtao?.downsample === true) return 0.5;
+  return 1;
+}
+
+function resolveProfileRenderScale(profile: RenderProfile): number | undefined {
+  const scale = profile.quality?.resolutionScale;
+  if (typeof scale === 'number' && Number.isFinite(scale) && scale > 0 && scale < 0.999) {
+    return Math.max(0.25, Math.min(1, scale));
+  }
+  return undefined;
+}
+
+function resolveSurfaceFrameTime(
+  world: World | undefined,
+  profile: RenderProfile,
+  sampleTime: number,
+): number {
+  if (profile.surfaceFrameTimeClock !== 'world-elapsed') return sampleTime;
+  try {
+    if (world?.hasResource(Time)) {
+      const elapsed = world.getResource(Time).elapsed;
+      return typeof elapsed === 'number' && Number.isFinite(elapsed) ? elapsed : 0;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function applyStandardProfileOptIns(host: KernelRenderHost, profile: RenderProfile): void {
+  host.setProfileOptIns({
+    shaderFloat16: profile.shaderFloat16 === true,
+    tsrFastMode: profile.tsrQuality === 'fast',
+    atmosphere:
+      profile.atmosphere === undefined
+        ? undefined
+        : {
+            aerialPerspectiveQuality:
+              profile.atmosphere.aerialPerspectiveQuality === 'fast'
+                ? 'fast'
+                : profile.atmosphere.aerialPerspectiveQuality !== undefined
+                  ? 'standard'
+                  : undefined,
+            skyViewVariableSteps: profile.atmosphere.skyViewVariableSteps,
+            skyViewPositionQuantizationM: profile.atmosphere.skyViewPositionQuantizationM,
+          },
+    gtaoResolutionScale: resolveProfileGtaoScale(profile),
+    ssrResolutionScale: profile.quality?.ssr?.resolutionScale,
+  });
+}
+
 function applyStandardProfileGtao(
   host: KernelRenderHost,
   profile: RenderProfile,
   gtaoState: { installed: boolean },
   world?: World,
 ): void {
+  applyStandardProfileOptIns(host, profile);
   const ao = profile.ambientOcclusion;
   if (ao?.enabled === false) {
     host.setFeatureEnabled('kernel.gtao', false);
@@ -2313,6 +2370,7 @@ function applyStandardProfileGtao(
       radius: typeof ao.radius === 'number' && Number.isFinite(ao.radius) ? ao.radius : 0.75,
       intensity:
         typeof ao.intensity === 'number' && Number.isFinite(ao.intensity) ? ao.intensity : 1.25,
+      scale: resolveProfileGtaoScale(profile),
     });
     if (res.ok) gtaoState.installed = true;
   } else if (gtaoState.installed) {
@@ -3148,6 +3206,12 @@ export async function createKernelCompatRenderer(
     }
     applyStandardProfileGtao(host, currentProfile, gtaoState, params.renderTargetWorld);
     dynamicGeometry.warmWorldMeshes(params.renderTargetWorld);
+    const surfaceElapsedTime = resolveSurfaceFrameTime(
+      params.renderTargetWorld,
+      currentProfile,
+      params.sampleTime,
+    );
+    const profileRenderScale = resolveProfileRenderScale(currentProfile);
     let display: ReturnType<typeof prepareAndSubmitDisplayViews>;
     let batchStarted = false;
     try {
@@ -3158,7 +3222,7 @@ export async function createKernelCompatRenderer(
         params.width,
         params.height,
         params.dt,
-        params.sampleTime,
+        surfaceElapsedTime,
       );
       if (!display.ok) {
         return display;
@@ -3171,12 +3235,13 @@ export async function createKernelCompatRenderer(
         height: params.height,
         deviceGeneration,
         deltaSeconds: params.dt,
-        elapsedSeconds: params.sampleTime,
+        elapsedSeconds: surfaceElapsedTime,
         frameId: frameId + 1,
         cameraEntity: display.value.directCamera,
         displayCameraViews: displayViews,
         lightFunctionCameraPositions,
         renderPath: currentProfile.renderPath,
+        renderScale: profileRenderScale,
         readbackTicketId: params.ticketSet?.displayTicketId,
         hdrReadbackTicketId: params.ticketSet?.hdrTicketId,
         ldrReadbackTicketId: params.ticketSet?.ldrTicketId,

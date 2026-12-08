@@ -102,6 +102,7 @@ import {
   BGL_SLOT_VIEW,
   LAYOUT_FAMILY_SCENE_4BGL,
   psoKeyBigInt,
+  VIEW_UNIFORM_SLOT_STRIDE,
 } from './pso-key.js';
 import {
   alignBufferBytes4,
@@ -110,8 +111,10 @@ import {
   buildRhiRenderPipelineDesc,
   collectFrameSetBindingSlots,
   consumeKernelCopyTextureOrigin,
+  createExplicitShaderGroupLayout,
   createTimingSlot,
   destroyTimingSlot,
+  type ExplicitShaderGroupLayout,
   formatHasStencilAspect,
   GPU_TEX_COPY_DST,
   GPU_TEX_COPY_SRC,
@@ -126,7 +129,6 @@ import {
   MIPGEN_WGSL,
   mapAndDecodeTimingSlot,
   type PendingRhiReadback,
-  parseGroupBindGroupLayoutEntries,
   poolVertexStrideOf,
   type RhiMaterialRecord,
   type RhiMeshRecord,
@@ -210,6 +212,8 @@ export class RhiPhysicalExecutor {
   private readonly frameExternalMatBgs = new Map<number, BindGroup>();
   private readonly scene4Bgl: RhiScene4BglState | undefined;
   private sceneLightFunctionWgsl: string | undefined;
+  private pendingSceneLightFunctionWgsl: string | undefined;
+  private sceneLightFunctionsActivated = false;
   private readonly sceneLightFunctionFrameGroups = new Map<number, BindGroup>();
   private readonly sceneLightFunctionOffsets: number[] = [];
   private frameUniformBuffer: Buffer | undefined;
@@ -264,14 +268,7 @@ export class RhiPhysicalExecutor {
   private readonly mipgenPipelines = new Map<GPUTextureFormat, RenderPipeline>();
   private readonly explicitPsoBgl0 = new WeakMap<object, BindGroupLayout>();
   private readonly explicitPsoBgl1 = new WeakMap<object, BindGroupLayout>();
-  private readonly explicitShaderLayouts = new Map<
-    string,
-    {
-      readonly bgl0: BindGroupLayout;
-      readonly bgl1?: BindGroupLayout | undefined;
-      readonly pipelineLayout: PipelineLayout;
-    }
-  >();
+  private readonly explicitShaderLayouts = new Map<string, ExplicitShaderGroupLayout>();
   private readonly pendingReadbacks = new Map<number, PendingRhiReadback>();
   private timingSlots: RhiReplayTimingSlot[] = [];
   private timingConfigPassCapacity = 0;
@@ -382,47 +379,17 @@ export class RhiPhysicalExecutor {
     wgsl: string,
     isCompute: boolean,
     allowedGroup0Bindings?: ReadonlySet<number>,
-  ):
-    | {
-        readonly bgl0: BindGroupLayout;
-        readonly bgl1?: BindGroupLayout | undefined;
-        readonly pipelineLayout: PipelineLayout;
-      }
-    | undefined {
+  ): ExplicitShaderGroupLayout | undefined {
     const existing = this.explicitShaderLayouts.get(cacheKey);
     if (existing !== undefined) return existing;
-    const entries0 = parseGroupBindGroupLayoutEntries(wgsl, 0, isCompute, allowedGroup0Bindings);
-    const entries1 = parseGroupBindGroupLayoutEntries(wgsl, 1, isCompute);
-    if (entries0.length === 0 && entries1.length === 0) return undefined;
-    const bgl0Res = this.device.createBindGroupLayout({
-      label: `kernel.explicit.bgl0.${cacheKey}`,
-      entries: entries0,
-    });
-    if (!bgl0Res.ok) return undefined;
-    let bgl1: BindGroupLayout | undefined;
-    const layouts: BindGroupLayout[] = [bgl0Res.value];
-    if (entries1.length > 0) {
-      const bgl1Res = this.device.createBindGroupLayout({
-        label: `kernel.explicit.bgl1.${cacheKey}`,
-        entries: entries1,
-      });
-      if (!bgl1Res.ok) return undefined;
-      bgl1 = bgl1Res.value;
-      layouts.push(bgl1);
-    }
-    const plRes = this.device.createPipelineLayout({
-      label: `kernel.explicit.pl.${cacheKey}`,
-      bindGroupLayouts: layouts,
-    });
-    if (!plRes.ok) {
-      return undefined;
-    }
-    const created = {
-      bgl0: bgl0Res.value,
-      ...(bgl1 === undefined ? {} : { bgl1 }),
-      pipelineLayout: plRes.value,
-    };
-    this.explicitShaderLayouts.set(cacheKey, created);
+    const created = createExplicitShaderGroupLayout(
+      this.device,
+      cacheKey,
+      wgsl,
+      isCompute,
+      allowedGroup0Bindings,
+    );
+    if (created !== undefined) this.explicitShaderLayouts.set(cacheKey, created);
     return created;
   }
 
@@ -642,6 +609,79 @@ export class RhiPhysicalExecutor {
     return this.scene4Bgl !== undefined;
   }
 
+  get supportsCompute(): boolean {
+    return (
+      this.device.caps.compute === true &&
+      this.device.caps.storageTexture === true &&
+      this.device.caps.rgba16floatStorage !== false &&
+      this.device.caps.backendKind !== 'wgpu-webgl2'
+    );
+  }
+
+  get supportsShaderF16(): boolean {
+    return this.device.features?.has('shader-f16') === true;
+  }
+
+  private compileRegisteredShaderModule(
+    id: number,
+    shaderDesc: { readonly label: string; readonly code: string },
+  ): Result<ShaderModule, KernelError> {
+    let modRes: Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
+    if (this.createShaderModuleImmediateFn !== undefined) {
+      modRes = this.createShaderModuleImmediateFn(this.device, shaderDesc);
+    } else {
+      const duck = this.device as RhiDevice & {
+        createShaderModule?: (d: {
+          label?: string | undefined;
+          code: string;
+        }) => Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
+      };
+      if (typeof duck.createShaderModule !== 'function') {
+        return kernelErr(
+          'kernel-shader-compile-failed',
+          'RhiPhysicalExecutor',
+          'createShaderModuleImmediate backend factory',
+          'pass createShaderModuleImmediate (e.g. from @forgeax/engine-rhi-webgpu, @forgeax/engine-rhi-null, or attachRecorder)',
+          id,
+        );
+      }
+      modRes = duck.createShaderModule(shaderDesc);
+    }
+    if (!modRes.ok) {
+      return kernelErr(
+        'kernel-shader-compile-failed',
+        'RhiPhysicalExecutor',
+        'valid WGSL module',
+        modRes.error.hint,
+        id,
+      );
+    }
+    return ok(modRes.value);
+  }
+
+  private activateSceneLightFunctions(): void {
+    const projectionWgsl = this.pendingSceneLightFunctionWgsl;
+    if (this.sceneLightFunctionsActivated || projectionWgsl === undefined) return;
+    this.sceneLightFunctionsActivated = true;
+    this.sceneLightFunctionWgsl = projectionWgsl;
+    for (const [id, rec] of this.shaders) {
+      if (!rec.desc.code.includes(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL)) continue;
+      const shaderDesc = {
+        label: rec.desc.label ?? `kernel.shader.${id}`,
+        code: rec.desc.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => projectionWgsl),
+      };
+      const modRes = this.compileRegisteredShaderModule(id, shaderDesc);
+      if (!modRes.ok) continue;
+      rec.module = modRes.value;
+      delete rec.directPipeline;
+      delete rec.fullscreenPipeline;
+      delete rec.fullscreenPipelineMsaa;
+      delete rec.computePipeline;
+      delete rec.computePipelinesBySlots;
+      this.evictShaderPsoCaches(rec);
+    }
+  }
+
   createSceneLightFunctions(): KernelSceneLightFunctions | undefined {
     const scene = this.scene4Bgl;
     const createShaderModule = this.createShaderModuleImmediateFn;
@@ -656,7 +696,7 @@ export class RhiPhysicalExecutor {
       device: this.device,
       createShaderModule,
       setProjectionSource: (wgsl) => {
-        this.sceneLightFunctionWgsl = `${wgsl}
+        const composed = `${wgsl}
 @group(2) @binding(8) var t_light_function_atlas: texture_2d<f32>;
 @group(2) @binding(9) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
 struct SceneLightModifier {
@@ -720,9 +760,20 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   let range_factor = clamp(1.0 - range_term * range_term, 0.0, 1.0);
   return color * ies * cookie * range_factor * range_factor;
 }`;
+        this.pendingSceneLightFunctionWgsl = composed;
+        if (this.sceneLightFunctionsActivated) {
+          this.sceneLightFunctionsActivated = false;
+          this.activateSceneLightFunctions();
+        }
       },
-      setBindings: (bindings) => scene.setLightFunctionAtlas(bindings),
-      setModifiers: (bindings) => scene.setLightModifiers(bindings),
+      setBindings: (bindings) => {
+        if (bindings !== undefined) this.activateSceneLightFunctions();
+        scene.setLightFunctionAtlas(bindings);
+      },
+      setModifiers: (bindings) => {
+        if (bindings !== undefined) this.activateSceneLightFunctions();
+        scene.setLightModifiers(bindings);
+      },
       bindGroupForFrame: (id, group) => {
         this.sceneLightFunctionFrameGroups.set(id, group);
       },
@@ -1570,36 +1621,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
           ? desc.code
           : desc.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => projectionWgsl),
     };
-    let modRes: Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
-    if (this.createShaderModuleImmediateFn !== undefined) {
-      modRes = this.createShaderModuleImmediateFn(this.device, shaderDesc);
-    } else {
-      const duck = this.device as RhiDevice & {
-        createShaderModule?: (d: {
-          label?: string | undefined;
-          code: string;
-        }) => Result<ShaderModule, import('@forgeax/engine-rhi').RhiError>;
-      };
-      if (typeof duck.createShaderModule !== 'function') {
-        return kernelErr(
-          'kernel-shader-compile-failed',
-          'RhiPhysicalExecutor',
-          'createShaderModuleImmediate backend factory',
-          'pass createShaderModuleImmediate (e.g. from @forgeax/engine-rhi-webgpu, @forgeax/engine-rhi-null, or attachRecorder)',
-          id,
-        );
-      }
-      modRes = duck.createShaderModule(shaderDesc);
-    }
-    if (!modRes.ok) {
-      return kernelErr(
-        'kernel-shader-compile-failed',
-        'RhiPhysicalExecutor',
-        'valid WGSL module',
-        modRes.error.hint,
-        id,
-      );
-    }
+    const modRes = this.compileRegisteredShaderModule(id, shaderDesc);
+    if (!modRes.ok) return modRes;
     const rec: RhiShaderRecord = { module: modRes.value, desc };
     this.shaders.set(id, rec);
     this.shadersByLow24.set(id & 0x00ff_ffff, rec);
@@ -2126,7 +2149,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       return undefined;
     }
     let offset = this.multiViewBatchActive ? (this.multiViewUniformCursor + 255) & ~255 : 0;
-    const needed = offset + uniformData.byteLength;
+    const alignedSpan = (uniformData.byteLength + 255) & ~255;
+    const needed = offset + alignedSpan + VIEW_UNIFORM_SLOT_STRIDE;
     if (this.frameUniformBuffer === undefined || this.frameUniformCapacity < needed) {
       if (this.frameUniformBuffer !== undefined) {
         this.retireOrDestroyBuffer(this.frameUniformBuffer);
@@ -2150,7 +2174,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       offset = 0;
     }
     this.currentStreamUniformBase = offset;
-    if (this.multiViewBatchActive) this.multiViewUniformCursor = offset + uniformData.byteLength;
+    if (this.multiViewBatchActive)
+      this.multiViewUniformCursor = offset + Math.max(256, alignedSpan);
     const w = this.device.queue.writeBuffer(
       this.frameUniformBuffer,
       offset,
@@ -3557,7 +3582,14 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   executePhysicalStream(physCmds: Uint32Array, uniformData: Uint8Array): Result<void, KernelError> {
     const uniformErr = this.uploadFrameUniforms(uniformData);
     if (uniformErr !== undefined) return uniformErr;
-    this.scene4Bgl?.uploadViewUniforms(uniformData);
+    if (this.frameUniformBuffer !== undefined && uniformData.byteLength > 0) {
+      this.scene4Bgl?.bindSharedViewUniformBuffer(
+        this.frameUniformBuffer,
+        this.currentStreamUniformBase,
+      );
+    } else {
+      this.scene4Bgl?.uploadViewUniforms(uniformData);
+    }
 
     this.frameBindingOffsets.clear();
     this.frameExternalMatBgs.clear();

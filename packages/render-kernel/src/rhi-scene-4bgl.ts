@@ -407,6 +407,7 @@ export class RhiScene4BglState {
 
   private frameUniformBuf: Buffer;
   private frameUniformCap: number;
+  private boundViewUniformBuf: Buffer;
   viewBindGroup: BindGroup;
 
   private sceneObjectsBuf: Buffer;
@@ -415,6 +416,8 @@ export class RhiScene4BglState {
   private sceneLightsCapBytes: number;
   private sceneLightTreeBuf: Buffer;
   private sceneLightTreeCapBytes: number;
+  private lastUploadedLightRows: Uint8Array | undefined;
+  private lastUploadedLightTree: Uint8Array | undefined;
   private skinJointsBuf: Buffer;
   private skinJointsCapBytes: number;
   private instanceRowsBuf: Buffer;
@@ -509,6 +512,7 @@ export class RhiScene4BglState {
 
     this.frameUniformBuf = buffers.frameUniformBuf;
     this.frameUniformCap = buffers.frameUniformCap;
+    this.boundViewUniformBuf = buffers.frameUniformBuf;
     this.sceneObjectsBuf = buffers.sceneObjectsBuf;
     this.sceneObjectsCapBytes = buffers.sceneObjectsCapBytes;
     this.sceneLightsBuf = buffers.sceneLightsBuf;
@@ -723,7 +727,11 @@ export class RhiScene4BglState {
     this.currentLightsSlice = undefined;
     this.sceneLightTreeCursor = 0;
     this.currentLightTreeSlice = undefined;
-    if (hadLightsSlice) this.rebuildDefaultMeshSceneBg();
+    if (hadLightsSlice) {
+      this.lastUploadedLightRows = undefined;
+      this.lastUploadedLightTree = undefined;
+      this.rebuildDefaultMeshSceneBg();
+    }
     if (hadInstCursor) {
       const bgRes = this.device.createBindGroup({
         label: 'kernel.4bgl.instances-bg',
@@ -743,7 +751,49 @@ export class RhiScene4BglState {
     else this.device.destroyBuffer(buf);
   }
 
+  /** Shares the executor's already-uploaded frame uniform ring to avoid duplicate GPU writes. */
+  bindSharedViewUniformBuffer(buf: Buffer, baseOffset: number): void {
+    this.currentViewUniformBase = baseOffset;
+    if (this.boundViewUniformBuf === buf) return;
+    const bgRes = this.device.createBindGroup({
+      label: 'kernel.4bgl.view-bg',
+      layout: this.bglView,
+      entries: [
+        {
+          binding: 0,
+          resource: {
+            kind: 'buffer',
+            value: { buffer: buf, offset: 0, size: VIEW_UNIFORM_SLOT_STRIDE },
+          },
+        },
+      ],
+    });
+    if (bgRes.ok) {
+      this.boundViewUniformBuf = buf;
+      this.viewBindGroup = bgRes.value;
+    }
+  }
+
   uploadViewUniforms(uniformData: Uint8Array): void {
+    if (this.boundViewUniformBuf !== this.frameUniformBuf) {
+      const bgRes = this.device.createBindGroup({
+        label: 'kernel.4bgl.view-bg',
+        layout: this.bglView,
+        entries: [
+          {
+            binding: 0,
+            resource: {
+              kind: 'buffer',
+              value: { buffer: this.frameUniformBuf, offset: 0, size: VIEW_UNIFORM_SLOT_STRIDE },
+            },
+          },
+        ],
+      });
+      if (bgRes.ok) {
+        this.boundViewUniformBuf = this.frameUniformBuf;
+        this.viewBindGroup = bgRes.value;
+      }
+    }
     let offset = this.batchActive ? (this.viewUniformCursor + 255) & ~255 : 0;
     const alignedSpan = (uniformData.byteLength + 255) & ~255;
     const needed = offset + alignedSpan + VIEW_UNIFORM_SLOT_STRIDE;
@@ -772,6 +822,7 @@ export class RhiScene4BglState {
           this.retireOrDestroyBuffer(this.frameUniformBuf);
           this.frameUniformBuf = nextRes.value;
           this.frameUniformCap = nextCap;
+          this.boundViewUniformBuf = nextRes.value;
           this.viewBindGroup = bgRes.value;
           offset = 0;
         }
@@ -812,10 +863,27 @@ export class RhiScene4BglState {
     this.device.queue.writeBuffer(this.sceneObjectsBuf, 0, align4Bytes(packedBytes));
   }
 
+  private static bytesEqual(a: Uint8Array | undefined, b: Uint8Array): boolean {
+    if (a === undefined || a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < b.byteLength; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  private static copyBytesInto(dst: Uint8Array | undefined, src: Uint8Array): Uint8Array {
+    const out =
+      dst !== undefined && dst.byteLength === src.byteLength ? dst : new Uint8Array(src.byteLength);
+    out.set(src);
+    return out;
+  }
+
   /** Replaces the light rows and their point-query tree; `treeBytes` is never empty. */
   uploadSceneLights(rowBytes: Uint8Array, treeBytes: Uint8Array): void {
     if (!this.batchActive) {
       let rebind = false;
+      let forceRows = false;
+      let forceTree = false;
       if (rowBytes.byteLength > this.sceneLightsCapBytes) {
         const nextCap = nextPow2(rowBytes.byteLength, 16 * SCENE_LIGHT_STRIDE_BYTES);
         const res = this.device.createBuffer({
@@ -828,6 +896,7 @@ export class RhiScene4BglState {
         this.sceneLightsBuf = res.value;
         this.sceneLightsCapBytes = nextCap;
         rebind = true;
+        forceRows = true;
       }
       if (treeBytes.byteLength > this.sceneLightTreeCapBytes) {
         const nextCap = nextPow2(treeBytes.byteLength, 32 * SCENE_LIGHT_TREE_NODE_BYTES);
@@ -841,9 +910,27 @@ export class RhiScene4BglState {
         this.sceneLightTreeBuf = res.value;
         this.sceneLightTreeCapBytes = nextCap;
         rebind = true;
+        forceTree = true;
       }
-      if (rowBytes.byteLength > 0) this.device.queue.writeBuffer(this.sceneLightsBuf, 0, rowBytes);
-      this.device.queue.writeBuffer(this.sceneLightTreeBuf, 0, treeBytes);
+      if (
+        rowBytes.byteLength > 0 &&
+        (forceRows || !RhiScene4BglState.bytesEqual(this.lastUploadedLightRows, rowBytes))
+      ) {
+        this.device.queue.writeBuffer(this.sceneLightsBuf, 0, rowBytes);
+        this.lastUploadedLightRows = RhiScene4BglState.copyBytesInto(
+          this.lastUploadedLightRows,
+          rowBytes,
+        );
+      } else if (rowBytes.byteLength === 0) {
+        this.lastUploadedLightRows = undefined;
+      }
+      if (forceTree || !RhiScene4BglState.bytesEqual(this.lastUploadedLightTree, treeBytes)) {
+        this.device.queue.writeBuffer(this.sceneLightTreeBuf, 0, treeBytes);
+        this.lastUploadedLightTree = RhiScene4BglState.copyBytesInto(
+          this.lastUploadedLightTree,
+          treeBytes,
+        );
+      }
       if (rebind) this.rebuildDefaultMeshSceneBg();
       return;
     }

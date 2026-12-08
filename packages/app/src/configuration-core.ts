@@ -92,6 +92,8 @@ export interface EngineSettings {
     readonly renderPipelineCapacity?: 2 | 3 | 4;
     /** Maximum unique transferred backing bytes across outstanding draw publications (default 256 MiB). */
     readonly renderPublicationTransferBudgetBytes?: number;
+    /** Opt-in worker-side rAF pacing in dual-worker execution (default false). */
+    readonly autonomousPacing?: boolean;
   };
   readonly assets?: { readonly assetBudgetBytes?: number };
   readonly audio?: {
@@ -298,10 +300,16 @@ const settingsRule: Rule = {
     taskWorkers: 'integer',
     renderPipelineCapacity: [2, 3, 4],
     renderPublicationTransferBudgetBytes: 'integer',
+    autonomousPacing: 'boolean',
   },
   assets: { assetBudgetBytes: 'integer' },
   audio: {
-    host: { maxCachedBytes: 'integer', maxCachedSources: 'integer', maxPendingPlays: 'integer' },
+    host: {
+      maxCachedBytes: 'integer',
+      maxCachedSources: 'integer',
+      maxPendingPlays: 'integer',
+      gestureUnlock: ['eager', 'on-demand'],
+    },
     publication: { maxPublishedBytes: 'integer', maxPublishedSources: 'integer' },
   },
   simulation: {
@@ -811,6 +819,9 @@ export function projectEngineStartup(
       : {
           execution: {
             ...options.execution,
+            ...(settings.execution?.autonomousPacing === undefined
+              ? {}
+              : { autonomousPacing: settings.execution.autonomousPacing }),
             ...(settings.execution?.renderPipelineCapacity === undefined
               ? {}
               : {
