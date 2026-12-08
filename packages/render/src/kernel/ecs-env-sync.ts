@@ -4,6 +4,7 @@
 import type { World } from '@forgeax/engine-ecs';
 import {
   type BindingSetId,
+  type EnvironmentCubemapTint,
   halfToFloat32,
   type KernelAssetApi,
   type KernelError,
@@ -22,6 +23,19 @@ import {
 import type { AssetHandle, EquirectAsset } from '@forgeax/engine-types';
 import { SkyboxBackground } from '../components/skybox-background';
 import { Skylight } from '../components/skylight';
+import {
+  atmosphereQuantizedKey,
+  atmosphereSunLuminance,
+  type ExtractedAtmosphereState,
+  evaluateAtmosphereSkyCubemapRgb32f,
+  extractAtmosphereState,
+} from '../environment/atmosphere-cpu';
+import {
+  ATMO_IBL_FACE_SIZE,
+  ATMO_IBL_MIP_COUNT,
+  EcsAtmosphereIblGpu,
+  FEATURE_ATMOSPHERE_IBL,
+} from './ecs-atmosphere-ibl-gpu';
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -39,9 +53,42 @@ interface AssetRegistryLike {
 
 interface CachedEnvCube {
   readonly revision: number;
+  readonly tintKey: string;
   readonly textureId: TextureId;
   readonly mipCount: number;
   readonly faceSize: number;
+}
+
+interface CachedAtmoEnvCube {
+  readonly key: string;
+  readonly textureId: TextureId;
+  readonly mipCount: number;
+  readonly faceSize: number;
+}
+
+function buildSkylightTint(
+  color: readonly [number, number, number],
+  groundColor: readonly [number, number, number] | undefined,
+): { readonly tint: EnvironmentCubemapTint | undefined; readonly key: string } {
+  const cr = color[0];
+  const cg = color[1];
+  const cb = color[2];
+  const hasGround =
+    groundColor !== undefined && (groundColor[0] > 0 || groundColor[1] > 0 || groundColor[2] > 0);
+  const isNeutral = !hasGround && cr === 1 && cg === 1 && cb === 1;
+  if (isNeutral) return { tint: undefined, key: '1,1,1|' };
+  const q = (v: number) => Math.round(v * 100);
+  const diffuseBottom: readonly [number, number, number] = hasGround
+    ? [groundColor[0], groundColor[1], groundColor[2]]
+    : [cr, cg, cb];
+  return {
+    tint: {
+      specular: [cr, cg, cb],
+      diffuseTop: [cr, cg, cb],
+      diffuseBottom,
+    },
+    key: `${q(cr)},${q(cg)},${q(cb)}|${hasGround ? `${q(diffuseBottom[0])},${q(diffuseBottom[1])},${q(diffuseBottom[2])}` : ''}`,
+  };
 }
 
 export interface EcsEnvFrameBinding {
@@ -274,6 +321,10 @@ fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
  */
 export class EcsEnvSync {
   private readonly cubes = new Map<number, CachedEnvCube>();
+  private atmoCube: CachedAtmoEnvCube | undefined;
+  private atmoIblGpu: EcsAtmosphereIblGpu | undefined;
+  private atmoIblFeatureEnabled = false;
+  private atmoIblGpuUnavailable = false;
   private readonly hdrFormat: GPUTextureFormat;
   private skyboxFeatureInstalled = false;
   private skyboxFeatureEnabled = false;
@@ -293,35 +344,89 @@ export class EcsEnvSync {
     world: World,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
+    atmosphere?: ExtractedAtmosphereState | undefined,
   ): EcsEnvFrameBinding {
     const registry = getWorldAssetRegistry(world);
-    const skylightEnv = this.syncSkylightEquirect(world, registry, assets);
+    const skylightEnv = this.syncSkylightEnv(world, registry, assets, host, atmosphere);
     this.syncSkyboxBackground(world, registry, assets, host);
     return skylightEnv;
   }
 
-  private syncSkylightEquirect(
+  private setAtmosphereIblEnabled(host: EcsEnvFeatureHostAdapter, enabled: boolean): void {
+    if (this.atmoIblGpu === undefined || this.atmoIblFeatureEnabled === enabled) return;
+    host.setFeatureEnabled(FEATURE_ATMOSPHERE_IBL, enabled);
+    this.atmoIblFeatureEnabled = enabled;
+  }
+
+  private syncSkylightEnv(
     world: World,
     registry: AssetRegistryLike | undefined,
     assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+    providedAtmosphere?: ExtractedAtmosphereState | undefined,
   ): EcsEnvFrameBinding {
-    if (registry === undefined) return {};
+    let foundSkylight = false;
     let handleVal = 0;
     let intensity = 1;
+    let skyColor: [number, number, number] = [1, 1, 1];
+    let groundColor: [number, number, number] | undefined;
     const q = world.query({ read: [Skylight] });
     if (q.ok) {
       q.value.forEach((row) => {
-        if (handleVal > 0) return;
+        if (foundSkylight) return;
         const sky = row.get(Skylight);
-        const h = Number(sky.equirect);
-        if (h > 0) {
-          handleVal = h;
-          intensity = Number.isFinite(sky.intensity) ? Math.max(0, sky.intensity) : 1;
+        foundSkylight = true;
+        handleVal = Number(sky.equirect);
+        intensity = Number.isFinite(sky.intensity) ? Math.max(0, sky.intensity) : 1;
+        skyColor = [
+          Number.isFinite(sky.color[0]) ? Math.max(0, sky.color[0] as number) : 1,
+          Number.isFinite(sky.color[1]) ? Math.max(0, sky.color[1] as number) : 1,
+          Number.isFinite(sky.color[2]) ? Math.max(0, sky.color[2] as number) : 1,
+        ];
+        const gc = sky.groundColor;
+        if (gc !== undefined && ((gc[0] ?? 0) > 0 || (gc[1] ?? 0) > 0 || (gc[2] ?? 0) > 0)) {
+          groundColor = [Math.max(0, gc[0] ?? 0), Math.max(0, gc[1] ?? 0), Math.max(0, gc[2] ?? 0)];
         }
       });
     }
-    if (handleVal <= 0) return {};
-    const cube = this.ensureEquirectCube(registry, assets, handleVal as unknown as AssetHandle);
+    if (!foundSkylight) {
+      this.setAtmosphereIblEnabled(host, false);
+      return {};
+    }
+    const { tint, key: tintKey } = buildSkylightTint(skyColor, groundColor);
+    if (handleVal > 0 && registry !== undefined) {
+      const cube = this.ensureEquirectCube(
+        registry,
+        assets,
+        handleVal as unknown as AssetHandle,
+        tint,
+        tintKey,
+      );
+      if (cube !== undefined) {
+        this.setAtmosphereIblEnabled(host, false);
+        return {
+          envCubeTextureId: cube.textureId,
+          envCubeIntensity: intensity,
+          envCubeMipCount: cube.mipCount,
+          envCubePrefiltered: true,
+        };
+      }
+    }
+    const atmo = providedAtmosphere ?? extractAtmosphereState(world);
+    if (atmo === undefined) {
+      this.setAtmosphereIblEnabled(host, false);
+      return {};
+    }
+    const gpuBinding = this.trySyncAtmosphereSkyCubeGpu(
+      assets,
+      host,
+      atmo,
+      tint,
+      tintKey,
+      intensity,
+    );
+    if (gpuBinding !== undefined) return gpuBinding;
+    const cube = this.ensureAtmosphereSkyCube(assets, atmo, tint, tintKey);
     if (cube === undefined) return {};
     return {
       envCubeTextureId: cube.textureId,
@@ -329,6 +434,106 @@ export class EcsEnvSync {
       envCubeMipCount: cube.mipCount,
       envCubePrefiltered: true,
     };
+  }
+
+  private trySyncAtmosphereSkyCubeGpu(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+    atmo: ExtractedAtmosphereState,
+    tint: EnvironmentCubemapTint | undefined,
+    tintKey: string,
+    intensity: number,
+  ): EcsEnvFrameBinding | undefined {
+    if (
+      this.atmoIblGpuUnavailable ||
+      this.hdrFormat !== 'rgba16float' ||
+      typeof assets.registerShaderProgram !== 'function' ||
+      typeof assets.createSampler !== 'function'
+    ) {
+      return undefined;
+    }
+    if (this.atmoIblGpu === undefined) {
+      const created = EcsAtmosphereIblGpu.create(assets);
+      if (!created.ok) {
+        this.atmoIblGpuUnavailable = true;
+        return undefined;
+      }
+      const reg = host.installKernelFeature(created.value.feature);
+      if (!reg.ok) {
+        created.value.dispose(assets);
+        this.atmoIblGpuUnavailable = true;
+        return undefined;
+      }
+      this.atmoIblGpu = created.value;
+      this.atmoIblFeatureEnabled = true;
+    }
+    const skyLight: readonly [number, number, number] =
+      atmo.hasSun && atmo.sunIntensity > 0
+        ? atmosphereSunLuminance([
+            atmo.sunColor[0] * atmo.sunIntensity,
+            atmo.sunColor[1] * atmo.sunIntensity,
+            atmo.sunColor[2] * atmo.sunIntensity,
+          ])
+        : ([0, 0, 0] as const);
+    const gpu = this.atmoIblGpu;
+    gpu.update(atmo, skyLight, tint, tintKey, undefined, () => false);
+    this.setAtmosphereIblEnabled(host, true);
+    return {
+      envCubeTextureId: gpu.pmremTextureId,
+      envCubeIntensity: intensity,
+      envCubeMipCount: ATMO_IBL_MIP_COUNT,
+      envCubePrefiltered: true,
+    };
+  }
+
+  private ensureAtmosphereSkyCube(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    atmo: ExtractedAtmosphereState,
+    tint: EnvironmentCubemapTint | undefined,
+    tintKey: string,
+  ): CachedAtmoEnvCube | undefined {
+    const skyLight =
+      atmo.hasSun && atmo.sunIntensity > 0
+        ? atmosphereSunLuminance([
+            atmo.sunColor[0] * atmo.sunIntensity,
+            atmo.sunColor[1] * atmo.sunIntensity,
+            atmo.sunColor[2] * atmo.sunIntensity,
+          ])
+        : ([0, 0, 0] as const);
+    const key = `${atmosphereQuantizedKey(atmo.params, atmo.towardSun, skyLight)}#${tintKey}`;
+    if (this.atmoCube !== undefined && this.atmoCube.key === key) {
+      return this.atmoCube;
+    }
+    const baseCube = evaluateAtmosphereSkyCubemapRgb32f(
+      atmo.params,
+      atmo.towardSun,
+      skyLight,
+      ATMO_IBL_FACE_SIZE,
+    );
+    const pmrem = prefilterEnvironmentCubemapRgb32f(baseCube, ATMO_IBL_FACE_SIZE, tint);
+    const texRes = assets.createTexture(
+      {
+        width: pmrem.faceSize,
+        height: pmrem.faceSize,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
+        mipLevelCount: pmrem.mipCount,
+        arrayLayerCount: 6,
+        label: 'ecs.env-pmrem.atmosphere-sky',
+      },
+      pmrem.data,
+    );
+    if (!texRes.ok) return this.atmoCube;
+    if (this.atmoCube !== undefined) {
+      assets.destroyTexture(this.atmoCube.textureId);
+    }
+    this.atmoCube = {
+      key,
+      textureId: texRes.value,
+      mipCount: pmrem.mipCount,
+      faceSize: pmrem.faceSize,
+    };
+    return this.atmoCube;
   }
 
   private syncSkyboxBackground(
@@ -386,13 +591,21 @@ export class EcsEnvSync {
     registry: AssetRegistryLike,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     handle: AssetHandle,
+    tint?: EnvironmentCubemapTint,
+    tintKey = '1,1,1|',
   ): CachedEnvCube | undefined {
     const key = Number(handle);
     if (key <= 0) return undefined;
     const revRes = registry.revision(handle);
     if (!revRes.ok) return undefined;
     const existing = this.cubes.get(key);
-    if (existing !== undefined && existing.revision === revRes.value) return existing;
+    if (
+      existing !== undefined &&
+      existing.revision === revRes.value &&
+      existing.tintKey === tintKey
+    ) {
+      return existing;
+    }
 
     const eq = readEquirectAsset(registry, handle);
     if (eq === undefined) return existing;
@@ -402,7 +615,7 @@ export class EcsEnvSync {
     const isFloat = eq.format === 'rgba16float' || eq.format === 'rgba32float';
     const faceSize = isFloat ? 128 : 64;
     const baseCube = projectEquirectToCubemapRgb32f(srcRgb, eq.width, eq.height, faceSize);
-    const pmrem = prefilterEnvironmentCubemapRgb32f(baseCube, faceSize);
+    const pmrem = prefilterEnvironmentCubemapRgb32f(baseCube, faceSize, tint);
     const texRes = assets.createTexture(
       {
         width: pmrem.faceSize,
@@ -421,6 +634,7 @@ export class EcsEnvSync {
     }
     const entry: CachedEnvCube = {
       revision: revRes.value,
+      tintKey,
       textureId: texRes.value,
       mipCount: pmrem.mipCount,
       faceSize: pmrem.faceSize,
@@ -532,6 +746,16 @@ export class EcsEnvSync {
       assets.destroyTexture(entry.textureId);
     }
     this.cubes.clear();
+    if (this.atmoCube !== undefined) {
+      assets.destroyTexture(this.atmoCube.textureId);
+      this.atmoCube = undefined;
+    }
+    if (this.atmoIblGpu !== undefined) {
+      this.atmoIblGpu.dispose(assets);
+      this.atmoIblGpu = undefined;
+    }
+    this.atmoIblFeatureEnabled = false;
+    this.atmoIblGpuUnavailable = false;
     this.activeSkyboxCubeId = undefined;
     this.skyboxSamplerId = undefined;
     this.skyboxFeatureInstalled = false;

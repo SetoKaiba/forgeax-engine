@@ -12813,6 +12813,9 @@ importers:
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
+      '@forgeax/engine-skinning':
+        specifier: workspace:*
+        version: link:../skinning
       '@forgeax/engine-state':
         specifier: workspace:*
         version: link:../state
@@ -12826,9 +12829,6 @@ importers:
       '@forgeax/engine-rhi-null':
         specifier: workspace:*
         version: link:../rhi-null
-      '@forgeax/engine-skinning':
-        specifier: workspace:*
-        version: link:../skinning
       '@types/ws':
         specifier: ^8.5.10
         version: 8.18.2

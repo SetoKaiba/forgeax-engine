@@ -213,6 +213,7 @@ function extractCameraBloom(cam: {
   readonly bloomThreshold: number;
   readonly bloomIntensity: number;
   readonly bloomRadius: number;
+  readonly bloomSmoothWidth?: number;
 }) {
   const active =
     cam.postProcessing !== false &&
@@ -223,7 +224,8 @@ function extractCameraBloom(cam: {
     enabled: true as const,
     threshold: cam.bloomThreshold,
     intensity: cam.bloomIntensity,
-    radius: cam.bloomRadius,
+    radius: Number.isFinite(cam.bloomRadius) ? cam.bloomRadius : 0,
+    smoothWidth: Number.isFinite(cam.bloomSmoothWidth) ? cam.bloomSmoothWidth : 0.01,
   };
 }
 
@@ -953,27 +955,40 @@ function extractLights(
   };
 }
 
+function readNonZeroRgb(
+  src: ArrayLike<number> | undefined,
+): readonly [number, number, number] | undefined {
+  if (src === undefined) return undefined;
+  const r = src[0] ?? 0;
+  const g = src[1] ?? 0;
+  const b = src[2] ?? 0;
+  return r > 0 || g > 0 || b > 0 ? [r, g, b] : undefined;
+}
+
 function extractSkylight(world: World): KernelStandardSkylightInput | undefined {
   let out: KernelStandardSkylightInput | undefined;
   const q = world.query({ read: [Skylight] });
-  if (q.ok) {
-    q.value.forEach((row) => {
-      if (out !== undefined) return;
-      const sky = row.get(Skylight);
-      if (Number(sky.equirect) > 0) {
-        out = { skyColor: [0, 0, 0], intensity: 0 };
-        return;
-      }
-      const gc = sky.groundColor;
-      const hasGround =
-        gc !== undefined && ((gc[0] ?? 0) > 0 || (gc[1] ?? 0) > 0 || (gc[2] ?? 0) > 0);
+  if (!q.ok) return out;
+  q.value.forEach((row) => {
+    if (out !== undefined) return;
+    const sky = row.get(Skylight);
+    const ambientIrradiance = readNonZeroRgb(sky.ambientIrradiance);
+    if (Number(sky.equirect) > 0) {
       out = {
-        skyColor: [sky.color[0] ?? 1, sky.color[1] ?? 1, sky.color[2] ?? 1],
-        ...(hasGround ? { groundColor: [gc[0] ?? 0, gc[1] ?? 0, gc[2] ?? 0] as const } : {}),
-        intensity: sky.intensity,
+        skyColor: [0, 0, 0],
+        intensity: 0,
+        ...(ambientIrradiance === undefined ? {} : { ambientIrradiance }),
       };
-    });
-  }
+      return;
+    }
+    const groundColor = readNonZeroRgb(sky.groundColor);
+    out = {
+      skyColor: [sky.color[0] ?? 1, sky.color[1] ?? 1, sky.color[2] ?? 1],
+      ...(groundColor === undefined ? {} : { groundColor }),
+      intensity: sky.intensity,
+      ...(ambientIrradiance === undefined ? {} : { ambientIrradiance }),
+    };
+  });
   return out;
 }
 
@@ -998,6 +1013,10 @@ function extractFog(world: World): KernelStandardFogInput | undefined {
         near: fog.near,
         far: fog.far,
         maxOpacity: fog.maxOpacity,
+        skyOpacity: Number.isFinite(fog.skyOpacity) ? fog.skyOpacity : 1,
+        ...(Number.isFinite(fog.sunScatter) && fog.sunScatter > 0
+          ? { sunScatter: fog.sunScatter }
+          : {}),
       };
     });
   }

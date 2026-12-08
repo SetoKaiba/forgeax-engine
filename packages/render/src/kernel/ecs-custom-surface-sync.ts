@@ -41,6 +41,7 @@ export interface MaterialArtifactLike {
 
 export interface ShaderSourceProviderLike {
   shaderTemplateSources?(): Readonly<Record<string, string>> | undefined;
+  projectSourceModule?(moduleName: string): string | undefined;
   materialShaderManifestEntry?(identifier: string): MaterialManifestEntryLike | undefined;
   findMaterialArtifact?(
     identifier: string,
@@ -74,6 +75,7 @@ const DEFAULT_STANDARD_SURFACE_MODULES = new Set([
   '',
   'forgeax::standard_surface',
   'forgeax_material::standard_surface',
+  'forgeax_material::default_standard_surface',
   'forgeax::default-standard-pbr',
 ]);
 
@@ -235,6 +237,8 @@ function resolveSurfaceModuleWgsl(
     const direct = templates[moduleName];
     if (typeof direct === 'string' && direct.length > 0) return direct;
   }
+  const projectModule = shaderRegistry.projectSourceModule?.(moduleName);
+  if (typeof projectModule === 'string' && projectModule.length > 0) return projectModule;
   const manifestEntry = shaderRegistry.materialShaderManifestEntry?.(moduleName);
   if (manifestEntry !== undefined) {
     const wgsl = selectManifestVariantWgsl(manifestEntry, definesKey);
@@ -378,14 +382,28 @@ fn _fx_surface_params() -> ForgeaxCustomSurfaceParams {
 `;
 }
 
-const SURFACE_V1_FS_HOOK_WGSL = /* wgsl */ `
-  let _fx_view_dir = normalize(u_view.camera_pos_exposure.xyz - in.world_pos);
-  let _fx_uv_fp = vec4<f32>(duv_dx, duv_dy);
-  let _fx_obj_to_world = mat3x3<f32>(
+const SURFACE_V1_OBJ_TO_WORLD_VARYINGS = [
+  { name: '_fx_o2w0', type: 'vec3<f32>', interpolate: 'flat' as const },
+  { name: '_fx_o2w1', type: 'vec3<f32>', interpolate: 'flat' as const },
+  { name: '_fx_o2w2', type: 'vec3<f32>', interpolate: 'flat' as const },
+] as const;
+
+const SURFACE_V1_OBJ_TO_WORLD_VS_WGSL = /* wgsl */ `  out._fx_o2w0 = c0;
+  out._fx_o2w1 = c1;
+  out._fx_o2w2 = c2;`;
+
+function buildSurfaceV1FsHookWgsl(usesObjectToWorld: boolean): string {
+  const objToWorldExpr = usesObjectToWorld
+    ? 'mat3x3<f32>(in._fx_o2w0, in._fx_o2w1, in._fx_o2w2)'
+    : `mat3x3<f32>(
     vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(0.0, 1.0, 0.0),
     vec3<f32>(0.0, 0.0, 1.0),
-  );
+  )`;
+  return /* wgsl */ `
+  let _fx_view_dir = normalize(u_view.camera_pos_exposure.xyz - in.world_pos);
+  let _fx_uv_fp = vec4<f32>(duv_dx, duv_dy);
+  let _fx_obj_to_world = ${objToWorldExpr};
   let _fx_in = SurfaceInput(
     in.local_pos,
     in.world_pos,
@@ -422,6 +440,7 @@ const SURFACE_V1_FS_HOOK_WGSL = /* wgsl */ `
     alpha_cutoff = _fx_surf.alphaClipThreshold;
   }
 `;
+}
 
 export function readCustomSurfaceModuleName(asset: MaterialAsset): string | undefined {
   const passes = 'passes' in asset ? asset.passes : undefined;
@@ -1168,9 +1187,12 @@ export class EcsCustomSurfaceSync {
     const slots = buildParamSlots(asset.parameters);
     const extraTex = buildExtraTextureParamLayout(asset.parameters);
     const usesTime = /\bframeTime\b/.test(rawWgsl);
+    const usesObjectToWorld = /\bobjectToWorld\b/.test(rawWgsl);
+    const renderState = 'passes' in asset ? asset.passes?.[0]?.renderState : undefined;
+    const { options: baseShaderOpts, stateSig } = buildLegacyShaderRenderOptions(renderState);
     const timeSlot = usesTime ? slots.length : undefined;
     const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
-    const sig = `${surfaceModule}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}`;
+    const sig = `${surfaceModule}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}|o2w:${Number(usesObjectToWorld)}|r:${stateSig}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
       const cleaned = rewriteMaterialParamAccess(stripModuleDirectives(rawWgsl));
@@ -1179,14 +1201,19 @@ export class EcsCustomSurfaceSync {
       const fullWgsl = buildKernel4BglCustomSurfaceWgsl({
         skinned: false,
         extraVec4Count,
+        ...(usesObjectToWorld
+          ? {
+              extraVaryings: SURFACE_V1_OBJ_TO_WORLD_VARYINGS,
+              vsExtraVaryingsWgsl: SURFACE_V1_OBJ_TO_WORLD_VS_WGSL,
+            }
+          : {}),
         ...(extraTex === undefined ? {} : { extraGroup1BindingsWgsl: extraTex.wgsl }),
         helperWgsl,
-        fsSurfaceWgsl: timeLet + SURFACE_V1_FS_HOOK_WGSL,
+        fsSurfaceWgsl: timeLet + buildSurfaceV1FsHookWgsl(usesObjectToWorld),
       });
       const key = `ecs.surface:${sig}`;
       const reg = source.registerCustomShader(key, fullWgsl, {
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
+        ...baseShaderOpts,
         ...(extraTex === undefined ? {} : { customMaterialLayout: extraTex.layout }),
       });
       if (!reg.ok) return undefined;

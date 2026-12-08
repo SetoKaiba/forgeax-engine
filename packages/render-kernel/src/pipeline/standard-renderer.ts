@@ -1872,7 +1872,7 @@ export class KernelStandardSceneRenderer {
     this.bloomUboF32[0] = input.camera.bloom?.threshold ?? 1.0;
     this.bloomUboF32[1] = input.camera.bloom?.intensity ?? 0.65;
     this.bloomUboF32[2] = input.camera.bloom?.radius ?? 0.4;
-    this.bloomUboF32[3] = 0;
+    this.bloomUboF32[3] = Math.max(0, input.camera.bloom?.smoothWidth ?? 0.01);
     if (input.camera.bloom?.enabled === true) {
       updateBloomBlurStepSizes(this.bloomBlurBank, width, height);
     }

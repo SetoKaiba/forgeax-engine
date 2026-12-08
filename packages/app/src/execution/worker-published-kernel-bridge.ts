@@ -530,13 +530,36 @@ export function createKernelPublishedRendererAdapter(
     }
   };
 
+  const registerPublishedTemplateModules = (
+    projection:
+      | {
+          readonly sourceTemplate?:
+            | {
+                readonly sources?:
+                  | { readonly project?: Readonly<Record<string, string>> | undefined }
+                  | undefined;
+              }
+            | undefined;
+        }
+      | null
+      | undefined,
+  ): void => {
+    const projectModules = projection?.sourceTemplate?.sources?.project;
+    if (projectModules !== undefined) {
+      assets.shaderRegistry.registerProjectSourceModules(projectModules);
+    }
+  };
+
   const syncPacketSourceRows = (packet: RenderPublication): void => {
     const rows: {
       readonly handle: number;
       readonly value: Asset;
       readonly guid?: string | undefined;
     }[] = [];
-    for (const row of packet.assets) rows.push(row);
+    for (const row of packet.assets) {
+      registerPublishedTemplateModules(row.materialProjection);
+      rows.push(row);
+    }
     for (const versionRow of packet.assetVersions ?? []) {
       const value =
         versionRow.value ??
@@ -849,6 +872,26 @@ export function createKernelPublishedRendererAdapter(
       }
       const key = `${asset.handle}:${asset.revision}`;
       const held = levelAssets.get(asset.handle);
+      if ('materialProjection' in asset) {
+        registerPublishedTemplateModules(
+          (
+            asset as {
+              readonly materialProjection?:
+                | {
+                    readonly sourceTemplate?:
+                      | {
+                          readonly sources?:
+                            | { readonly project?: Readonly<Record<string, string>> | undefined }
+                            | undefined;
+                        }
+                      | undefined;
+                  }
+                | null
+                | undefined;
+            }
+          ).materialProjection,
+        );
+      }
       const value =
         'value' in asset
           ? asset.value
