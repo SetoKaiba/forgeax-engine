@@ -509,6 +509,7 @@ export class ShaderRegistry {
   readonly #paramSchemaProjectionOwner = new ParamSchemaProjectionOwner();
   #admitted: RegistryManifest | undefined;
   readonly #materialVariantFamilies = new Map<string, MaterialShaderManifestEntry>();
+  readonly #projectSourceModules = new Map<string, string>();
   #manifestLoaded = false;
   #sourceBytes = 0;
 
@@ -543,6 +544,9 @@ export class ShaderRegistry {
     for (const [source, program] of this.#materialPrograms)
       candidate.#materialPrograms.set(source, program);
     for (const [id, reference] of this.#sources) candidate.#sources.set(id, reference);
+    for (const [mod, src] of this.#projectSourceModules) {
+      candidate.#projectSourceModules.set(mod, src);
+    }
     candidate.#sourceBytes = this.#sourceBytes;
     return candidate;
   }
@@ -550,6 +554,32 @@ export class ShaderRegistry {
   /** Paired immutable Engine source modules shared with the Material Pack. */
   shaderTemplateSources(): Readonly<Record<string, string>> | undefined {
     return this.#admitted?.template?.wire.library.sources;
+  }
+
+  /** Project-authored WGSL module source carried by installed material source recipes or templates. */
+  projectSourceModule(moduleName: string): string | undefined {
+    return this.#projectSourceModules.get(moduleName);
+  }
+
+  /** Register project-authored WGSL source modules carried by decoded material templates. */
+  registerProjectSourceModules(modules: Readonly<Record<string, string>> | undefined): void {
+    if (modules === undefined) return;
+    for (const [moduleName, source] of Object.entries(modules)) {
+      if (moduleName.length > 0 && typeof source === 'string' && source.length > 0) {
+        this.#projectSourceModules.set(moduleName, source);
+      }
+    }
+  }
+
+  #recordProjectSourceModules(recipe: MaterialRasterSourceRecipe | undefined): void {
+    const mods = recipe?.inputs?.modules?.modules;
+    if (mods === undefined) return;
+    for (let i = 0; i < mods.length; i++) {
+      const mod = mods[i];
+      if (mod?.kind === 'project' && mod.source.length > 0) {
+        this.#projectSourceModules.set(mod.module, mod.source);
+      }
+    }
   }
 
   /** Fetch (or host-read) the manifest document; `wire` is set when the bytes came over fetch. */
@@ -1692,6 +1722,9 @@ export class ShaderRegistry {
       keys.add(identifier);
       this.#validateMaterialArtifactRegistration(identifier, registration);
     }
+    for (const [mod, src] of source.#projectSourceModules) {
+      this.#projectSourceModules.set(mod, src);
+    }
     for (const [identifier, registration] of entries) {
       const projection = this.#paramSchemaProjectionOwner.admit({
         ownerId: identifier,
@@ -1841,6 +1874,7 @@ export class ShaderRegistry {
     const entryPoints =
       entry.entryPoints === undefined ? undefined : structuredClone(entry.entryPoints);
     freezeTemplateProgramFacts(entryPoints);
+    this.#recordProjectSourceModules(owner.recipe);
     this.#materialShaders.set(identifier, {
       kind: 'bytes',
       owner,

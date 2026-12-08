@@ -61,6 +61,7 @@ export function materialRecordFixture(
     passes?: readonly MaterialPass[];
     parameters?: readonly MaterialParameter[];
     values?: Readonly<Record<string, MaterialValue | null>>;
+    staticSwitches?: Readonly<Record<string, boolean>>;
     surface?: MaterialSurfaceDeclaration;
     contexts?: readonly MaterialCookRasterContext[];
     programs?: readonly MaterialCookProgram[];
@@ -72,6 +73,7 @@ export function materialRecordFixture(
   const passes = options.passes ?? [{ name: 'Forward', program: { module: 'game::ready' } }];
   const parameters = options.parameters ?? [];
   const values = options.values ?? {};
+  const staticSwitches = options.staticSwitches;
   const surface = options.surface;
   const programs =
     options.programs ??
@@ -116,6 +118,7 @@ export function materialRecordFixture(
       passes,
       parameters,
       values,
+      ...(staticSwitches === undefined ? {} : { staticSwitches }),
       ...(surface === undefined ? {} : { surface }),
     },
     refs: { parent: [], textures: [], samplers: [], modules: [] },

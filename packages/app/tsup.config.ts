@@ -23,6 +23,9 @@ export default defineConfig({
     // runtime -> rhi-wgpu -> engine-wgpu-wasm, because the wasm owner resolves
     // its sibling `pkg/` asset relative to its own dist entry.
     '@forgeax/engine-runtime',
+    // Keep ECS component token identity (such as `Skin`) shared across app
+    // worker bridges and `@forgeax/engine-render` sync queries.
+    '@forgeax/engine-skinning',
     '@forgeax/engine-rhi-webgpu',
     '@forgeax/engine-rhi-wgpu',
     // @forgeax/engine-rhi-debug is isolated behind the optional host-adapter

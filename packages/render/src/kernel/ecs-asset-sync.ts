@@ -903,7 +903,7 @@ function computeLocalAabb(
       asset.aabb[5] ?? 1,
     ]);
   }
-  const stride = skinned ? 16 : 12;
+  const stride = skinned ? 20 : 12;
   if (vertices.length < stride) return new Float32Array([-1, -1, -1, 1, 1, 1]);
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -1766,6 +1766,7 @@ export class EcsAssetSync {
     | ((target: object) => KernelResourceKey | undefined)
     | undefined;
   private fallbackShaderRegistry: ShaderSourceProviderLike | undefined;
+  private frameElapsedSeconds: number | undefined;
 
   setRenderTargetTextureResolver(
     resolver: ((target: object) => KernelResourceKey | undefined) | undefined,
@@ -1775,6 +1776,15 @@ export class EcsAssetSync {
 
   setFallbackShaderRegistry(registry: ShaderSourceProviderLike | undefined): void {
     this.fallbackShaderRegistry = registry;
+  }
+
+  setFrameElapsedSeconds(seconds: number | undefined): void {
+    this.frameElapsedSeconds =
+      typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : undefined;
+  }
+
+  private resolveElapsedSeconds(world: World): number {
+    return this.frameElapsedSeconds ?? readWorldElapsedSeconds(world);
   }
 
   resolveMaterialTexture(
@@ -2204,7 +2214,7 @@ export class EcsAssetSync {
       input = built.input;
       this.spriteMaterials.set(key, built.meta);
     } else {
-      input = this.buildMaterialInput(key, asset, registry, readWorldElapsedSeconds(world));
+      input = this.buildMaterialInput(key, asset, registry, this.resolveElapsedSeconds(world));
       this.spriteMaterials.delete(key);
     }
     const res = this.source.ensureMaterial(input);
@@ -2288,7 +2298,7 @@ export class EcsAssetSync {
 
   private syncScrollingMaterials(world: World): void {
     if (this.scrollingMaterials.size === 0) return;
-    const elapsed = readWorldElapsedSeconds(world);
+    const elapsed = this.resolveElapsedSeconds(world);
     for (const [key, spec] of this.scrollingMaterials) {
       const baseInput = this.materialBaseInputs.get(key);
       if (baseInput === undefined) continue;
@@ -2349,7 +2359,7 @@ export class EcsAssetSync {
         }
       }
     }
-    this.syncCustomMaterialLiveParams(registry, readWorldElapsedSeconds(world));
+    this.syncCustomMaterialLiveParams(registry, this.resolveElapsedSeconds(world));
     return replacedMeshKeys;
   }
 

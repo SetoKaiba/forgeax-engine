@@ -687,18 +687,19 @@ export class AssetRegistry implements AssetReferenceOwner {
     const previous = options.previous;
     let projection: MaterialRenderProjection | undefined;
     try {
-      projection =
-        this.prepareMaterialProgramProjection(
-          options.input as MaterialAsset,
-          options.sourceContent,
-        ) ??
-        (previous === undefined
+      const fallbackProjection =
+        previous === undefined
           ? undefined
           : runtimeMaterialProgramProjection(
               previous as unknown as MaterialAsset,
               asset,
               this.materialPayloadProjections.get(previous),
-            ));
+            );
+      projection = this.prepareMaterialProgramProjection(
+        options.input as MaterialAsset,
+        options.sourceContent,
+        fallbackProjection,
+      );
       if (previous === undefined)
         assertMaterialCookedParameters((options.input as MaterialAsset).parameters, projection);
     } catch (cause) {
@@ -3472,6 +3473,7 @@ export class AssetRegistry implements AssetReferenceOwner {
   private prepareMaterialProgramProjection(
     material: MaterialAsset,
     sourceContent: (guid: string) => Asset | undefined = (guid) => this.preparedSource(guid),
+    fallbackProjection?: MaterialRenderProjection,
   ): MaterialRenderProjection | undefined {
     const visited = new Set<MaterialAsset>();
     let current: MaterialAsset | undefined = material;
@@ -3483,6 +3485,7 @@ export class AssetRegistry implements AssetReferenceOwner {
       const parent: Asset | undefined = sourceContent(materialGuidText(current.parent));
       current = parent?.kind === 'material' ? parent : undefined;
     }
+    projection ??= fallbackProjection;
     for (const content of visited)
       assertMaterialStaticSelection(content.staticSwitches, projection);
     return projection;

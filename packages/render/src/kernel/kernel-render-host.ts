@@ -64,6 +64,7 @@ import {
   KernelStandardSceneRenderer,
   type KernelStandardSceneStats,
   type KernelStandardSkyboxInput,
+  type KernelStandardSkylightInput,
   type KernelStandardTextureInput,
   kernelErr,
   type LightShaftsKernelFeatureHandle,
@@ -136,6 +137,11 @@ import {
 } from '../cloud/kernel-feature';
 import { BarrelDistortion } from '../components/barrel-distortion';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
+import {
+  applyAtmosphereDirectSolarToLights,
+  applyAtmosphereInscatterToFog,
+  extractAtmosphereState,
+} from '../environment/atmosphere-cpu';
 import type { SubmittedEditorAssistanceFrame } from '../features/editor-assistance/picking';
 import type { RenderFeature, RenderFeatureDiagnostics } from '../features/types';
 import { type GiDiagnostics, LUMEN_HWRT_FEATURE_IDENTITY } from '../inspection-types';
@@ -325,6 +331,39 @@ export interface KernelRenderWorldOptions {
   readonly extraLights?:
     | readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[]
     | undefined;
+}
+
+const INV_PI = 1 / Math.PI;
+
+function resolveEffectiveSkylight(
+  skylight: KernelStandardSkylightInput | undefined,
+  hasEnvCube: boolean,
+): KernelStandardSkylightInput | undefined {
+  if (skylight === undefined) return undefined;
+  const amb = skylight.ambientIrradiance;
+  const hasAmb = amb !== undefined && (amb[0] > 0 || amb[1] > 0 || amb[2] > 0);
+  if (hasEnvCube) {
+    if (!hasAmb) return { skyColor: [0, 0, 0], intensity: 0 };
+    const ambRad: [number, number, number] = [amb[0] * INV_PI, amb[1] * INV_PI, amb[2] * INV_PI];
+    return { skyColor: ambRad, groundColor: ambRad, intensity: 1.0 };
+  }
+  if (!hasAmb) return skylight;
+  const baseI = skylight.intensity ?? 1;
+  if (baseI <= 0) {
+    const ambRad: [number, number, number] = [amb[0] * INV_PI, amb[1] * INV_PI, amb[2] * INV_PI];
+    return { skyColor: ambRad, groundColor: ambRad, intensity: 1.0 };
+  }
+  const invBase = INV_PI / baseI;
+  const gc = skylight.groundColor ?? skylight.skyColor;
+  return {
+    ...skylight,
+    skyColor: [
+      skylight.skyColor[0] + amb[0] * invBase,
+      skylight.skyColor[1] + amb[1] * invBase,
+      skylight.skyColor[2] + amb[2] * invBase,
+    ],
+    groundColor: [gc[0] + amb[0] * invBase, gc[1] + amb[1] * invBase, gc[2] + amb[2] * invBase],
+  };
 }
 
 const FRUSTUM_PLANE_SIGNS: readonly (readonly [number, number])[] = [
@@ -1625,12 +1664,22 @@ export class KernelRenderHost {
     envBinding: ReturnType<EcsEnvSync['sync']>,
     oitExcluded: ReadonlySet<EntityHandle> | undefined,
     options: KernelRenderWorldOptions,
+    effectiveFog: ExtractedKernelWorldView['fog'],
   ): {
     readonly finalEnvBinding: ReturnType<EcsEnvSync['sync']>;
+    readonly effectiveSkylight: KernelStandardSkylightInput | undefined;
     readonly baseCamera: ExtractedKernelWorldView['camera'];
   } {
+    const envSkylight = resolveEffectiveSkylight(
+      view.skylight,
+      envBinding.envCubeTextureId !== undefined,
+    );
     if (!this.autoSyncEcsFeatures) {
-      return { finalEnvBinding: envBinding, baseCamera: view.camera };
+      return {
+        finalEnvBinding: envBinding,
+        effectiveSkylight: envSkylight,
+        baseCamera: view.camera,
+      };
     }
     if (this.ecsSource.lastSyncStats.upserts > 0 || this.ecsSource.lastSyncStats.removed > 0) {
       this.autowireSync.notifyTopologyChanged();
@@ -1640,8 +1689,8 @@ export class KernelRenderHost {
       height: options.height,
       camera: view.camera,
       lights,
-      skylight: view.skylight,
-      fog: view.fog,
+      skylight: envSkylight,
+      fog: effectiveFog,
       skybox: view.skybox,
       envBinding,
       frameNumber: this.frameNumber,
@@ -1650,13 +1699,17 @@ export class KernelRenderHost {
     });
     const finalEnvBinding =
       probeEnvBinding.envCubeTextureId !== undefined ? probeEnvBinding : envBinding;
+    const effectiveSkylight = resolveEffectiveSkylight(
+      view.skylight,
+      finalEnvBinding.envCubeTextureId !== undefined,
+    );
     const baseCamera = this.subsystemsSync.sync(world, this.assets, this.subsystemsAdapter, {
       width: options.width,
       height: options.height,
       camera: view.camera,
       lights,
-      skylight: view.skylight,
-      fog: view.fog,
+      skylight: effectiveSkylight,
+      fog: effectiveFog,
       skybox: view.skybox,
       envBinding: finalEnvBinding,
       materialUse: this.ecsSource.materialUse,
@@ -1673,7 +1726,7 @@ export class KernelRenderHost {
       deviceGeneration: options.deviceGeneration,
     });
     this.cameraPostEffectsSync.sync(world, this.assets, this.cameraPostEffectsAdapter);
-    return { finalEnvBinding, baseCamera };
+    return { finalEnvBinding, effectiveSkylight, baseCamera };
   }
 
   /** WaterInfo, then the fluid solver and the ocean patch that read the beds it holds. */
@@ -1743,7 +1796,12 @@ export class KernelRenderHost {
       options.extraLights !== undefined && options.extraLights.length > 0
         ? [...view.lights, ...options.extraLights]
         : view.lights;
-    const lights = resolveDirectionalShadowTargets(rawLights, view.camera.position);
+    const atmoState = extractAtmosphereState(world);
+    const lights = applyAtmosphereDirectSolarToLights(
+      resolveDirectionalShadowTargets(rawLights, view.camera.position),
+      atmoState,
+    );
+    const effectiveFog = applyAtmosphereInscatterToFog(view.fog, atmoState);
     const isCompositeOnly =
       options.displayCameraViews !== undefined &&
       options.displayCameraViews.length > 0 &&
@@ -1753,9 +1811,10 @@ export class KernelRenderHost {
         world,
         this.autowireAdapter,
         isCompositeOnly ? 'composite-only' : options.cameraEntity,
+        { atmosphere: atmoState, fog: view.fog },
       );
     }
-    const envBinding = this.envSync.sync(world, this.assets, this);
+    const envBinding = this.envSync.sync(world, this.assets, this, atmoState);
     const oitExcluded = this.autoSyncEcsFeatures ? collectOitClaimedEntities(world) : undefined;
     this.syncWaterFeatures(world, options, view.camera.position);
     const syncRes = this.ecsSource.sync(world, {
@@ -1765,13 +1824,14 @@ export class KernelRenderHost {
     });
     if (!syncRes.ok) return syncRes;
     this.lastCameraPosition = view.camera.position;
-    const { finalEnvBinding, baseCamera } = this.syncHostEcsSubsystems(
+    const { finalEnvBinding, effectiveSkylight, baseCamera } = this.syncHostEcsSubsystems(
       world,
       view,
       lights,
       envBinding,
       oitExcluded,
       options,
+      effectiveFog,
     );
     const outputTextureId = this.resolveOutputTextureId(options);
     const visActive = this.viewportOutput.isActive();
@@ -1796,6 +1856,8 @@ export class KernelRenderHost {
     const effectiveCamera = isCompositeOnly ? { ...mergedCamera, cullMask: 0 } : mergedCamera;
     const receipt = this.renderer.renderCompositeFrame({
       ...view,
+      skylight: effectiveSkylight,
+      fog: effectiveFog,
       camera: effectiveCamera,
       ...finalEnvBinding,
       lights: atlas.value,
@@ -2189,6 +2251,7 @@ export class KernelRenderHost {
     this.motionBlurSync.reset();
     this.cameraPostEffectsSync.dispose(this.cameraPostEffectsAdapter);
     this.renderer.unregisterFeature('kernel.cubemap-skybox');
+    this.renderer.unregisterFeature('kernel.atmosphere-ibl');
     this.envSync.dispose(this.assets);
     this.renderer.unregisterFeature(FEATURE_VIEWPORT_OUTPUT);
     this.viewportOutput.dispose();

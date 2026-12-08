@@ -29,6 +29,7 @@ function ready(
   source: string,
   guid = MATERIAL_GUID,
   parameters: readonly MaterialParameter[] = [],
+  staticSwitches?: Readonly<Record<string, boolean>>,
 ): MaterialReady {
   const bytes = new TextEncoder().encode(source);
   const programs = [
@@ -48,6 +49,7 @@ function ready(
     generation,
     specializationKey,
     parameters,
+    ...(staticSwitches === undefined ? {} : { staticSwitches }),
     programs,
     values: Object.fromEntries(
       parameters.map((parameter) => [parameter.name, parameter.default ?? 0]),
@@ -262,5 +264,52 @@ describe('runtime material program ownership', () => {
         runtimeAssets(assets).borrow<MaterialAsset>(copy).unwrap(),
       )?.specializationKey,
     ).toBe('key-a');
+  });
+
+  it('preserves cooked projection on replace when staticSwitches match and rejects uncooked switch edits', async () => {
+    const assets = new AssetRegistry({ shaderRegistry: createShaderRegistry() });
+    onTestFinished(() => assets.dispose());
+    const { handle } = (
+      await loadMaterialFixture(
+        assets,
+        ready(1, 'key-switches', 'variant-switches', MATERIAL_GUID, parameters, {
+          alphaClipping: false,
+          alphaHash: false,
+        }).record,
+      )
+    ).unwrap();
+    const copy = assets.copy(handle).unwrap();
+    const current = assets.read(copy).unwrap();
+    const beforeProjection = assets.getMaterialProjection(copy).unwrap();
+    expect(beforeProjection?.specializationKey).toBe('key-switches');
+
+    // Detached clone replacing only numeric values while keeping staticSwitches unchanged must inherit the cooked projection.
+    const replaced = assets.replace(copy, {
+      ...current,
+      values: { ...current.values, factor: 2 },
+    });
+    expect(replaced.ok).toBe(true);
+    expect(assets.read(copy).unwrap().values?.factor).toBe(2);
+    expect(assets.getMaterialProjection(copy).unwrap()).toBe(beforeProjection);
+
+    // Changing a staticSwitch without a cooked projection must still fail on both replace and update.
+    const changedReplace = assets.replace(copy, {
+      ...current,
+      staticSwitches: { alphaClipping: true, alphaHash: false },
+      values: { ...current.values, factor: 3 },
+    });
+    expect(changedReplace.ok).toBe(false);
+    if (!changedReplace.ok) {
+      expect(changedReplace.error.code).toBe('material-specialization-not-cooked');
+    }
+    const changedUpdate = assets.update(copy, {
+      staticSwitches: { alphaClipping: true, alphaHash: false },
+    });
+    expect(changedUpdate.ok).toBe(false);
+    if (!changedUpdate.ok) {
+      expect(changedUpdate.error.code).toBe('material-specialization-not-cooked');
+    }
+    expect(assets.read(copy).unwrap().values?.factor).toBe(2);
+    expect(assets.getMaterialProjection(copy).unwrap()).toBe(beforeProjection);
   });
 });

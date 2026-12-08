@@ -1286,7 +1286,7 @@ export class WebGPURenderer {
       bloom: post.bloom && {
         enabled: true,
         threshold: post.bloom.threshold,
-        intensity: post.bloom.intensity / 3,
+        intensity: post.bloom.intensity,
         radius: post.bloom.radius,
       },
     };

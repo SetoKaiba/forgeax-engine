@@ -1,274 +1,49 @@
-// Procedural & Physical Spherical Atmosphere Sky KernelRenderFeature on KernelRenderGraph:
-//   - Supports both normalized procedural Preetham-like sky and SI spherical Rayleigh/Mie/Ozone sky
-//   - Composites strictly onto background pixels (`sceneDepth >= 0.9999`) in linear HDR space
-//   - Automatically follows the primary directional light unless `sunDirection` is explicitly set
-// Executes identically across Dawn WebGPU and Native Rust wgpu (Metal/DX12/Vulkan).
+// Physical LUT-based Atmosphere Sky KernelRenderFeature on KernelRenderGraph:
+//   - Aligns 1:1 with `@forgeax/engine-shader` Atmosphere LUT passes:
+//     1) Transmittance LUT (256x64, 128 steps, medium-cached)
+//     2) Multiple-Scattering LUT (32x32, 64x32 Fibonacci sphere integral, medium-cached)
+//     3) Sky-View LUT (192x208, 64 quadratic steps, view/sun-cached)
+//     4) Distant Sky Light LUT (1x1, 64x64 isotropic sphere integral, sun-cached)
+//     5) Fullscreen Background + Sky Fog + Distant Aerial Perspective composite
+// Executes identically across Dawn WebGPU, Browser WebGPU, and Native Rust wgpu.
 
 import type { KernelAssetApi } from '../../contract.js';
+import { TEXTURE_FORMAT_RGBA16_FLOAT } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
-import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
-import type { BindingSetId, ShaderProgramId } from '../../handles.js';
+import type {
+  KernelGraphTextureHandle,
+  KernelRenderFeature,
+  KernelRenderFeatureStage,
+} from '../../graph/types.js';
+import type { BindingSetId, SamplerId, ShaderProgramId, TextureId } from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
-import type { KernelStandardPipelineFrame } from '../types.js';
+import { fogModeToCode } from '../shared-shaders.js';
+import type { KernelStandardFogInput, KernelStandardPipelineFrame } from '../types.js';
+import {
+  buildAtmosphereBackgroundWgsl,
+  buildAtmosphereDistantSkyWgsl,
+  buildAtmosphereMultipleScatteringWgsl,
+  buildAtmosphereSkyViewWgsl,
+  buildAtmosphereTransmittanceWgsl,
+} from './atmosphere-sky-shaders.js';
 
-function buildAtmosphereSkyWgsl(msaaDepth: boolean): string {
-  const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
-  const depthDims = msaaDepth
-    ? 'vec2<i32>(textureDimensions(t_depth))'
-    : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  return /* wgsl */ `
-const PI: f32 = 3.141592653589793;
-const SUN_DISC_PEAK: f32 = 100.0;
-
-struct AtmoUniforms {
-  inv_vp: mat4x4<f32>,
-  // xyz: camPos, w: turbidity
-  cam_turb: vec4<f32>,
-  // xyz: sunDir (toward sun), w: sunIntensity
-  sun_dir_int: vec4<f32>,
-  // rgb: sunColor, w: mieAnisotropy
-  sun_col_g: vec4<f32>,
-  // rgb: groundColor, w: exposureScale
-  ground_exp: vec4<f32>,
-  // x: sunAngularRadius, y: isPhysical (0|1), z: bottomRadiusKm, w: atmosphereHeightKm
-  sun_disk_params: vec4<f32>,
-  // rgb: rayleighScattering (km^-1), w: rayleighScaleHeightKm
-  rayleigh_params: vec4<f32>,
-  // x: mieScattering (km^-1), y: mieAbsorption (km^-1), z: mieScaleHeightKm, w: multipleScattering
-  mie_params: vec4<f32>,
-  // rgb: ozoneAbsorption (km^-1), w: absorptionPeakHeightKm
-  ozone_params: vec4<f32>,
-  // x: absorptionHalfWidthKm, yzw: reserved
-  ozone_extra: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-
-@group(0) @binding(0) var<uniform> u_atmo: AtmoUniforms;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: ${depthType};
-
-fn hg_phase(cos_t: f32, g: f32) -> f32 {
-  let g2 = g * g;
-  let d = max(1.0 + g2 - 2.0 * g * cos_t, 1e-4);
-  return (1.0 - g2) / (4.0 * PI * d * sqrt(d));
-}
-
-fn rayleigh_phase_fn(mu: f32) -> f32 {
-  return 3.0 * (1.0 + mu * mu) / (16.0 * PI);
-}
-
-fn atmo_sphere_hit(p: vec3<f32>, d: vec3<f32>, r: f32) -> vec2<f32> {
-  let b = dot(p, d);
-  let lp = length(p);
-  let c = (lp - r) * (lp + r);
-  let disc = b * b - c;
-  if (disc < 0.0) {
-    return vec2<f32>(-1.0);
-  }
-  let root = sqrt(disc);
-  return vec2<f32>(-b - root, -b + root);
-}
-
-struct MediumSample {
-  extinction: vec3<f32>,
-  rayleigh: vec3<f32>,
-  mie: vec3<f32>,
-};
-
-fn sample_physical_medium(p: vec3<f32>) -> MediumSample {
-  let bottom_r = max(u_atmo.sun_disk_params.z, 1.0);
-  let h = max(length(p) - bottom_r, 0.0);
-  let hr = max(u_atmo.rayleigh_params.w, 1e-3);
-  let hm = max(u_atmo.mie_params.z, 1e-3);
-  let r = u_atmo.rayleigh_params.xyz * exp(-h / hr);
-  let dm = exp(-h / hm);
-  let s = vec3<f32>(u_atmo.mie_params.x * dm);
-  let hw = max(u_atmo.ozone_extra.x, 1e-3);
-  let oz = u_atmo.ozone_params.xyz * max(0.0, 1.0 - abs(h - u_atmo.ozone_params.w) / hw);
-  let ext = r + s + vec3<f32>(u_atmo.mie_params.y * dm) + oz;
-  return MediumSample(ext, r, s);
-}
-
-fn eval_segment_integral(ext: vec3<f32>, dist: f32) -> vec3<f32> {
-  let x = ext * dist;
-  let reg = (vec3<f32>(1.0) - exp(-x)) / max(ext, vec3<f32>(1e-20));
-  return select(reg, dist * (vec3<f32>(1.0) - x * 0.5 + x * x / 6.0), x < vec3<f32>(0.001));
-}
-
-fn eval_solar_transmittance(p: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
-  let bottom_r = max(u_atmo.sun_disk_params.z, 1.0);
-  let top_r = bottom_r + max(u_atmo.sun_disk_params.w, 0.1);
-  let g_hit = atmo_sphere_hit(p, sun_dir, bottom_r);
-  if (g_hit.x > 0.0 && g_hit.y > 0.0) {
-    return vec3<f32>(0.0);
-  }
-  let t_hit = atmo_sphere_hit(p, sun_dir, top_r);
-  if (t_hit.y <= 0.0) {
-    return vec3<f32>(1.0);
-  }
-  let seg_len = max(t_hit.y - max(t_hit.x, 0.0), 0.0);
-  let start_t = max(t_hit.x, 0.0);
-  let steps: u32 = 6u;
-  let ds = seg_len / f32(steps);
-  var tau = vec3<f32>(0.0);
-  for (var i: u32 = 0u; i < steps; i = i + 1u) {
-    let sp = p + sun_dir * (start_t + (f32(i) + 0.5) * ds);
-    tau = tau + sample_physical_medium(sp).extinction * ds;
-  }
-  return exp(-tau);
-}
-
-fn sun_luminance_vec(light: vec3<f32>) -> vec3<f32> {
-  if (light.r == light.g && light.g == light.b) {
-    return light;
-  }
-  return vec3<f32>(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
-}
-
-fn eval_physical_atmosphere(rd: vec3<f32>) -> vec3<f32> {
-  let sun_dir = normalize(u_atmo.sun_dir_int.xyz);
-  let sun_int = max(u_atmo.sun_dir_int.w, 0.0);
-  let light_color = u_atmo.sun_col_g.rgb * sun_int;
-  let sky_irradiance = sun_luminance_vec(light_color);
-
-  let bottom_r = max(u_atmo.sun_disk_params.z, 1.0);
-  let atm_h = max(u_atmo.sun_disk_params.w, 0.1);
-  let top_r = bottom_r + atm_h;
-
-  var origin = u_atmo.cam_turb.xyz * 0.001 + vec3<f32>(0.0, bottom_r, 0.0);
-  let orig_len = length(origin);
-  if (orig_len < bottom_r + 0.001) {
-    origin = select(vec3<f32>(0.0, bottom_r + 0.001, 0.0), origin * ((bottom_r + 0.001) / orig_len), orig_len > 1e-4);
-  }
-
-  let top = atmo_sphere_hit(origin, rd, top_r);
-  var radiance = vec3<f32>(0.0);
-  if (top.y > 0.0) {
-    let t_start = max(top.x, 0.0);
-    var t_end = min(top.y, 1e7);
-    let ground = atmo_sphere_hit(origin, rd, bottom_r);
-    if (ground.x >= 0.0) {
-      t_end = min(t_end, ground.x);
-    }
-    let seg_len = max(t_end - t_start, 0.0);
-    if (seg_len > 0.0) {
-      let mu = dot(rd, sun_dir);
-      let phase_r = rayleigh_phase_fn(mu);
-      let phase_m = hg_phase(mu, clamp(u_atmo.sun_col_g.w, -0.95, 0.99));
-      let ms_scale = max(u_atmo.mie_params.w, 0.0);
-      let ground_alb = u_atmo.ground_exp.rgb;
-      let count: u32 = 24u;
-      var tr = vec3<f32>(1.0);
-      for (var i: u32 = 0u; i < count; i = i + 1u) {
-        let f0 = f32(i) / f32(count);
-        let f1 = f32(i + 1u) / f32(count);
-        let b0 = f0 * f0 * seg_len;
-        let b1 = f1 * f1 * seg_len;
-        let step = b1 - b0;
-        let p = origin + rd * (t_start + b0 + step * 0.5);
-        let med = sample_physical_medium(p);
-        let solar = eval_solar_transmittance(p, sun_dir);
-        let sun_zenith = dot(normalize(p), sun_dir);
-        let ms_approx = ms_scale * solar * (vec3<f32>(0.06) + ground_alb * max(sun_zenith, 0.0) / PI) * (1.0 / (4.0 * PI));
-        let source = sky_irradiance * (solar * (med.rayleigh * phase_r + med.mie * phase_m) + ms_approx * (med.rayleigh + med.mie));
-        radiance = radiance + tr * source * eval_segment_integral(med.extinction, step);
-        tr = tr * exp(-med.extinction * step);
-      }
-    }
-  }
-
-  let disk_r = max(u_atmo.sun_disk_params.x, 0.0);
-  let ground_hit = atmo_sphere_hit(origin, rd, bottom_r);
-  if (disk_r > 1e-6 && ground_hit.x < 0.0) {
-    let angle = acos(clamp(dot(rd, sun_dir), -1.0, 1.0));
-    let aa = max(disk_r * 0.04, 1e-4);
-    let edge = 1.0 - smoothstep(disk_r - aa, disk_r + aa, angle);
-    if (edge > 0.0) {
-      let solid_angle = 4.0 * PI * pow(sin(disk_r * 0.5), 2.0);
-      let peak = min(1.0 / max(solid_angle, 1e-12), SUN_DISC_PEAK);
-      radiance = radiance + light_color * eval_solar_transmittance(origin, rd) * edge * peak;
-    }
-  }
-
-  return clamp(radiance * u_atmo.ground_exp.w, vec3<f32>(0.0), vec3<f32>(65504.0));
-}
-
-fn eval_procedural_atmosphere(rd: vec3<f32>) -> vec3<f32> {
-  let sun_dir = normalize(u_atmo.sun_dir_int.xyz);
-  let sun_int = max(u_atmo.sun_dir_int.w, 0.0);
-  let sun_col = u_atmo.sun_col_g.rgb;
-  let turb = clamp(u_atmo.cam_turb.w, 1.0, 10.0);
-
-  let up = clamp(rd.y, -1.0, 1.0);
-  let elev = max(up, 0.0);
-  let sun_elev = clamp(sun_dir.y, -0.15, 1.0);
-
-  let air_mass = 1.0 / (elev + 0.14);
-  let rayleigh_beta = vec3<f32>(0.055, 0.135, 0.331);
-  let mie_beta = vec3<f32>(0.022) * turb;
-
-  let cos_theta = dot(rd, sun_dir);
-  let rayleigh_phase = (3.0 / (16.0 * PI)) * (1.0 + cos_theta * cos_theta);
-  let mie_phase = hg_phase(cos_theta, clamp(u_atmo.sun_col_g.w, -0.95, 0.96));
-
-  let sun_trans = exp(-rayleigh_beta * (1.0 / (max(sun_elev, 0.05) + 0.18)) * 1.4);
-  let horizon_t = pow(1.0 - elev, 3.2);
-  let zenith_sky = vec3<f32>(0.10, 0.28, 0.68);
-  let horizon_sky = mix(vec3<f32>(0.55, 0.72, 0.90), vec3<f32>(0.92, 0.62, 0.42), clamp(1.0 - sun_elev * 2.0, 0.0, 1.0));
-  let base_sky = mix(zenith_sky, horizon_sky, horizon_t) * clamp(sun_elev * 1.8 + 0.25, 0.08, 1.0);
-
-  let scatter = (rayleigh_beta * rayleigh_phase + mie_beta * mie_phase) * min(air_mass, 6.0) * sun_trans * sun_col * sun_int;
-  let disk_r = max(u_atmo.sun_disk_params.x, 0.0);
-  var sun_disk = vec3<f32>(0.0);
-  if (disk_r > 1e-6) {
-    let cos_outer = cos(min(disk_r * 1.25, PI));
-    let cos_inner = cos(min(disk_r * 0.65, PI));
-    sun_disk = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-6), cos_theta) * sun_col * sun_int * 8.0 * sun_trans;
-  }
-
-  var sky = (base_sky + scatter + sun_disk) * u_atmo.ground_exp.w;
-  if (up < 0.0) {
-    let ground_t = smoothstep(0.0, -0.25, up);
-    let ground_col = u_atmo.ground_exp.rgb * clamp(sun_elev + 0.25, 0.1, 1.0) * u_atmo.ground_exp.w;
-    sky = mix(sky, ground_col, ground_t);
-  }
-  return max(sky, vec3<f32>(0.0));
-}
-
-@fragment
-fn atmosphere_background_fs(in: VsOut) -> @location(0) vec4<f32> {
-  let c_dims = vec2<i32>(textureDimensions(t_color, 0));
-  let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-  let scene_col = textureLoad(t_color, cp, 0);
-
-  let d_dims = ${depthDims};
-  let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, dp, 0);
-  if (depth < 0.9999) {
-    return scene_col;
-  }
-
-  let ndc = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, 1.0, 1.0);
-  let wp_h = u_atmo.inv_vp * ndc;
-  let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
-  let rd = normalize(wp - u_atmo.cam_turb.xyz);
-  if (u_atmo.sun_disk_params.y >= 0.5) {
-    return vec4<f32>(eval_physical_atmosphere(rd), 1.0);
-  }
-  return vec4<f32>(eval_procedural_atmosphere(rd), 1.0);
-}
-`;
-}
+const DEFAULT_PLANET_RADIUS_M = 6_360_000;
+const DEFAULT_ATMOSPHERE_HEIGHT_M = 60_000;
+const DEFAULT_RAYLEIGH_SCATTERING: readonly [number, number, number] = [
+  5.802e-6, 13.558e-6, 33.1e-6,
+];
+const DEFAULT_RAYLEIGH_SCALE_HEIGHT_M = 8_000;
+const DEFAULT_MIE_SCATTERING = 3.996e-6;
+const DEFAULT_MIE_ABSORPTION = 0.444e-6;
+const DEFAULT_MIE_SCALE_HEIGHT_M = 1_200;
+const DEFAULT_MIE_ANISOTROPY = 0.8;
+const DEFAULT_ABSORPTION: readonly [number, number, number] = [0.65e-6, 1.881e-6, 0.085e-6];
+const DEFAULT_ABSORPTION_PEAK_HEIGHT_M = 25_000;
+const DEFAULT_ABSORPTION_HALF_WIDTH_M = 15_000;
+const DEFAULT_GROUND_ALBEDO: readonly [number, number, number] = [0.4, 0.4, 0.4];
+const DEFAULT_SUN_ANGULAR_RADIUS = 0.004675;
+const LUT_USAGE_SAMPLE_RENDER = 0x04 | 0x10;
+const ATMO_UBO_FLOATS = 68;
 
 export interface AtmosphereSkyKernelFeatureOptions {
   readonly name?: string | undefined;
@@ -279,22 +54,29 @@ export interface AtmosphereSkyKernelFeatureOptions {
   readonly sunColor?: readonly [number, number, number] | undefined;
   readonly sunIntensity?: number | undefined;
   readonly turbidity?: number | undefined;
-  readonly mieAnisotropy?: number | undefined;
-  readonly groundColor?: readonly [number, number, number] | undefined;
-  readonly exposureScale?: number | undefined;
-  readonly sunAngularRadius?: number | undefined;
   readonly physical?: boolean | undefined;
+  readonly backgroundOnly?: boolean | undefined;
   readonly planetRadius?: number | undefined;
   readonly atmosphereHeight?: number | undefined;
+  readonly groundOrigin?: readonly [number, number, number] | undefined;
   readonly rayleighScattering?: readonly [number, number, number] | undefined;
   readonly rayleighScaleHeight?: number | undefined;
   readonly mieScattering?: number | undefined;
   readonly mieAbsorption?: number | undefined;
   readonly mieScaleHeight?: number | undefined;
+  readonly mieAnisotropy?: number | undefined;
   readonly absorption?: readonly [number, number, number] | undefined;
   readonly absorptionPeakHeight?: number | undefined;
   readonly absorptionHalfWidth?: number | undefined;
+  readonly groundColor?: readonly [number, number, number] | undefined;
+  readonly groundAlbedo?: readonly [number, number, number] | undefined;
   readonly multipleScattering?: number | undefined;
+  readonly sunAngularRadius?: number | undefined;
+  readonly aerialPerspectiveStart?: number | undefined;
+  readonly aerialPerspectiveDistanceScale?: number | undefined;
+  readonly exposureScale?: number | undefined;
+  readonly fog?: KernelStandardFogInput | undefined;
+  readonly fogSunScatter?: number | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -306,197 +88,670 @@ export interface AtmosphereSkyKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setSunDirection(dir: readonly [number, number, number]): void;
   setParams(params: AtmosphereSkyRuntimeParams): void;
+  update(patch: Partial<AtmosphereSkyKernelFeatureOptions>): void;
   dispose(): void;
+}
+
+interface MutableAtmoState {
+  sunDirection: readonly [number, number, number] | undefined;
+  sunColor: readonly [number, number, number] | undefined;
+  sunIntensity: number | undefined;
+  turbidity: number | undefined;
+  backgroundOnly: boolean;
+  planetRadius: number;
+  atmosphereHeight: number;
+  groundOrigin: readonly [number, number, number];
+  rayleighScattering: readonly [number, number, number];
+  rayleighScaleHeight: number;
+  mieScattering: number | undefined;
+  mieAbsorption: number;
+  mieScaleHeight: number;
+  mieAnisotropy: number;
+  absorption: readonly [number, number, number];
+  absorptionPeakHeight: number;
+  absorptionHalfWidth: number;
+  groundAlbedo: readonly [number, number, number];
+  multipleScattering: number;
+  sunAngularRadius: number;
+  aerialPerspectiveStart: number;
+  aerialPerspectiveDistanceScale: number;
+  exposureScale: number;
+  fog: KernelStandardFogInput | undefined;
+  fogSunScatter: number;
+}
+
+interface AtmoGpuResources {
+  readonly transShader: ShaderProgramId;
+  readonly multiShader: ShaderProgramId;
+  readonly skyViewShader: ShaderProgramId;
+  readonly distantShader: ShaderProgramId;
+  readonly bgShader: ShaderProgramId;
+  readonly bgMsaaShader: ShaderProgramId;
+  readonly transTex: TextureId;
+  readonly multiTex: TextureId;
+  readonly skyViewTex: TextureId;
+  readonly distantTex: TextureId;
+  readonly lutSampler: SamplerId;
+}
+
+interface AtmoFrameSync {
+  preparedThisFrame: boolean;
+  submittedMediumKey: string;
+  submittedSkyKey: string;
+  submittedDistantKey: string;
+  currentMediumKey: string;
+  currentSkyKey: string;
+  currentDistantKey: string;
+  mediumDirty: boolean;
+  skyDirty: boolean;
+  distantDirty: boolean;
+}
+
+function createInitialAtmoState(options: AtmosphereSkyKernelFeatureOptions): MutableAtmoState {
+  return {
+    sunDirection: options.sunDirection,
+    sunColor: options.sunColor,
+    sunIntensity: options.sunIntensity,
+    turbidity: options.turbidity,
+    backgroundOnly: options.backgroundOnly === true,
+    planetRadius: options.planetRadius ?? DEFAULT_PLANET_RADIUS_M,
+    atmosphereHeight: options.atmosphereHeight ?? DEFAULT_ATMOSPHERE_HEIGHT_M,
+    groundOrigin: options.groundOrigin ?? [0, 0, 0],
+    rayleighScattering: options.rayleighScattering ?? DEFAULT_RAYLEIGH_SCATTERING,
+    rayleighScaleHeight: options.rayleighScaleHeight ?? DEFAULT_RAYLEIGH_SCALE_HEIGHT_M,
+    mieScattering: options.mieScattering,
+    mieAbsorption: options.mieAbsorption ?? DEFAULT_MIE_ABSORPTION,
+    mieScaleHeight: options.mieScaleHeight ?? DEFAULT_MIE_SCALE_HEIGHT_M,
+    mieAnisotropy: options.mieAnisotropy ?? DEFAULT_MIE_ANISOTROPY,
+    absorption: options.absorption ?? DEFAULT_ABSORPTION,
+    absorptionPeakHeight: options.absorptionPeakHeight ?? DEFAULT_ABSORPTION_PEAK_HEIGHT_M,
+    absorptionHalfWidth: options.absorptionHalfWidth ?? DEFAULT_ABSORPTION_HALF_WIDTH_M,
+    groundAlbedo: options.groundAlbedo ?? options.groundColor ?? DEFAULT_GROUND_ALBEDO,
+    multipleScattering: options.multipleScattering ?? 1.0,
+    sunAngularRadius: options.sunAngularRadius ?? DEFAULT_SUN_ANGULAR_RADIUS,
+    aerialPerspectiveStart: options.aerialPerspectiveStart ?? 0,
+    aerialPerspectiveDistanceScale: options.aerialPerspectiveDistanceScale ?? 1,
+    exposureScale: options.exposureScale ?? 1.0,
+    fog: options.fog,
+    fogSunScatter: options.fogSunScatter ?? 0,
+  };
+}
+
+function applyAtmoSunAndFogPatch(
+  state: MutableAtmoState,
+  patch: Partial<AtmosphereSkyKernelFeatureOptions>,
+): void {
+  if ('sunDirection' in patch) state.sunDirection = patch.sunDirection;
+  if ('sunColor' in patch) state.sunColor = patch.sunColor;
+  if ('sunIntensity' in patch) state.sunIntensity = patch.sunIntensity;
+  if ('turbidity' in patch) state.turbidity = patch.turbidity;
+  if (patch.backgroundOnly !== undefined) state.backgroundOnly = patch.backgroundOnly;
+  if (patch.sunAngularRadius !== undefined) state.sunAngularRadius = patch.sunAngularRadius;
+  if (patch.exposureScale !== undefined) state.exposureScale = patch.exposureScale;
+  if ('fog' in patch) state.fog = patch.fog;
+  if (patch.fogSunScatter !== undefined) state.fogSunScatter = patch.fogSunScatter;
+}
+
+function applyAtmoOpticalPatch(
+  state: MutableAtmoState,
+  patch: Partial<AtmosphereSkyKernelFeatureOptions>,
+): void {
+  if (patch.planetRadius !== undefined) state.planetRadius = patch.planetRadius;
+  if (patch.atmosphereHeight !== undefined) state.atmosphereHeight = patch.atmosphereHeight;
+  if (patch.groundOrigin !== undefined) state.groundOrigin = patch.groundOrigin;
+  if (patch.rayleighScattering !== undefined) state.rayleighScattering = patch.rayleighScattering;
+  if (patch.rayleighScaleHeight !== undefined) {
+    state.rayleighScaleHeight = patch.rayleighScaleHeight;
+  }
+  if ('mieScattering' in patch) state.mieScattering = patch.mieScattering;
+  if (patch.mieAbsorption !== undefined) state.mieAbsorption = patch.mieAbsorption;
+  if (patch.mieScaleHeight !== undefined) state.mieScaleHeight = patch.mieScaleHeight;
+  if (patch.mieAnisotropy !== undefined) state.mieAnisotropy = patch.mieAnisotropy;
+}
+
+function applyAtmoPatch(
+  state: MutableAtmoState,
+  patch: Partial<AtmosphereSkyKernelFeatureOptions>,
+): void {
+  applyAtmoSunAndFogPatch(state, patch);
+  applyAtmoOpticalPatch(state, patch);
+  if (patch.absorption !== undefined) state.absorption = patch.absorption;
+  if (patch.absorptionPeakHeight !== undefined) {
+    state.absorptionPeakHeight = patch.absorptionPeakHeight;
+  }
+  if (patch.absorptionHalfWidth !== undefined) {
+    state.absorptionHalfWidth = patch.absorptionHalfWidth;
+  }
+  if (patch.groundAlbedo !== undefined) state.groundAlbedo = patch.groundAlbedo;
+  else if (patch.groundColor !== undefined) state.groundAlbedo = patch.groundColor;
+  if (patch.multipleScattering !== undefined) state.multipleScattering = patch.multipleScattering;
+  if (patch.aerialPerspectiveStart !== undefined) {
+    state.aerialPerspectiveStart = patch.aerialPerspectiveStart;
+  }
+  if (patch.aerialPerspectiveDistanceScale !== undefined) {
+    state.aerialPerspectiveDistanceScale = patch.aerialPerspectiveDistanceScale;
+  }
+}
+
+function resolveEffectiveMieScattering(state: MutableAtmoState): number {
+  if (state.mieScattering !== undefined) return Math.max(0, state.mieScattering);
+  return (
+    DEFAULT_MIE_SCATTERING *
+    (state.turbidity !== undefined ? Math.max(0.1, state.turbidity) / 2.2 : 1)
+  );
+}
+
+function computeMediumKey(state: MutableAtmoState): string {
+  const mieScat = resolveEffectiveMieScattering(state);
+  return [
+    state.planetRadius,
+    state.atmosphereHeight,
+    state.rayleighScattering[0],
+    state.rayleighScattering[1],
+    state.rayleighScattering[2],
+    state.rayleighScaleHeight,
+    mieScat,
+    state.mieAbsorption,
+    state.mieScaleHeight,
+    state.absorption[0],
+    state.absorption[1],
+    state.absorption[2],
+    state.absorptionPeakHeight,
+    state.absorptionHalfWidth,
+    state.groundAlbedo[0],
+    state.groundAlbedo[1],
+    state.groundAlbedo[2],
+  ].join('|');
 }
 
 function resolveSunFromFrame(
   frame: KernelStandardPipelineFrame,
-  explicitDir: readonly [number, number, number] | undefined,
+  state: MutableAtmoState,
   outDir: [number, number, number],
-): void {
-  if (explicitDir !== undefined) {
-    outDir[0] = explicitDir[0];
-    outDir[1] = explicitDir[1];
-    outDir[2] = explicitDir[2];
-    return;
-  }
+  outColor: [number, number, number],
+): number {
   const lights = frame.lights;
+  let primary:
+    | {
+        readonly direction?: readonly [number, number, number] | undefined;
+        readonly color: readonly [number, number, number];
+        readonly intensity: number;
+      }
+    | undefined;
   if (lights !== undefined) {
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
       if (l?.kind === 'directional' && l.direction !== undefined) {
-        outDir[0] = -l.direction[0];
-        outDir[1] = -l.direction[1];
-        outDir[2] = -l.direction[2];
-        return;
+        if (l.castShadow === true) {
+          primary = l;
+          break;
+        }
+        primary ??= l;
       }
     }
   }
-  outDir[0] = 0.45;
-  outDir[1] = 0.65;
-  outDir[2] = 0.6;
-}
-
-interface AtmosphereMutableState {
-  explicitSunDir: readonly [number, number, number] | undefined;
-  sunColor: readonly [number, number, number];
-  sunIntensity: number;
-  turbidity: number;
-  mieAnisotropy: number;
-  groundColor: readonly [number, number, number];
-  exposureScale: number;
-  sunAngularRadius: number;
-  physical: boolean;
-  planetRadius: number;
-  atmosphereHeight: number;
-  rayleighScattering: readonly [number, number, number];
-  rayleighScaleHeight: number;
-  mieScattering: number;
-  mieAbsorption: number;
-  mieScaleHeight: number;
-  absorption: readonly [number, number, number];
-  absorptionPeakHeight: number;
-  absorptionHalfWidth: number;
-  multipleScattering: number;
-}
-
-function createInitialAtmosphereState(
-  options: AtmosphereSkyKernelFeatureOptions,
-): AtmosphereMutableState {
-  return {
-    explicitSunDir: options.sunDirection,
-    sunColor: options.sunColor ?? [1.0, 0.94, 0.86],
-    sunIntensity: options.sunIntensity ?? 1.8,
-    turbidity: options.turbidity ?? 2.2,
-    mieAnisotropy: options.mieAnisotropy ?? 0.76,
-    groundColor: options.groundColor ?? [0.18, 0.16, 0.14],
-    exposureScale: options.exposureScale ?? 1.0,
-    sunAngularRadius: options.sunAngularRadius ?? 0.03,
-    physical: options.physical === true,
-    planetRadius: options.planetRadius ?? 6_360_000,
-    atmosphereHeight: options.atmosphereHeight ?? 60_000,
-    rayleighScattering: options.rayleighScattering ?? [5.802e-6, 13.558e-6, 33.1e-6],
-    rayleighScaleHeight: options.rayleighScaleHeight ?? 8_000,
-    mieScattering: options.mieScattering ?? 3.996e-6,
-    mieAbsorption: options.mieAbsorption ?? 0.444e-6,
-    mieScaleHeight: options.mieScaleHeight ?? 1_200,
-    absorption: options.absorption ?? [0.65e-6, 1.881e-6, 0.085e-6],
-    absorptionPeakHeight: options.absorptionPeakHeight ?? 25_000,
-    absorptionHalfWidth: options.absorptionHalfWidth ?? 15_000,
-    multipleScattering: options.multipleScattering ?? 1,
-  };
-}
-
-function applySunAndSurfaceParams(
-  state: AtmosphereMutableState,
-  p: AtmosphereSkyRuntimeParams,
-): void {
-  if (p.sunDirection !== undefined) state.explicitSunDir = p.sunDirection;
-  if (p.sunColor !== undefined) state.sunColor = p.sunColor;
-  if (p.sunIntensity !== undefined) state.sunIntensity = p.sunIntensity;
-  if (p.turbidity !== undefined) state.turbidity = p.turbidity;
-  if (p.mieAnisotropy !== undefined) state.mieAnisotropy = p.mieAnisotropy;
-  if (p.groundColor !== undefined) state.groundColor = p.groundColor;
-  if (p.exposureScale !== undefined) state.exposureScale = p.exposureScale;
-  if (p.sunAngularRadius !== undefined) state.sunAngularRadius = p.sunAngularRadius;
-}
-
-function applyMediumOpticsParams(
-  state: AtmosphereMutableState,
-  p: AtmosphereSkyRuntimeParams,
-): void {
-  if (p.physical !== undefined) state.physical = p.physical;
-  if (p.planetRadius !== undefined) state.planetRadius = p.planetRadius;
-  if (p.atmosphereHeight !== undefined) state.atmosphereHeight = p.atmosphereHeight;
-  if (p.rayleighScattering !== undefined) state.rayleighScattering = p.rayleighScattering;
-  if (p.rayleighScaleHeight !== undefined) state.rayleighScaleHeight = p.rayleighScaleHeight;
-  if (p.mieScattering !== undefined) state.mieScattering = p.mieScattering;
-  if (p.mieAbsorption !== undefined) state.mieAbsorption = p.mieAbsorption;
-  if (p.mieScaleHeight !== undefined) state.mieScaleHeight = p.mieScaleHeight;
-  if (p.absorption !== undefined) state.absorption = p.absorption;
-  if (p.absorptionPeakHeight !== undefined) state.absorptionPeakHeight = p.absorptionPeakHeight;
-  if (p.absorptionHalfWidth !== undefined) state.absorptionHalfWidth = p.absorptionHalfWidth;
-  if (p.multipleScattering !== undefined) state.multipleScattering = p.multipleScattering;
+  if (state.sunDirection !== undefined) {
+    outDir[0] = state.sunDirection[0];
+    outDir[1] = state.sunDirection[1];
+    outDir[2] = state.sunDirection[2];
+  } else if (primary?.direction !== undefined) {
+    outDir[0] = -primary.direction[0];
+    outDir[1] = -primary.direction[1];
+    outDir[2] = -primary.direction[2];
+  } else {
+    outDir[0] = 0.45;
+    outDir[1] = 0.65;
+    outDir[2] = 0.6;
+  }
+  const len = Math.hypot(outDir[0], outDir[1], outDir[2]);
+  if (len > 1e-6) {
+    outDir[0] /= len;
+    outDir[1] /= len;
+    outDir[2] /= len;
+  } else {
+    outDir[0] = 0;
+    outDir[1] = 1;
+    outDir[2] = 0;
+  }
+  const color = state.sunColor ?? primary?.color ?? [1.0, 1.0, 1.0];
+  outColor[0] = color[0];
+  outColor[1] = color[1];
+  outColor[2] = color[2];
+  return state.sunIntensity ?? primary?.intensity ?? 1.8;
 }
 
 function packAtmosphereUniforms(
   uboF32: Float32Array,
+  invVp: Float32Array,
   frame: KernelStandardPipelineFrame,
-  state: AtmosphereMutableState,
-  invVpScratch: Float32Array,
-  sunDirScratch: [number, number, number],
+  state: MutableAtmoState,
+  sunDir: [number, number, number],
+  sunColor: [number, number, number],
 ): void {
-  kernelMat4Invert(frame.camera.viewProj, invVpScratch);
-  resolveSunFromFrame(frame, state.explicitSunDir, sunDirScratch);
-  uboF32.set(invVpScratch, 0);
+  const sunIntensity = resolveSunFromFrame(frame, state, sunDir, sunColor);
+  const mieScat = resolveEffectiveMieScattering(state);
+
+  uboF32.set(invVp, 0);
   uboF32[16] = frame.camera.position[0];
   uboF32[17] = frame.camera.position[1];
   uboF32[18] = frame.camera.position[2];
-  uboF32[19] = state.turbidity;
-  uboF32[20] = sunDirScratch[0];
-  uboF32[21] = sunDirScratch[1];
-  uboF32[22] = sunDirScratch[2];
-  uboF32[23] = state.sunIntensity;
-  uboF32[24] = state.sunColor[0];
-  uboF32[25] = state.sunColor[1];
-  uboF32[26] = state.sunColor[2];
-  uboF32[27] = state.mieAnisotropy;
-  uboF32[28] = state.groundColor[0];
-  uboF32[29] = state.groundColor[1];
-  uboF32[30] = state.groundColor[2];
-  uboF32[31] = state.exposureScale;
-  uboF32[32] = state.sunAngularRadius;
-  uboF32[33] = state.physical ? 1.0 : 0.0;
-  uboF32[34] = state.planetRadius * 0.001;
-  uboF32[35] = state.atmosphereHeight * 0.001;
-  uboF32[36] = state.rayleighScattering[0] * 1000.0;
-  uboF32[37] = state.rayleighScattering[1] * 1000.0;
-  uboF32[38] = state.rayleighScattering[2] * 1000.0;
-  uboF32[39] = state.rayleighScaleHeight * 0.001;
-  uboF32[40] = state.mieScattering * 1000.0;
-  uboF32[41] = state.mieAbsorption * 1000.0;
-  uboF32[42] = state.mieScaleHeight * 0.001;
-  uboF32[43] = state.multipleScattering;
-  uboF32[44] = state.absorption[0] * 1000.0;
-  uboF32[45] = state.absorption[1] * 1000.0;
-  uboF32[46] = state.absorption[2] * 1000.0;
-  uboF32[47] = state.absorptionPeakHeight * 0.001;
-  uboF32[48] = state.absorptionHalfWidth * 0.001;
+  uboF32[19] = frame.camera.projection === 'orthographic' ? 1 : 0;
+
+  uboF32[20] = state.groundOrigin[0] * 0.001;
+  uboF32[21] = state.groundOrigin[1] * 0.001;
+  uboF32[22] = state.groundOrigin[2] * 0.001;
+  uboF32[23] = Math.max(1e-3, state.planetRadius * 0.001);
+
+  uboF32[24] = state.rayleighScattering[0] * 1000;
+  uboF32[25] = state.rayleighScattering[1] * 1000;
+  uboF32[26] = state.rayleighScattering[2] * 1000;
+  uboF32[27] = Math.max(1e-3, state.rayleighScaleHeight * 0.001);
+
+  uboF32[28] = mieScat * 1000;
+  uboF32[29] = Math.max(0, state.mieAbsorption * 1000);
+  uboF32[30] = Math.max(1e-3, state.mieScaleHeight * 0.001);
+  uboF32[31] = Math.max(-0.99, Math.min(0.99, state.mieAnisotropy));
+
+  uboF32[32] = state.absorption[0] * 1000;
+  uboF32[33] = state.absorption[1] * 1000;
+  uboF32[34] = state.absorption[2] * 1000;
+  uboF32[35] = Math.max(0, state.absorptionPeakHeight * 0.001);
+
+  uboF32[36] = state.groundAlbedo[0];
+  uboF32[37] = state.groundAlbedo[1];
+  uboF32[38] = state.groundAlbedo[2];
+  uboF32[39] = Math.max(1e-3, state.absorptionHalfWidth * 0.001);
+
+  uboF32[40] = Math.max(1e-3, state.atmosphereHeight * 0.001);
+  uboF32[41] = Math.max(0, state.multipleScattering);
+  uboF32[42] = Math.max(0, state.aerialPerspectiveStart * 0.001);
+  uboF32[43] = Math.max(0, state.aerialPerspectiveDistanceScale);
+
+  uboF32[44] = Math.max(0, state.sunAngularRadius);
+  uboF32[45] = Math.max(0, state.exposureScale);
+  uboF32[46] = state.backgroundOnly ? 1 : 0;
+  uboF32[47] = Math.max(0.01, frame.camera.near ?? 0.1);
+
+  uboF32[48] = sunDir[0];
+  uboF32[49] = sunDir[1];
+  uboF32[50] = sunDir[2];
+  uboF32[51] = Math.max(0, sunIntensity);
+
+  uboF32[52] = sunColor[0];
+  uboF32[53] = sunColor[1];
+  uboF32[54] = sunColor[2];
+  uboF32[55] = Math.max(1, frame.camera.far ?? 1000);
+
+  const fog = state.fog;
+  uboF32[56] = fog?.color[0] ?? 0;
+  uboF32[57] = fog?.color[1] ?? 0;
+  uboF32[58] = fog?.color[2] ?? 0;
+  uboF32[59] = fogModeToCode(fog?.mode);
+  uboF32[60] = fog?.density ?? 0;
+  uboF32[61] = fog?.heightFalloff ?? 0;
+  uboF32[62] = fog?.near ?? 10;
+  uboF32[63] = fog?.far ?? 100;
+  uboF32[64] = fog?.maxOpacity ?? 0;
+  uboF32[65] = fog?.skyOpacity ?? 1;
+  uboF32[66] = Math.max(0, state.fogSunScatter);
+  uboF32[67] = 0;
 }
 
+function createLutTexture(
+  assets: KernelAssetApi,
+  width: number,
+  height: number,
+  label: string,
+): Result<TextureId, KernelError> {
+  return assets.createTexture({
+    width,
+    height,
+    format: TEXTURE_FORMAT_RGBA16_FLOAT,
+    usage: LUT_USAGE_SAMPLE_RENDER,
+    mipLevelCount: 1,
+    arrayLayerCount: 1,
+    label,
+  });
+}
+
+function createAtmosphereGpuResources(
+  assets: KernelAssetApi,
+  prefix: string,
+  hdrFormat: GPUTextureFormat,
+): Result<AtmoGpuResources, KernelError> {
+  const regShader = (
+    code: string,
+    fragmentEntryPoint: string,
+    format: GPUTextureFormat,
+    label: string,
+  ) =>
+    assets.registerShaderProgram({
+      code,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint,
+      layoutFamilyId: 0,
+      colorFormats: [format],
+      label,
+    });
+
+  const transShader = regShader(
+    buildAtmosphereTransmittanceWgsl(),
+    'fs_main',
+    'rgba16float',
+    `${prefix}.transmittance`,
+  );
+  if (!transShader.ok) return transShader;
+  const multiShader = regShader(
+    buildAtmosphereMultipleScatteringWgsl(),
+    'fs_main',
+    'rgba16float',
+    `${prefix}.multiple-scattering`,
+  );
+  if (!multiShader.ok) return multiShader;
+  const skyViewShader = regShader(
+    buildAtmosphereSkyViewWgsl(),
+    'fs_main',
+    'rgba16float',
+    `${prefix}.sky-view`,
+  );
+  if (!skyViewShader.ok) return skyViewShader;
+  const distantShader = regShader(
+    buildAtmosphereDistantSkyWgsl(),
+    'fs_main',
+    'rgba16float',
+    `${prefix}.distant-sky`,
+  );
+  if (!distantShader.ok) return distantShader;
+  const bgShader = regShader(
+    buildAtmosphereBackgroundWgsl(false),
+    'atmosphere_background_fs',
+    hdrFormat,
+    `${prefix}.sky`,
+  );
+  if (!bgShader.ok) return bgShader;
+  const bgMsaaShader = regShader(
+    buildAtmosphereBackgroundWgsl(true),
+    'atmosphere_background_fs',
+    hdrFormat,
+    `${prefix}.sky.msaa`,
+  );
+
+  const samplerRes = assets.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'nearest',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+    label: `${prefix}.lut-sampler`,
+  });
+  if (!samplerRes.ok) return samplerRes;
+
+  const createdTextures: TextureId[] = [];
+  const cleanup = () => {
+    for (const id of createdTextures) assets.destroyTexture(id);
+  };
+  const transTex = createLutTexture(assets, 256, 64, `${prefix}.transmittance.tex`);
+  if (!transTex.ok) return transTex;
+  createdTextures.push(transTex.value);
+  const multiTex = createLutTexture(assets, 32, 32, `${prefix}.multiple-scattering.tex`);
+  if (!multiTex.ok) {
+    cleanup();
+    return multiTex;
+  }
+  createdTextures.push(multiTex.value);
+  const skyViewTex = createLutTexture(assets, 192, 208, `${prefix}.sky-view.tex`);
+  if (!skyViewTex.ok) {
+    cleanup();
+    return skyViewTex;
+  }
+  createdTextures.push(skyViewTex.value);
+  const distantTex = createLutTexture(assets, 1, 1, `${prefix}.distant-sky.tex`);
+  if (!distantTex.ok) {
+    cleanup();
+    return distantTex;
+  }
+
+  return ok({
+    transShader: transShader.value,
+    multiShader: multiShader.value,
+    skyViewShader: skyViewShader.value,
+    distantShader: distantShader.value,
+    bgShader: bgShader.value,
+    bgMsaaShader: bgMsaaShader.ok ? bgMsaaShader.value : bgShader.value,
+    transTex: transTex.value,
+    multiTex: multiTex.value,
+    skyViewTex: skyViewTex.value,
+    distantTex: distantTex.value,
+    lutSampler: samplerRes.value,
+  });
+}
+
+function updateFrameDirtyKeys(
+  sync: AtmoFrameSync,
+  frame: KernelStandardPipelineFrame,
+  state: MutableAtmoState,
+  uboF32: Float32Array,
+  invVpScratch: Float32Array,
+  sunDirScratch: [number, number, number],
+  sunColScratch: [number, number, number],
+): void {
+  if (sync.preparedThisFrame) return;
+  sync.preparedThisFrame = true;
+  kernelMat4Invert(frame.camera.viewProj, invVpScratch);
+  packAtmosphereUniforms(uboF32, invVpScratch, frame, state, sunDirScratch, sunColScratch);
+
+  const medKey = computeMediumKey(state);
+  const sDirKey = `${Math.round(sunDirScratch[0] * 1000)},${Math.round(sunDirScratch[1] * 1000)},${Math.round(sunDirScratch[2] * 1000)}`;
+  const camY = Math.round((frame.camera.position[1] - state.groundOrigin[1]) * 10);
+  const camX = Math.round((frame.camera.position[0] - state.groundOrigin[0]) * 0.1);
+  const camZ = Math.round((frame.camera.position[2] - state.groundOrigin[2]) * 0.1);
+  const skyKey = `${medKey}#${state.mieAnisotropy}|${state.multipleScattering}|${sDirKey}|${camX},${camY},${camZ}`;
+  const distantKey = `${medKey}#${state.multipleScattering}|${sDirKey}`;
+
+  sync.currentMediumKey = medKey;
+  sync.currentSkyKey = skyKey;
+  sync.currentDistantKey = distantKey;
+  sync.mediumDirty = sync.submittedMediumKey !== medKey;
+  sync.skyDirty = sync.mediumDirty || sync.submittedSkyKey !== skyKey;
+  sync.distantDirty = sync.mediumDirty || sync.submittedDistantKey !== distantKey;
+}
+
+interface ImportedLutHandles {
+  readonly trans: KernelGraphTextureHandle;
+  readonly multi: KernelGraphTextureHandle;
+  readonly skyView: KernelGraphTextureHandle;
+  readonly distant: KernelGraphTextureHandle;
+}
+
+function importAtmosphereLutHandles(
+  builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+  prefix: string,
+  gpu: AtmoGpuResources,
+): Result<ImportedLutHandles, KernelError> {
+  const trans = builder.importTexture(
+    `${prefix}.transmittance`,
+    { format: 'rgba16float', width: 256, height: 64 },
+    () => gpu.transTex,
+  );
+  if (!trans.ok) return trans;
+  const multi = builder.importTexture(
+    `${prefix}.multiple-scattering`,
+    { format: 'rgba16float', width: 32, height: 32 },
+    () => gpu.multiTex,
+  );
+  if (!multi.ok) return multi;
+  const skyView = builder.importTexture(
+    `${prefix}.sky-view`,
+    { format: 'rgba16float', width: 192, height: 208 },
+    () => gpu.skyViewTex,
+  );
+  if (!skyView.ok) return skyView;
+  const distant = builder.importTexture(
+    `${prefix}.distant-sky`,
+    { format: 'rgba16float', width: 1, height: 1 },
+    () => gpu.distantTex,
+  );
+  if (!distant.ok) return distant;
+  return ok({
+    trans: trans.value,
+    multi: multi.value,
+    skyView: skyView.value,
+    distant: distant.value,
+  });
+}
+
+function addAtmosphereLutPasses(
+  builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+  prefix: string,
+  gpu: AtmoGpuResources,
+  luts: ImportedLutHandles,
+  uboBytes: Uint8Array,
+  sync: AtmoFrameSync,
+  prepareFrame: (frame: KernelStandardPipelineFrame) => void,
+): Result<void, KernelError> {
+  let transBg = 0;
+  const pTrans = builder.addRasterPass(`${prefix}.lut.transmittance`, {
+    colorAttachments: [
+      { target: luts.trans, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    when: (frame) => {
+      prepareFrame(frame);
+      return sync.mediumDirty;
+    },
+    prepare: (_frame, res) => {
+      const slice = res.writeUniform(uboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      transBg = b.finish();
+    },
+    encode: (pass) => {
+      if (transBg !== 0) pass.drawFullscreen(gpu.transShader, transBg as BindingSetId);
+    },
+  });
+  if (!pTrans.ok) return pTrans;
+
+  let multiBg = 0;
+  const pMulti = builder.addRasterPass(`${prefix}.lut.multiple-scattering`, {
+    reads: [luts.trans],
+    colorAttachments: [
+      { target: luts.multi, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    when: (frame) => {
+      prepareFrame(frame);
+      return sync.mediumDirty;
+    },
+    prepare: (_frame, res) => {
+      const slice = res.writeUniform(uboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, luts.trans);
+      b.bindSampler(2, gpu.lutSampler);
+      multiBg = b.finish();
+    },
+    encode: (pass) => {
+      if (multiBg !== 0) {
+        pass.drawFullscreen(gpu.multiShader, multiBg as BindingSetId);
+        sync.submittedMediumKey = sync.currentMediumKey;
+      }
+    },
+  });
+  if (!pMulti.ok) return pMulti;
+
+  let skyViewBg = 0;
+  const pSkyView = builder.addRasterPass(`${prefix}.lut.sky-view`, {
+    reads: [luts.trans, luts.multi],
+    colorAttachments: [
+      { target: luts.skyView, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    when: (frame) => {
+      prepareFrame(frame);
+      return sync.skyDirty;
+    },
+    prepare: (_frame, res) => {
+      const slice = res.writeUniform(uboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, luts.trans);
+      res.bindTexture(b, 2, luts.multi);
+      b.bindSampler(3, gpu.lutSampler);
+      skyViewBg = b.finish();
+    },
+    encode: (pass) => {
+      if (skyViewBg !== 0) {
+        pass.drawFullscreen(gpu.skyViewShader, skyViewBg as BindingSetId);
+        sync.submittedSkyKey = sync.currentSkyKey;
+      }
+    },
+  });
+  if (!pSkyView.ok) return pSkyView;
+
+  let distantBg = 0;
+  const pDistant = builder.addRasterPass(`${prefix}.lut.distant-sky`, {
+    reads: [luts.trans, luts.multi],
+    colorAttachments: [
+      { target: luts.distant, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    when: (frame) => {
+      prepareFrame(frame);
+      return sync.distantDirty;
+    },
+    prepare: (_frame, res) => {
+      const slice = res.writeUniform(uboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, luts.trans);
+      res.bindTexture(b, 2, luts.multi);
+      b.bindSampler(3, gpu.lutSampler);
+      distantBg = b.finish();
+    },
+    encode: (pass) => {
+      if (distantBg !== 0) {
+        pass.drawFullscreen(gpu.distantShader, distantBg as BindingSetId);
+        sync.submittedDistantKey = sync.currentDistantKey;
+      }
+    },
+  });
+  if (!pDistant.ok) return pDistant;
+  return ok(undefined);
+}
+
+/**
+ * Creates a physical LUT-based Rayleigh + Mie + Ozone atmosphere sky `KernelRenderFeature`
+ * aligned 1:1 with `@forgeax/engine-shader` Atmosphere passes.
+ */
 export function createAtmosphereSkyKernelFeature(
   assets: KernelAssetApi,
   options: AtmosphereSkyKernelFeatureOptions = {},
 ): Result<AtmosphereSkyKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
   const prefix = options.name ?? 'kernel.atmosphere-sky';
+  const gpuRes = createAtmosphereGpuResources(assets, prefix, hdrFormat);
+  if (!gpuRes.ok) return gpuRes;
+  const gpu = gpuRes.value;
 
-  const shaderRes = assets.registerShaderProgram({
-    code: buildAtmosphereSkyWgsl(false),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'atmosphere_background_fs',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: `${prefix}.sky`,
-  });
-  if (!shaderRes.ok) return shaderRes;
-  const msaaRes = assets.registerShaderProgram({
-    code: buildAtmosphereSkyWgsl(true),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'atmosphere_background_fs',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: `${prefix}.sky.msaa`,
-  });
-
-  const skyShader: ShaderProgramId = shaderRes.value;
-  const skyMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : skyShader;
-
-  const uboF32 = new Float32Array(52);
+  const uboF32 = new Float32Array(ATMO_UBO_FLOATS);
   const uboBytes = new Uint8Array(uboF32.buffer);
   const invVpScratch = new Float32Array(16);
   const sunDirScratch: [number, number, number] = [0.45, 0.65, 0.6];
-  const state = createInitialAtmosphereState(options);
+  const sunColScratch: [number, number, number] = [1, 1, 1];
+  const state = createInitialAtmoState(options);
+  const sync: AtmoFrameSync = {
+    preparedThisFrame: false,
+    submittedMediumKey: '',
+    submittedSkyKey: '',
+    submittedDistantKey: '',
+    currentMediumKey: '',
+    currentSkyKey: '',
+    currentDistantKey: '',
+    mediumDirty: true,
+    skyDirty: true,
+    distantDirty: true,
+  };
+  let disposed = false;
+
+  const prepareFrame = (frame: KernelStandardPipelineFrame) => {
+    updateFrameDirtyKeys(sync, frame, state, uboF32, invVpScratch, sunDirScratch, sunColScratch);
+  };
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
@@ -506,6 +761,10 @@ export function createAtmosphereSkyKernelFeature(
       if (targets.sceneDepth === undefined) return ok(undefined);
       const srcColor = targets.currentColor ?? targets.sceneColor;
       const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const lutsRes = importAtmosphereLutHandles(builder, prefix, gpu);
+      if (!lutsRes.ok) return lutsRes;
+      const luts = lutsRes.value;
+
       const outRes = builder.createTexture(`${prefix}.output`, {
         format: hdrFormat,
         ...(targets.sceneScale !== undefined && targets.sceneScale < 0.999
@@ -514,30 +773,47 @@ export function createAtmosphereSkyKernelFeature(
       });
       if (!outRes.ok) return outRes;
 
+      const lutPasses = addAtmosphereLutPasses(
+        builder,
+        prefix,
+        gpu,
+        luts,
+        uboBytes,
+        sync,
+        prepareFrame,
+      );
+      if (!lutPasses.ok) return lutPasses;
+
       let bgId = 0;
-      const passRes = builder.addRasterPass(`${prefix}.sky`, {
-        reads: [srcColor, depthView],
+      const pBg = builder.addRasterPass(`${prefix}.sky`, {
+        reads: [srcColor, depthView, luts.skyView, luts.trans, luts.multi, luts.distant],
         colorAttachments: [
           { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
-          packAtmosphereUniforms(uboF32, frame, state, invVpScratch, sunDirScratch);
+          prepareFrame(frame);
           const slice = res.writeUniform(uboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
           res.bindTexture(b, 1, srcColor);
           res.bindTexture(b, 2, depthView);
+          res.bindTexture(b, 3, luts.skyView);
+          res.bindTexture(b, 4, luts.trans);
+          res.bindTexture(b, 5, luts.multi);
+          res.bindTexture(b, 6, luts.distant);
+          b.bindSampler(7, gpu.lutSampler);
           bgId = b.finish();
         },
         encode: (pass, frame) => {
+          sync.preparedThisFrame = false;
           if (bgId === 0) return;
           pass.drawFullscreen(
-            frame.sampleCount === 4 ? skyMsaaShader : skyShader,
+            frame.sampleCount === 4 ? gpu.bgMsaaShader : gpu.bgShader,
             bgId as BindingSetId,
           );
         },
       });
-      if (!passRes.ok) return passRes;
+      if (!pBg.ok) return pBg;
 
       targets.setCurrentColor?.(outRes.value);
       return ok(undefined);
@@ -547,12 +823,21 @@ export function createAtmosphereSkyKernelFeature(
   return ok({
     feature,
     setSunDirection(dir) {
-      state.explicitSunDir = dir;
+      state.sunDirection = dir;
     },
     setParams(params) {
-      applySunAndSurfaceParams(state, params);
-      applyMediumOpticsParams(state, params);
+      applyAtmoPatch(state, params);
     },
-    dispose() {},
+    update(patch) {
+      applyAtmoPatch(state, patch);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      assets.destroyTexture(gpu.transTex);
+      assets.destroyTexture(gpu.multiTex);
+      assets.destroyTexture(gpu.skyViewTex);
+      assets.destroyTexture(gpu.distantTex);
+    },
   });
 }

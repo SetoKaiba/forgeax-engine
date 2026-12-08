@@ -135,25 +135,62 @@ function remapMaterialValue(
 }
 
 /**
+ * Strips unresident parent references and cooked-only `planarReflection` parameter declarations
+ * while preserving `staticSwitches` (validated against the received `MaterialRenderProjection`),
+ * `passes`, `moduleSlots.surface`, `parameters`, `values`, and `renderState`.
+ */
+function sanitizeReceivedMaterial(material: MaterialAsset): MaterialAsset {
+  const mat = material as unknown as Record<string, unknown>;
+  const rawSwitches = mat.staticSwitches as
+    | { readonly alphaClipping?: boolean | undefined }
+    | undefined;
+  const rawParams = mat.parameters as readonly { readonly name: string }[] | undefined;
+  const hasCookedOnlyParam = rawParams?.some((p) => p.name === 'planarReflection') === true;
+  const rawValues = mat.values as Record<string, unknown> | undefined;
+  const needAlphaMode =
+    rawSwitches?.alphaClipping === true &&
+    (rawValues === undefined || rawValues.alphaMode === undefined || rawValues.alphaMode === 0);
+  if (mat.parent === undefined && !hasCookedOnlyParam && !needAlphaMode) {
+    return material;
+  }
+  const { parent: _droppedParent, ...rest } = mat;
+  const nextParams = hasCookedOnlyParam
+    ? rawParams.filter((p) => p.name !== 'planarReflection')
+    : rawParams;
+  return {
+    ...rest,
+    ...(nextParams === undefined ? {} : { parameters: nextParams }),
+    ...(needAlphaMode ? { values: { ...rawValues, alphaMode: 1 } } : {}),
+  } as unknown as MaterialAsset;
+}
+
+/**
  * A reference this side does not hold is dropped, never kept as the source's number: that number
  * would bind whatever unrelated asset owns the same handle here.
  */
 function remapMaterial(
   assets: AssetRegistry,
-  material: MaterialAsset,
+  rawMaterial: MaterialAsset,
   local: LocalHandles,
   targetSources: ReceivedTargetSources | undefined,
 ): Asset {
+  const material = sanitizeReceivedMaterial(rawMaterial);
   const values = material.values;
   if (values === undefined) return material as unknown as Asset;
   let next: Record<string, unknown> | undefined;
+  let droppedEmissiveTexture = false;
   for (const name of materialReferenceFields(assets, material)) {
     const value = (values as Record<string, unknown>)[name];
     const mapped = remapMaterialValue(value, local, targetSources);
     if (mapped === value) continue;
     next ??= { ...values };
-    if (mapped === undefined) delete next[name];
-    else next[name] = mapped;
+    if (mapped === undefined) {
+      delete next[name];
+      if (name === 'emissiveTexture' || name === 'emissiveMap') droppedEmissiveTexture = true;
+    } else next[name] = mapped;
+  }
+  if (droppedEmissiveTexture && next !== undefined) {
+    next.emissive = [0, 0, 0];
   }
   return (next === undefined ? material : { ...material, values: next }) as unknown as Asset;
 }
@@ -280,6 +317,14 @@ export function applyReceivedAssetPatch(
     staged.value.kind === 'material'
       ? remapReceivedAsset(assets, staged.value, local, targetSources)
       : staged.value;
-  assets.replace(handle, value as never);
+  const replaced = assets.replace(handle, value as never);
+  if (!replaced.ok) {
+    return err(
+      new RenderPublicationError({
+        reason: 'shape',
+        subject: `asset patch replace failed (${replaced.error.code})`,
+      }),
+    );
+  }
   return ok(undefined);
 }

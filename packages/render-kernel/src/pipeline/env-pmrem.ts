@@ -631,9 +631,76 @@ export interface PrefilteredEnvCubemapResult {
   readonly data: Uint8Array;
 }
 
+export interface EnvironmentCubemapTint {
+  readonly specular: readonly [number, number, number];
+  readonly diffuseTop: readonly [number, number, number];
+  readonly diffuseBottom: readonly [number, number, number];
+}
+
+function applySpecularTintToHalfRange(
+  half: Uint16Array,
+  start: number,
+  end: number,
+  tint: readonly [number, number, number],
+): void {
+  const tr = tint[0];
+  const tg = tint[1];
+  const tb = tint[2];
+  if (tr === 1 && tg === 1 && tb === 1) return;
+  for (let i = start; i < end; i += 4) {
+    half[i] = float32ToHalf(halfToFloat32(half[i] as number) * tr);
+    half[i + 1] = float32ToHalf(halfToFloat32(half[i + 1] as number) * tg);
+    half[i + 2] = float32ToHalf(halfToFloat32(half[i + 2] as number) * tb);
+  }
+}
+
+function applyHemisphereTintToIrradianceMip(
+  half: Uint16Array,
+  mipOffset: number,
+  size: number,
+  top: readonly [number, number, number],
+  bottom: readonly [number, number, number],
+): void {
+  const isUniformWhite =
+    top[0] === 1 &&
+    top[1] === 1 &&
+    top[2] === 1 &&
+    bottom[0] === 1 &&
+    bottom[1] === 1 &&
+    bottom[2] === 1;
+  if (isUniformWhite) return;
+  const invSize = 2 / size;
+  const faceStride = size * size * 4;
+  const dir = new Float64Array(3);
+  for (let face = 0; face < 6; face++) {
+    const faceBase = mipOffset + face * faceStride;
+    for (let y = 0; y < size; y++) {
+      const v = (y + 0.5) * invSize - 1;
+      const rowBase = faceBase + y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) * invSize - 1;
+        writeCubemapFaceDir(face, u, v, dir);
+        const rx = dir[0] as number;
+        const ry = dir[1] as number;
+        const rz = dir[2] as number;
+        const ny = ry / Math.sqrt(rx * rx + ry * ry + rz * rz);
+        const t = ny * 0.5 + 0.5;
+        const tr = bottom[0] + (top[0] - bottom[0]) * t;
+        const tg = bottom[1] + (top[1] - bottom[1]) * t;
+        const tb = bottom[2] + (top[2] - bottom[2]) * t;
+        const di = rowBase + x * 4;
+        half[di] = float32ToHalf(halfToFloat32(half[di] as number) * tr);
+        half[di + 1] = float32ToHalf(halfToFloat32(half[di + 1] as number) * tg);
+        half[di + 2] = float32ToHalf(halfToFloat32(half[di + 2] as number) * tb);
+      }
+    }
+  }
+}
+
 function prefilterSanitizedCubemapRgb(
   baseRgb: Float32Array,
   dim: number,
+  tint?: EnvironmentCubemapTint,
 ): PrefilteredEnvCubemapResult {
   const pyramid = buildBoxPyramid(baseRgb, dim);
 
@@ -704,13 +771,19 @@ function prefilterSanitizedCubemapRgb(
   }
 
   // Diffuse irradiance mip (irrMip): cosine-weighted hemisphere integral (roughness = 1.0).
-  convolveGgxSolidAngleMip(
-    pairedSource,
-    mipSizes[irrMip] as number,
-    1.0,
-    outU16,
-    mipOffsets[irrMip] as number,
-  );
+  const irrOffset = mipOffsets[irrMip] as number;
+  const irrSize = mipSizes[irrMip] as number;
+  convolveGgxSolidAngleMip(pairedSource, irrSize, 1.0, outU16, irrOffset);
+  if (tint !== undefined) {
+    applySpecularTintToHalfRange(outU16, 0, irrOffset, tint.specular);
+    applyHemisphereTintToIrradianceMip(
+      outU16,
+      irrOffset,
+      irrSize,
+      tint.diffuseTop,
+      tint.diffuseBottom,
+    );
+  }
 
   return {
     faceSize: dim,
@@ -726,9 +799,10 @@ function prefilterSanitizedCubemapRgb(
 export function prefilterEnvironmentCubemapRgb32f(
   baseRgb32f: Float32Array,
   faceSize: number,
+  tint?: EnvironmentCubemapTint,
 ): PrefilteredEnvCubemapResult {
   const dim = Math.max(4, 1 << Math.floor(Math.log2(Math.max(4, Math.floor(faceSize)))));
-  return prefilterSanitizedCubemapRgb(sanitizeBaseCubeRgb32f(baseRgb32f, dim), dim);
+  return prefilterSanitizedCubemapRgb(sanitizeBaseCubeRgb32f(baseRgb32f, dim), dim, tint);
 }
 
 /**

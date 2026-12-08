@@ -553,6 +553,7 @@ export function bindMaterialTemplateProjection(
   if (materialTemplateResolvers.has(projection)) return;
   const template = projection.sourceTemplate;
   if (template === undefined) return;
+  shaderRegistry.registerProjectSourceModules(template.sources.project);
   const { guid, resolved: material } = template.publication;
   const { passes, specializationKey: identity } = projection;
   let prepared = initial;
@@ -920,7 +921,8 @@ export function runtimeMaterialProgramProjection(
   if (
     projection === undefined ||
     !sameMaterialContract(previous.parameters, next.parameters) ||
-    !sameMaterialContract(previous.surface, next.surface)
+    !sameMaterialContract(previous.surface, next.surface) ||
+    !sameMaterialContract(previous.staticSwitches, next.staticSwitches)
   )
     return undefined;
   const previousPasses = new Map(previous.passes?.map((pass) => [pass.name, pass]));
